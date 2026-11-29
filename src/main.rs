@@ -1,0 +1,176 @@
+//! `mydb`: one binary with subcommands (DESIGN r15).
+//!
+//! ```text
+//! mydb initdb -D <dir>
+//! mydb server -D <dir> [-c name=value]...
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mydb::buffer::SingleModeFlush;
+use mydb::lock::WaitPolicy;
+use mydb::server::Server;
+use mydb::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
+use mydb::server::log::log;
+use mydb::sql::{Autovacuum, Database, DbOptions};
+use mydb::storage::backend::FenceToken;
+use mydb::storage::local::LocalDirBackend;
+use mydb::wal::{Background, Engine, WalConfig};
+
+/// The fencing token of a single-mode server (DESIGN: ignored there).
+const FENCE: FenceToken = FenceToken::new(1);
+
+const USAGE: &str = "\
+usage:
+  mydb initdb -D <dir>                      create a database cluster
+  mydb server -D <dir> [-c name=value]...   run the server
+  mydb --version";
+
+/// Set by SIGINT / SIGTERM.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    // Only an atomic store: async-signal-safe.
+    STOP.store(true, Ordering::SeqCst);
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.first().map(String::as_str) {
+        Some("initdb") => parse_args(&args[1..]).and_then(|(dir, _)| initdb(&dir)),
+        Some("server") => parse_args(&args[1..]).and_then(|(dir, opts)| server(&dir, &opts)),
+        Some("--version" | "-V") => {
+            println!("mydb {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => Err(USAGE.to_owned()),
+    };
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log("FATAL", None, &e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `-D <dir>` and the `-c` options.
+fn parse_args(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
+    let mut dir = None;
+    let mut opts = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-D" => dir = it.next().map(PathBuf::from),
+            "-c" => opts.push(it.next().ok_or("-c needs name=value")?.clone()),
+            other => return Err(format!("unexpected argument \"{other}\"\n{USAGE}")),
+        }
+    }
+    Ok((
+        dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?,
+        opts,
+    ))
+}
+
+fn initdb(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let empty = std::fs::read_dir(dir)
+        .map_err(|e| format!("could not read {}: {e}", dir.display()))?
+        .next()
+        .is_none();
+    if !empty {
+        return Err(format!(
+            "directory {} exists but is not empty",
+            dir.display()
+        ));
+    }
+    let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
+    mydb::catalog::initdb(
+        backend,
+        Arc::new(SingleModeFlush::new(FENCE)),
+        WalConfig::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(CONFIG_FILE), DEFAULT_FILE)
+        .map_err(|e| format!("could not write {CONFIG_FILE}: {e}"))?;
+    println!("database cluster created in {}", dir.display());
+    Ok(())
+}
+
+fn load_config(dir: &Path, opts: &[String]) -> Result<Config, String> {
+    let mut cfg = Config::default();
+    let path = dir.join(CONFIG_FILE);
+    if path.exists() {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        cfg.apply_file(&text)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    for o in opts {
+        cfg.apply_option(o).map_err(|e| e.to_string())?;
+    }
+    cfg.validate().map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
+    let cfg = load_config(dir, opts)?;
+    let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
+    log("LOG", None, "starting (recovering from WAL if needed)");
+    let engine = Arc::new(
+        Engine::start(
+            backend,
+            Arc::new(SingleModeFlush::new(FENCE)),
+            WalConfig::default(),
+            cfg.shared_buffers,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    let background = Background::start(&engine, cfg.background)
+        .map_err(|e| format!("background threads: {e}"))?;
+    let db = Database::open(
+        engine.clone(),
+        DbOptions {
+            policy: WaitPolicy {
+                lock_timeout: cfg.lock_timeout,
+                deadlock_timeout: cfg.deadlock_timeout,
+            },
+            max_connections: cfg.max_connections,
+            max_key_locks: cfg.max_key_locks,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let autovacuum = if cfg.autovacuum {
+        Some(
+            Autovacuum::start(&db, cfg.autovacuum_config)
+                .map_err(|e| format!("autovacuum: {e}"))?,
+        )
+    } else {
+        None
+    };
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler only stores to an atomic, which is
+        // async-signal-safe; the function pointer has the signature
+        // signal(2) expects.
+        unsafe {
+            libc::signal(
+                sig,
+                on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+        }
+    }
+    let server = Server::bind(db, cfg).map_err(|e| e.to_string())?;
+    log("LOG", None, "ready to accept connections");
+    server.run(&STOP).map_err(|e| e.to_string())?;
+    log("LOG", None, "shutting down");
+    drop(autovacuum);
+    background.stop();
+    engine
+        .checkpoint()
+        .map_err(|e| format!("shutdown checkpoint: {e}"))?;
+    log("LOG", None, "database system is shut down");
+    Ok(())
+}

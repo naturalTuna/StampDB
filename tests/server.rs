@@ -517,3 +517,72 @@ fn shutdown_terminates_connections() {
     );
     assert!(c.recv().is_none());
 }
+
+/// The `mydb` binary: initdb, server, SIGTERM, and a restart that keeps
+/// the data.
+#[test]
+fn binary_initdb_server_and_sigterm() {
+    use std::process::{Command, Stdio};
+    let bin = env!("CARGO_BIN_EXE_mydb");
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = dir.path().join("data");
+    let st = Command::new(bin)
+        .args(["initdb", "-D"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "{st:?}");
+    assert!(data.join("mydb.conf").exists());
+    let again = Command::new(bin)
+        .args(["initdb", "-D"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let run = |sql: &[&str]| -> Vec<Vec<String>> {
+        let mut child = Command::new(bin)
+            .args(["server", "-D"])
+            .arg(&data)
+            .args([
+                "-c",
+                &format!("port={port}"),
+                "-c",
+                "listen_addresses=127.0.0.1",
+            ])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while TcpStream::connect(addr).is_err() {
+            assert!(std::time::Instant::now() < deadline, "server did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut c = Client::connect(addr);
+        let out = sql.iter().map(|q| show(&c.query(q))).collect();
+        let kill = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(kill.success());
+        assert_eq!(
+            show(&c.until_ready()),
+            ["E 57P01 terminating connection due to administrator command"]
+        );
+        assert!(child.wait().unwrap().success());
+        out
+    };
+    let r = run(&[
+        "CREATE TABLE t (a int PRIMARY KEY, b text)",
+        "INSERT INTO t VALUES (1, 'one'), (2, 'two')",
+    ]);
+    assert_eq!(r[1], ["C INSERT 0 2", "Z I"]);
+    let r = run(&["SELECT * FROM t ORDER BY a"]);
+    assert_eq!(r[0][1..3], ["D 1|one", "D 2|two"]);
+}
