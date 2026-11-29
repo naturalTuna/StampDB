@@ -407,6 +407,64 @@ impl Session {
         r
     }
 
+    /// The result columns of `stmt` without running it (`None`: it
+    /// returns no rows), for the extended protocol's Describe. Queries are
+    /// bound in the open block's transaction (an error fails the block)
+    /// or in a throwaway one.
+    pub fn describe(&mut self, stmt: &ast::Statement) -> Result<Option<Vec<OutCol>>> {
+        let kind = match classify(stmt) {
+            Ok(k) => k,
+            Err(e) => {
+                self.fail()?;
+                return Err(e);
+            }
+        };
+        if matches!(self.state, State::Failed) {
+            return Err(SqlError::new(
+                code::IN_FAILED_SQL_TRANSACTION,
+                "current transaction is aborted, commands ignored until end of transaction block",
+            ));
+        }
+        let stmt = match kind {
+            Kind::Utility(Utility::Show(name)) => {
+                let (n, _) = self.settings.show(&name, None, 0)?;
+                return Ok(Some(vec![OutCol {
+                    name: n.to_ascii_lowercase(),
+                    ty: crate::types::DataType::Text,
+                }]));
+            }
+            Kind::Plannable(stmt @ ast::Statement::Query(_)) => stmt,
+            _ => return Ok(None),
+        };
+        let bind = |s: &Session, t: &mut Transaction| -> Result<Vec<OutCol>> {
+            t.statement_snapshot();
+            match Binder::new(&s.db.catalog, t)
+                .with_env(s.env_for_binder())
+                .bind(stmt)?
+            {
+                Bound::Query { columns, .. } => Ok(columns),
+                _ => Err(SqlError::internal("query bound as DML")),
+            }
+        };
+        match std::mem::replace(&mut self.state, State::Idle) {
+            State::Block(mut t) => {
+                let r = bind(self, &mut t);
+                self.state = State::Block(t);
+                if r.is_err() {
+                    self.fail()?;
+                }
+                r.map(Some)
+            }
+            other => {
+                self.state = other;
+                let mut t = self.begin(None);
+                let r = bind(self, &mut t);
+                t.abort()?;
+                r.map(Some)
+            }
+        }
+    }
+
     /// The optimized plan of one query or DML statement, bound in a
     /// throwaway transaction (for EXPLAIN and tests).
     pub fn plan(&mut self, sql: &str) -> Result<Plan> {

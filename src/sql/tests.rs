@@ -1433,3 +1433,83 @@ fn pg_stat_activity_and_pg_locks() {
         rows(&[&["active", "f"]])
     );
 }
+
+#[test]
+fn describe_and_parameters() {
+    use crate::sql::params::{ParamType, param_count, substitute};
+    use crate::sql::session::parse;
+    use crate::types::{DataType, Value};
+    let db = db();
+    let mut s = db.session();
+    ok(
+        &mut s,
+        "CREATE TABLE t (id int PRIMARY KEY, name text, ts timestamp)",
+    );
+    let stmt = parse("SELECT id, name AS n, id + $1 FROM t WHERE id = $2")
+        .unwrap()
+        .remove(0);
+    assert_eq!(param_count(&stmt).unwrap(), 2);
+    // Describe of the statement: parameters as NULLs.
+    let probe = substitute(&stmt, &[None, None], &[]).unwrap();
+    let cols = s.describe(&probe).unwrap().unwrap();
+    let names: Vec<(&str, DataType)> = cols.iter().map(|c| (c.name.as_str(), c.ty)).collect();
+    assert_eq!(
+        names,
+        [
+            ("id", DataType::Int4),
+            ("n", DataType::Text),
+            ("?column?", DataType::Int4)
+        ]
+    );
+    let ins = parse("INSERT INTO t VALUES ($1, $2, $3)")
+        .unwrap()
+        .remove(0);
+    assert_eq!(s.describe(&ins).unwrap(), None);
+    let bound = substitute(
+        &ins,
+        &[
+            Some("1".into()),
+            Some("O'Neil".into()),
+            Some("2026-01-02 03:04:05".into()),
+        ],
+        &[
+            ParamType::from_oid(23),
+            ParamType::Unknown,
+            ParamType::Unknown,
+        ],
+    )
+    .unwrap();
+    assert_eq!(s.run(&bound).unwrap().tag, "INSERT 0 1");
+    let q1 = substitute(&stmt, &[Some("10".into()), Some("1".into())], &[]).unwrap();
+    let r = s.run(&q1).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![vec![
+            Value::Int4(1),
+            Value::Text("O'Neil".into()),
+            Value::Int4(11)
+        ]]
+    );
+    assert_eq!(
+        s.describe(&parse("SHOW lock_timeout").unwrap()[0])
+            .unwrap()
+            .unwrap()[0]
+            .name,
+        "lock_timeout"
+    );
+    // A describe error inside a block fails the block.
+    ok(&mut s, "BEGIN");
+    assert_eq!(
+        s.describe(&parse("SELECT * FROM nope").unwrap()[0])
+            .unwrap_err()
+            .code,
+        code::UNDEFINED_TABLE
+    );
+    assert_eq!(s.status(), 'E');
+    ok(&mut s, "ROLLBACK");
+    assert!(
+        s.describe(&parse("SELECT * FROM nope").unwrap()[0])
+            .is_err()
+    );
+    assert_eq!(s.status(), 'I');
+}

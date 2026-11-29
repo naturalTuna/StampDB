@@ -10,6 +10,7 @@ pub mod activity;
 pub mod autovacuum;
 pub mod binder;
 pub mod exec;
+pub mod params;
 pub mod plan;
 pub mod planner;
 pub mod ri;
