@@ -4,6 +4,7 @@ pub mod access;
 pub mod buffer;
 pub mod catalog;
 pub mod lock;
+pub mod server;
 pub mod sql;
 pub mod stats;
 pub mod storage;

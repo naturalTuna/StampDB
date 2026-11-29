@@ -1,0 +1,491 @@
+//! Server settings (DESIGN r15): `mydb.conf` in the data directory, in
+//! PostgreSQL's format (`name = value`, `#` comments, single-quoted
+//! strings, memory and time units), overridden by `-c name=value`.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use crate::sql::AutovacuumConfig;
+use crate::storage::page::PAGE_SIZE;
+use crate::wal::background::BackgroundConfig;
+
+/// Name of the settings file in the data directory.
+pub const CONFIG_FILE: &str = "mydb.conf";
+
+/// Pins one session may hold at once (an estimate, used to size the
+/// buffer pool against max_connections).
+pub const PINS_PER_SESSION: usize = 16;
+/// Buffer pool pages beyond the sessions' pins (background work).
+pub const SPARE_PAGES: usize = 64;
+
+/// Errors in settings.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConfigError {
+    #[error("syntax error in configuration line {line}: {text}")]
+    Syntax { line: usize, text: String },
+
+    #[error("unrecognized configuration parameter \"{0}\"")]
+    UnknownParameter(String),
+
+    #[error("invalid value for parameter \"{name}\": \"{value}\"")]
+    InvalidValue { name: String, value: String },
+
+    #[error(
+        "shared_buffers ({pages} pages) is too small for max_connections = {connections} \
+         (needs at least {needed} pages)"
+    )]
+    TooFewBuffers {
+        pages: usize,
+        connections: usize,
+        needed: usize,
+    },
+}
+
+/// Result alias for this module.
+pub type Result<T> = std::result::Result<T, ConfigError>;
+
+/// An address range (`10.0.0.0/8`, `::1/128`, or one address).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl Cidr {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (a, p) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = a.trim().parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match p {
+            Some(p) => p.trim().parse::<u8>().ok().filter(|&p| p <= max)?,
+            None => max,
+        };
+        Some(Self { addr, prefix })
+    }
+
+    /// Whether `ip` is in the range (IPv4-mapped IPv6 addresses count as
+    /// IPv4).
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        match (self.addr, ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => prefix_eq(&a.octets(), &b.octets(), self.prefix),
+            (IpAddr::V6(a), IpAddr::V6(b)) => prefix_eq(&a.octets(), &b.octets(), self.prefix),
+            _ => false,
+        }
+    }
+}
+
+/// `::ffff:a.b.c.d` as `a.b.c.d`.
+pub fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+fn prefix_eq(a: &[u8], b: &[u8], prefix: u8) -> bool {
+    let full = usize::from(prefix / 8);
+    let rest = prefix % 8;
+    if a[..full] != b[..full] {
+        return false;
+    }
+    if rest == 0 {
+        return true;
+    }
+    let mask = 0xffu8 << (8 - rest);
+    a[full] & mask == b[full] & mask
+}
+
+/// All server settings.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Host names or addresses to listen on ("localhost" for loopback).
+    pub listen_addresses: Vec<String>,
+    pub port: u16,
+    /// Non-loopback clients allowed to connect.
+    pub allowed_clients: Vec<Cidr>,
+    pub max_connections: usize,
+    /// Buffer pool size in pages.
+    pub shared_buffers: usize,
+    /// Default lock_timeout of sessions (`None`: wait forever).
+    pub lock_timeout: Option<Duration>,
+    pub deadlock_timeout: Duration,
+    pub max_key_locks: usize,
+    pub autovacuum: bool,
+    pub autovacuum_config: AutovacuumConfig,
+    pub background: BackgroundConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen_addresses: vec!["localhost".to_owned()],
+            port: 5432,
+            allowed_clients: Vec::new(),
+            max_connections: 100,
+            shared_buffers: (128 << 20) / PAGE_SIZE,
+            lock_timeout: None,
+            deadlock_timeout: Duration::from_secs(1),
+            max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
+            autovacuum: true,
+            autovacuum_config: AutovacuumConfig::default(),
+            background: BackgroundConfig::default(),
+        }
+    }
+}
+
+/// The text of a default `mydb.conf` (written by initdb).
+pub const DEFAULT_FILE: &str = "\
+# mydb server settings (PostgreSQL format: name = value).
+# Clients on loopback addresses are always accepted (trust authentication).
+# Other clients need an entry in allowed_clients, e.g. '10.0.0.0/8, 192.168.1.7'.
+
+#listen_addresses = 'localhost'
+#port = 5432
+#allowed_clients = ''
+#max_connections = 100
+#shared_buffers = 128MB
+#lock_timeout = 0
+#deadlock_timeout = 1s
+#autovacuum = on
+#autovacuum_naptime = 1min
+#checkpoint_timeout = 5min
+#max_wal_size = 256MB
+";
+
+impl Config {
+    /// Applies the settings of a `mydb.conf` text.
+    pub fn apply_file(&mut self, text: &str) -> Result<()> {
+        for (n, line) in text.lines().enumerate() {
+            if let Some((name, value)) = parse_line(line).map_err(|()| ConfigError::Syntax {
+                line: n + 1,
+                text: line.to_owned(),
+            })? {
+                self.set(&name, &value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies one `-c name=value` option.
+    pub fn apply_option(&mut self, opt: &str) -> Result<()> {
+        let Some((name, value)) = opt.split_once('=') else {
+            return Err(ConfigError::Syntax {
+                line: 0,
+                text: opt.to_owned(),
+            });
+        };
+        self.set(
+            name.trim(),
+            unquote(value.trim()).as_deref().unwrap_or(value.trim()),
+        )
+    }
+
+    /// Sets parameter `name` (case-insensitive) from its text value.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<()> {
+        let bad = || ConfigError::InvalidValue {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        };
+        let v = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "listen_addresses" => {
+                self.listen_addresses = list(v);
+            }
+            "port" => self.port = v.parse().map_err(|_| bad())?,
+            "allowed_clients" => {
+                self.allowed_clients = list(v)
+                    .iter()
+                    .map(|c| Cidr::parse(c).ok_or_else(bad))
+                    .collect::<Result<_>>()?;
+            }
+            "max_connections" => {
+                self.max_connections = v.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?;
+            }
+            "shared_buffers" => {
+                self.shared_buffers = memory(v, PAGE_SIZE).filter(|&n| n > 0).ok_or_else(bad)?;
+            }
+            "max_wal_size" => {
+                self.background.checkpoint_wal_bytes = memory(v, 1 << 20)
+                    .and_then(|mb| u64::try_from(mb).ok())
+                    .map(|mb| mb << 20)
+                    .filter(|&b| b > 0)
+                    .ok_or_else(bad)?;
+            }
+            "lock_timeout" => {
+                let d = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
+                self.lock_timeout = (!d.is_zero()).then_some(d);
+            }
+            "deadlock_timeout" => {
+                self.deadlock_timeout = time(v, Duration::from_millis(1))
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(bad)?;
+            }
+            "max_key_locks" => {
+                self.max_key_locks = v.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?;
+            }
+            "autovacuum" => self.autovacuum = boolean(v).ok_or_else(bad)?,
+            "autovacuum_naptime" => {
+                self.autovacuum_config.naptime = time(v, Duration::from_secs(1))
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(bad)?;
+            }
+            "autovacuum_vacuum_threshold" => {
+                self.autovacuum_config.threshold = v.parse().map_err(|_| bad())?;
+            }
+            "autovacuum_vacuum_scale_factor" => {
+                self.autovacuum_config.scale_factor = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| (0.0..=100.0).contains(f))
+                    .ok_or_else(bad)?;
+            }
+            "checkpoint_timeout" => {
+                self.background.checkpoint_timeout = time(v, Duration::from_secs(1))
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(bad)?;
+            }
+            "bgwriter_delay" => {
+                self.background.bgwriter_delay = time(v, Duration::from_millis(1))
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(bad)?;
+            }
+            "bgwriter_lru_maxpages" => {
+                self.background.bgwriter_max_pages = v.parse().map_err(|_| bad())?;
+            }
+            _ => return Err(ConfigError::UnknownParameter(name.to_owned())),
+        }
+        Ok(())
+    }
+
+    /// Checks settings that depend on each other.
+    pub fn validate(&self) -> Result<()> {
+        let needed = self.max_connections * PINS_PER_SESSION + SPARE_PAGES;
+        if self.shared_buffers < needed {
+            return Err(ConfigError::TooFewBuffers {
+                pages: self.shared_buffers,
+                connections: self.max_connections,
+                needed,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether a client at `ip` may connect.
+    pub fn allows(&self, ip: IpAddr) -> bool {
+        canonical(ip).is_loopback() || self.allowed_clients.iter().any(|c| c.contains(ip))
+    }
+}
+
+/// One line of a settings file: `None` for blank and comment lines.
+fn parse_line(line: &str) -> std::result::Result<Option<(String, String)>, ()> {
+    let line = strip_comment(line);
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let end = line
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(line.len());
+    if end == 0 {
+        return Err(());
+    }
+    let name = &line[..end];
+    let mut rest = line[end..].trim_start();
+    if let Some(r) = rest.strip_prefix('=') {
+        rest = r.trim_start();
+    }
+    let value = if rest.starts_with('\'') {
+        unquote(rest).ok_or(())?
+    } else if rest.is_empty() || rest.contains(char::is_whitespace) {
+        return Err(());
+    } else {
+        rest.to_owned()
+    };
+    Ok(Some((name.to_owned(), value)))
+}
+
+/// The line without a trailing `#` comment (outside quotes).
+fn strip_comment(line: &str) -> &str {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            '#' if !quoted => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// A whole single-quoted string (`''` for a quote), unquoted.
+fn unquote(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut out = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' && chars.next() != Some('\'') {
+            return None;
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+fn list(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn boolean(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Splits `128MB` into (128, "MB").
+fn number_unit(v: &str) -> Option<(u64, &str)> {
+    let end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+    let n = v[..end].parse().ok()?;
+    Some((n, v[end..].trim()))
+}
+
+/// A memory size in units of `unit` bytes (a bare number is already in
+/// those units).
+fn memory(v: &str, unit: usize) -> Option<usize> {
+    let (n, u) = number_unit(v)?;
+    let bytes: u64 = match u {
+        "" => return usize::try_from(n).ok(),
+        "B" => n,
+        "kB" => n.checked_mul(1 << 10)?,
+        "MB" => n.checked_mul(1 << 20)?,
+        "GB" => n.checked_mul(1 << 30)?,
+        "TB" => n.checked_mul(1 << 40)?,
+        _ => return None,
+    };
+    usize::try_from(bytes / unit as u64).ok()
+}
+
+/// A duration (a bare number is in units of `unit`).
+fn time(v: &str, unit: Duration) -> Option<Duration> {
+    let (n, u) = number_unit(v)?;
+    let n32 = u32::try_from(n).ok()?;
+    Some(match u {
+        "" => unit.checked_mul(n32)?,
+        "us" => Duration::from_micros(n),
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "min" => Duration::from_secs(n.checked_mul(60)?),
+        "h" => Duration::from_secs(n.checked_mul(3600)?),
+        "d" => Duration::from_secs(n.checked_mul(86_400)?),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid_and_the_default_file_changes_nothing() {
+        let mut c = Config::default();
+        c.validate().unwrap();
+        c.apply_file(DEFAULT_FILE).unwrap();
+        assert_eq!(c.shared_buffers, 16384);
+        assert_eq!(c.listen_addresses, ["localhost"]);
+    }
+
+    #[test]
+    fn file_syntax_and_units() {
+        let mut c = Config::default();
+        c.apply_file(
+            "  port = 6543   # comment\n\
+             listen_addresses='localhost, 10.0.0.1'\n\
+             shared_buffers 64MB\n\
+             LOCK_TIMEOUT = 1500\n\
+             autovacuum_naptime = 2min\n\
+             autovacuum = off\n\
+             allowed_clients = '10.1.0.0/16,  192.168.1.7, ::1/128'\n\
+             max_wal_size = 1GB\n\
+             checkpoint_timeout = 30\n\
+             autovacuum_vacuum_scale_factor = 0.05\n\
+             \n# only a comment\n",
+        )
+        .unwrap();
+        assert_eq!(c.port, 6543);
+        assert_eq!(c.listen_addresses, ["localhost", "10.0.0.1"]);
+        assert_eq!(c.shared_buffers, 8192);
+        assert_eq!(c.lock_timeout, Some(Duration::from_millis(1500)));
+        assert_eq!(c.autovacuum_config.naptime, Duration::from_secs(120));
+        assert!(!c.autovacuum);
+        assert_eq!(c.allowed_clients.len(), 3);
+        assert_eq!(c.background.checkpoint_wal_bytes, 1 << 30);
+        assert_eq!(c.background.checkpoint_timeout, Duration::from_secs(30));
+        assert_eq!(c.autovacuum_config.scale_factor, 0.05);
+        c.apply_option("lock_timeout=0").unwrap();
+        assert_eq!(c.lock_timeout, None);
+        c.apply_option("listen_addresses='*'").unwrap();
+        assert_eq!(c.listen_addresses, ["*"]);
+    }
+
+    #[test]
+    fn errors() {
+        let mut c = Config::default();
+        assert_eq!(
+            c.apply_file("port = 1\nbogus = 3\n"),
+            Err(ConfigError::UnknownParameter("bogus".into()))
+        );
+        assert!(matches!(
+            c.apply_file("port = \n"),
+            Err(ConfigError::Syntax { line: 1, .. })
+        ));
+        assert!(matches!(
+            c.apply_file("x = 'unterminated\n"),
+            Err(ConfigError::Syntax { line: 1, .. })
+        ));
+        for (n, v) in [
+            ("port", "70000"),
+            ("shared_buffers", "12XB"),
+            ("lock_timeout", "-1"),
+            ("autovacuum", "maybe"),
+            ("allowed_clients", "10.0.0.0/33"),
+            ("max_connections", "0"),
+        ] {
+            assert!(
+                matches!(c.set(n, v), Err(ConfigError::InvalidValue { .. })),
+                "{n} = {v}"
+            );
+        }
+        let mut c = Config::default();
+        c.apply_option("max_connections=2000").unwrap();
+        assert!(matches!(
+            c.validate(),
+            Err(ConfigError::TooFewBuffers { needed: 32064, .. })
+        ));
+    }
+
+    #[test]
+    fn client_addresses() {
+        let mut c = Config::default();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(c.allows(ip("127.0.0.1")) && c.allows(ip("::1")));
+        assert!(c.allows(ip("::ffff:127.0.0.1")));
+        assert!(!c.allows(ip("10.1.2.3")));
+        c.set("allowed_clients", "10.1.0.0/16, 192.168.1.7, fe80::/10")
+            .unwrap();
+        assert!(c.allows(ip("10.1.255.3")) && !c.allows(ip("10.2.0.1")));
+        assert!(c.allows(ip("192.168.1.7")) && !c.allows(ip("192.168.1.8")));
+        assert!(c.allows(ip("::ffff:10.1.0.9")));
+        assert!(c.allows(ip("fe80::1")) && !c.allows(ip("fec0::1")));
+        let odd = Cidr::parse("10.128.0.0/9").unwrap();
+        assert!(odd.contains(ip("10.200.0.1")) && !odd.contains(ip("10.100.0.1")));
+    }
+}
