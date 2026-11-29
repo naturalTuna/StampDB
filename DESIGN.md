@@ -4,6 +4,13 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r15 (2026-11-29)
+  - [추가] 서버 실행: 단일 바이너리 `mydb`의 `initdb`/`server` 서브커맨드, 데이터 디렉토리의 `mydb.conf`(PG `키 = 값` 형식)와 `-c` 덮어쓰기, 설정 목록과 기본값, shared_buffers와 max_connections의 기동 시 검사.
+  - [추가] 프로토콜 범위: v3.0(상위 minor는 NegotiateProtocolVersion), SSL/GSS 거절, trust, simple query, extended query(텍스트·바이너리 형식, 파라미터는 바인딩 시 리터럴로 치환, max_rows 지원), Sync까지 오류 후 건너뜀, CancelRequest는 받되 효과 없음.
+  - [추가] 접속 제어: loopback은 항상 허용, 그 밖은 allowed_clients(IP/CIDR 목록)에 맞을 때만 (그 외 28000), max_connections 초과 시 53300.
+  - [추가] 세션 설정 SET/SHOW/RESET(고정 목록, 비트랜잭션), version(), pg_stat_activity, pg_locks.
+  - [추가] 종료: SIGINT/SIGTERM에 새 접속 중단 → 세션에 57P01 후 소켓 종료 → 체크포인트 → 종료.
+  - [추가] 관측성 중 로그는 의존성 없는 자체 stderr 로거(시각, 수준, 세션 pid)로 시작한다. tracing 도입은 open_questions에 남긴다.
 - r14 (2026-11-28)
   - [추가] 테이블 통계: 메모리 기반 테이블별 카운터(삽입/수정/삭제 수, 살아 있는/죽은 튜플 수, vacuum 시각·횟수), 트랜잭션 종료 시 PG 규칙으로 반영, 재시작 시 초기화, 시스템 테이블 포함.
   - [추가] SQL VACUUM 명령(테이블 목록 또는 전체, 트랜잭션 블록 안에서는 25001, 옵션 미지원), vacuum 후 살아 있는/남은 죽은 튜플 수로 통계 갱신.
@@ -151,6 +158,41 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 인증은 trust만 지원한다.
 - 기본 수신 주소는 localhost로 한다. 외부 접속은 설정 파일에 허용 IP 목록을 명시한 경우에만 받는다.
   근거: trust는 비밀번호 없이 접속을 허용하므로, 모든 인터페이스에서 수신하면 네트워크상의 누구나 접속할 수 있다.
+- 접속 판단(r15): loopback 주소의 접속은 항상 받는다. 그 밖의 주소는 allowed_clients(쉼표로 구분한 IP 또는 CIDR)에 맞을 때만 받고, 아니면 FATAL 28000 (PG의 "no pg_hba.conf entry")으로 끊는다.
+  listen_addresses가 loopback이 아닌데 allowed_clients가 비어 있으면 기동 시 경고한다 (모든 외부 접속이 거부된다).
+- max_connections(기본 100)를 넘는 접속은 FATAL 53300 "sorry, too many clients already".
+- 데이터베이스 이름은 하나의 클러스터에 하나뿐이라 startup의 database 값은 검사하지 않는다 (current_database()가 그 값을 돌려준다). user도 검사하지 않는다 (trust).
+
+[서버 실행] (r15)
+- 바이너리 `mydb`: `mydb initdb -D <dir>`(클러스터 생성 + 기본 mydb.conf), `mydb server -D <dir> [-c 키=값]...`. 인자 해석은 직접 구현한다 (의존성 없음).
+- 설정 파일 `<dir>/mydb.conf`: PG 형식(`키 = 값`, `#` 주석, 작은따옴표 문자열, 단위 kB/MB/GB와 ms/s/min/h). 알 수 없는 키는 기동 오류. `-c`가 파일보다 우선한다.
+- 설정과 기본값: listen_addresses='localhost', port=5432, allowed_clients='', max_connections=100, shared_buffers=128MB(8kB 페이지 수로 환산, 단위 없으면 페이지 수),
+  lock_timeout=0, deadlock_timeout=1s, max_key_locks=1000000, autovacuum=on, autovacuum_naptime=60s, autovacuum_vacuum_threshold=50, autovacuum_vacuum_scale_factor=0.2,
+  checkpoint_timeout=5min, max_wal_size=256MB(체크포인트 유발 WAL 양), bgwriter_delay=200ms, bgwriter_lru_maxpages=100.
+- 기동 시 shared_buffers ≥ max_connections × 16 + 64 페이지를 검사한다 (세션당 동시 pin 상한 추정 16). 근거: clock-sweep의 give-up 규칙은 pool이 동시 pin 수보다 충분히 커야 한다 (docs/notes.md).
+- 종료: SIGINT/SIGTERM을 받으면 새 접속을 받지 않고, 각 세션에 FATAL 57P01을 보내고 소켓을 닫는다 (실행 중인 문장은 끝까지 실행된다). 최대 5초 기다린 뒤 체크포인트를 하고 프로세스를 끝낸다. 끝나지 않은 트랜잭션은 다음 기동 시 복구로 abort된다.
+  근거: 세션 스레드는 동기 read에 묶여 있어 소켓을 닫는 것이 유일한 깨우기 방법이다. 커밋은 동기라 체크포인트 없이 끝나도 정합성은 같고, 체크포인트는 다음 기동의 redo를 줄인다.
+- 로그(r15): stderr에 `시각 수준 [pid] 메시지` 한 줄씩 (접속·종료·FATAL·기동·종료 단계·autovacuum 오류). 자체 구현, 의존성 없음.
+
+[프로토콜] (r15)
+- 프로토콜 3.0. 클라이언트가 3.x(x>0)를 요청하면 NegotiateProtocolVersion으로 3.0을 알린다. SSLRequest와 GSSENCRequest에는 'N'.
+- startup 후 AuthenticationOk, ParameterStatus(server_version=18.0, server_encoding/client_encoding=UTF8, DateStyle=ISO, MDY, IntervalStyle=postgres, TimeZone=UTC, integer_datetimes=on, standard_conforming_strings=on, is_superuser=on, application_name, session_authorization), BackendKeyData(pid = 세션 번호, 비밀 키), ReadyForQuery.
+  client_encoding이 UTF8(대소문자·하이픈 무시) 이외면 FATAL 22023.
+- CancelRequest는 받고 연결을 닫는다. 실행 중인 문장을 중단하는 기능은 없다 (실행기에 인터럽트 지점이 없음).
+- simple query: 문장마다 RowDescription/DataRow(텍스트)/CommandComplete, 빈 문자열은 EmptyQueryResponse, notice는 NoticeResponse, 오류는 ErrorResponse(S, V, C, M) 후 나머지 문장을 건너뛴다. ReadyForQuery의 상태는 Session::status.
+- extended query: Parse(이름 있는/없는 문장, $n 파라미터, 지정된 타입 OID), Bind(파라미터와 결과 모두 텍스트·바이너리 형식, 타입별 PG 바이너리 표현), Describe(S: ParameterDescription + RowDescription 또는 NoData, P: RowDescription 또는 NoData), Execute(max_rows가 있으면 PortalSuspended로 나눠 보냄), Close, Flush, Sync.
+  오류가 나면 Sync까지 메시지를 버린다. 이름 없는 문장/포털은 다음 Parse/Bind가 덮어쓴다.
+- 파라미터는 Bind 시 문장 AST의 $n 자리를 리터럴로 바꾼다: 텍스트 값은 문자열 리터럴(unknown 타입, 문맥 타입을 따름), Parse가 타입 OID를 지정했으면 그 타입으로 CAST, NULL은 NULL.
+  ParameterDescription은 지정된 타입, 지정되지 않았으면 text(25)로 알린다 (PG는 문맥에서 추론).
+  근거: 바인더에 파라미터 타입 추론을 넣지 않고 PG의 unknown 리터럴 규칙을 재사용한다. 문장은 Bind마다 다시 바인딩·계획한다 (계획 캐시 없음).
+- Describe P의 결과 컬럼은 실행 없이 바인딩만 해서 구한다 (블록 안이면 그 트랜잭션, 아니면 버리는 트랜잭션).
+- extended query의 Execute도 simple query처럼 블록 밖이면 문장 단위 자동 커밋이다 (PG는 Sync까지 묵시적 트랜잭션 하나).
+
+[세션 설정] (r15)
+- SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(UTC만), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(0만), transaction_isolation(SHOW).
+  알 수 없는 이름은 42704. SET은 트랜잭션과 무관하게 즉시 적용된다 (PG는 롤백되면 되돌림). SET LOCAL은 0A000.
+- version()은 'PostgreSQL 18.0 (mydb 0.1.0)', current_database(), current_user를 지원한다.
+- pg_stat_activity(pid, datname, usename, application_name, client_addr, backend_start, xact_start, state, query)와 pg_locks(locktype, relation, transactionid, mode, granted, pid)는 pg_stat_user_tables처럼 조회 시 계산하는 가상 relation이다.
 
 [데이터 타입]
 - INT4, INT8, BOOL, TEXT, VARCHAR(n), FLOAT8, TIMESTAMP(타임존 없음).
@@ -445,6 +487,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   제안: 로그 우선. tracing 크레이트로 1단계부터 구조화 로그(세션 ID, xid, LSN 필드).
   통계 뷰(pg_stat_activity, pg_stat_user_tables, pg_locks)는 12단계 통계 수집 시 함께 노출.
   (r14: pg_stat_user_tables는 12단계에서 decisions로 반영, pg_stat_activity와 pg_locks는 13단계)
+  (r15: pg_stat_activity·pg_locks와 자체 stderr 로거는 13단계 decisions로 반영. tracing 크레이트 도입 여부는 미결로 남긴다)
 
 [미결]
 - 복제/witness 채널의 인증: 노드 간 WAL 스트림, 승격 명령, witness 통신을 trust + IP 목록으로 둘지, 별도 인증(공유 비밀, mTLS 등)을 둘지. 14단계 전 결정.
