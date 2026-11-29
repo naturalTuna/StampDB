@@ -34,7 +34,8 @@ moved into `DESIGN.md`.
   unpinned frame exists (observed in tests with frames == threads).
 - PostgreSQL has the same property and relies on shared_buffers being much
   larger than the number of concurrent pins.
-- Plan: when `max_connections` exists (step 13), validate at startup that
-  the pool size is well above `max_connections × max pins per session`.
+- Done in step 13 (DESIGN r15): the server refuses to start unless
+  shared_buffers >= max_connections × 16 + 64 pages. The 16 pins per
+  session is an estimate, not a measured bound.
   Tests size pools as `threads × max pins per thread + slack` and treat
   Exhausted under that sizing as a failure.

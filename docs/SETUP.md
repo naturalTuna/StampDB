@@ -64,6 +64,20 @@ MYDB_PSQL=$HOME/pg18/bin/psql PGHOST=/tmp PGPORT=54321 PGUSER=postgres \
   cargo test --test sqllogic -- --ignored complete_with_postgres
 ```
 
+## 서버 실행 (DESIGN r15)
+
+```sh
+cargo build --release
+./target/release/mydb initdb -D ~/mydbdata          # 클러스터와 기본 mydb.conf 생성
+./target/release/mydb server -D ~/mydbdata -c port=55432
+~/pg18/bin/psql -h 127.0.0.1 -p 55432 -U me -d mydb  # 아무 psql/libpq 클라이언트 (trust)
+```
+
+- 데이터 디렉터리도 O_DIRECT가 되는 파일시스템이어야 한다 (/tmp가 tmpfs면 안 된다).
+- 설정은 `<dir>/mydb.conf`(PG 형식)와 `-c 이름=값`. 외부 주소는 `listen_addresses`와 `allowed_clients`(IP/CIDR)를 둘 다 지정해야 접속된다.
+- 종료는 Ctrl+C 또는 `kill -TERM <pid>` (세션에 57P01을 보내고 체크포인트 후 종료).
+- 실제 psql로 서버를 확인하는 테스트: `MYDB_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
+
 ## Claude Code로 이어서 작업하기
 
 1. 저장소 루트에서 Claude Code를 실행한다. `CLAUDE.md`가 자동으로 읽힌다.
