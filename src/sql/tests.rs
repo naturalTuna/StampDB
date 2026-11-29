@@ -1248,3 +1248,114 @@ fn pg_stat_user_tables_view() {
         code::UNDEFINED_TABLE
     );
 }
+
+#[test]
+fn set_show_reset() {
+    let db = db();
+    let mut s = db.session();
+    assert_eq!(q(&mut s, "SHOW lock_timeout"), rows(&[&["10s"]]));
+    let r = s.execute("SET application_name = 'psql'").unwrap();
+    assert_eq!(r[0].tag, "SET");
+    assert_eq!(
+        r[0].reports,
+        vec![("application_name".to_owned(), "psql".to_owned())]
+    );
+    assert_eq!(q(&mut s, "SHOW application_name"), rows(&[&["psql"]]));
+    let r = s.execute("SHOW DateStyle").unwrap();
+    assert_eq!(r[0].columns[0].name, "datestyle");
+    assert_eq!(format_value(&r[0].rows[0][0]).unwrap(), "ISO, MDY");
+    ok(&mut s, "SET extra_float_digits = 3");
+    ok(&mut s, "SET client_encoding TO 'UTF8'");
+    ok(&mut s, "SET TIME ZONE 'UTC'");
+    ok(&mut s, "SET search_path = public, \"$user\"");
+    assert_eq!(q(&mut s, "SHOW search_path"), rows(&[&["public, $user"]]));
+    ok(
+        &mut s,
+        "SET default_transaction_isolation = 'repeatable read'",
+    );
+    assert_eq!(
+        q(&mut s, "SHOW TRANSACTION ISOLATION LEVEL"),
+        rows(&[&["repeatable read"]])
+    );
+    ok(&mut s, "BEGIN ISOLATION LEVEL READ COMMITTED");
+    assert_eq!(
+        q(&mut s, "SHOW transaction_isolation"),
+        rows(&[&["read committed"]])
+    );
+    ok(&mut s, "COMMIT");
+    ok(&mut s, "RESET default_transaction_isolation");
+    assert_eq!(
+        q(&mut s, "SHOW transaction_isolation"),
+        rows(&[&["read committed"]])
+    );
+    ok(&mut s, "SET lock_timeout = 0");
+    assert_eq!(q(&mut s, "SHOW lock_timeout"), rows(&[&["0"]]));
+    assert_eq!(ok(&mut s, "RESET ALL"), "RESET");
+    assert_eq!(q(&mut s, "SHOW lock_timeout"), rows(&[&["10s"]]));
+    assert_eq!(q(&mut s, "SHOW application_name"), rows(&[&[""]]));
+    assert_eq!(q(&mut s, "SHOW max_connections"), rows(&[&["100"]]));
+
+    assert_eq!(fails(&mut s, "SET nope = 1").code, code::UNDEFINED_OBJECT);
+    assert_eq!(fails(&mut s, "SHOW nope").code, code::UNDEFINED_OBJECT);
+    assert_eq!(
+        fails(&mut s, "SET LOCAL lock_timeout = 1").code,
+        code::FEATURE_NOT_SUPPORTED
+    );
+    assert_eq!(
+        fails(&mut s, "SET client_encoding = 'LATIN1'").code,
+        code::INVALID_PARAMETER_VALUE
+    );
+    // Errors in a block fail it; SET is not undone by ROLLBACK.
+    ok(&mut s, "BEGIN");
+    ok(&mut s, "SET application_name = 'x'");
+    assert_eq!(fails(&mut s, "SET nope = 1").code, code::UNDEFINED_OBJECT);
+    assert_eq!(s.status(), 'E');
+    assert_eq!(
+        fails(&mut s, "SHOW lock_timeout").code,
+        code::IN_FAILED_SQL_TRANSACTION
+    );
+    ok(&mut s, "ROLLBACK");
+    assert_eq!(q(&mut s, "SHOW application_name"), rows(&[&["x"]]));
+}
+
+#[test]
+fn lock_timeout_setting_applies_to_lock_waits() {
+    let db = db();
+    let mut a = db.session();
+    let mut b = db.session();
+    ok(&mut a, "CREATE TABLE t (id int PRIMARY KEY, v int)");
+    ok(&mut a, "INSERT INTO t VALUES (1, 0)");
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE t SET v = 1 WHERE id = 1");
+    ok(&mut b, "BEGIN");
+    // Set inside the block: applies to this transaction's next wait.
+    ok(&mut b, "SET lock_timeout = '50ms'");
+    let start = std::time::Instant::now();
+    assert_eq!(
+        fails(&mut b, "UPDATE t SET v = 2 WHERE id = 1").code,
+        code::LOCK_NOT_AVAILABLE
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+    ok(&mut b, "ROLLBACK");
+    ok(&mut a, "COMMIT");
+}
+
+#[test]
+fn session_functions() {
+    let db = db();
+    let mut s = db.session();
+    s.set_identity("alice", "shop");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT current_user, session_user, current_database(), current_schema()"
+        ),
+        rows(&[&["alice", "alice", "shop", "public"]])
+    );
+    let v = q(&mut s, "SELECT version()");
+    assert!(v[0][0].starts_with("PostgreSQL 18.0 (mydb "), "{v:?}");
+    assert_eq!(
+        q(&mut s, "SELECT upper(current_user) || '!'"),
+        rows(&[&["ALICE!"]])
+    );
+}

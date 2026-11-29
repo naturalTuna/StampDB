@@ -13,6 +13,7 @@ pub mod plan;
 pub mod planner;
 pub mod ri;
 pub mod session;
+pub mod settings;
 pub mod sysviews;
 pub mod writer;
 
@@ -20,4 +21,4 @@ pub mod writer;
 mod tests;
 
 pub use autovacuum::{Autovacuum, AutovacuumConfig};
-pub use session::{Database, QueryResult, Session};
+pub use session::{Database, DbOptions, QueryResult, Session};

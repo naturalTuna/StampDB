@@ -11,12 +11,15 @@ use sqlparser::ast;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use super::binder::{Binder, Bound, ConstraintDef, Kind, Rules, Utility, classify, parse_expr};
+use super::binder::{
+    Binder, Bound, ConstraintDef, Env as BindEnv, Kind, Rules, Utility, classify, parse_expr,
+};
 use super::error::{Result, SqlError, code};
 use super::exec::{self, ExecEnv};
 use super::expr::{Expr, is_true};
 use super::plan::{OutCol, Plan};
 use super::planner;
+use super::settings::{self, Settings};
 use super::writer::Writer;
 use crate::access::btree::BTree;
 use crate::access::heap::{HeapFile, TmResult};
@@ -39,16 +42,43 @@ pub struct Database {
     locks: Arc<LockManager>,
     policy: WaitPolicy,
     stats: Arc<StatsCollector>,
+    max_connections: usize,
+}
+
+/// Settings of a database instance.
+#[derive(Debug, Clone, Copy)]
+pub struct DbOptions {
+    /// Default lock waiting policy of sessions.
+    pub policy: WaitPolicy,
+    /// Shown by SHOW max_connections (the server enforces it).
+    pub max_connections: usize,
+    pub max_key_locks: usize,
 }
 
 impl Database {
     pub fn new(engine: Arc<Engine>, policy: WaitPolicy) -> Result<Arc<Self>> {
+        Self::open(
+            engine,
+            DbOptions {
+                policy,
+                max_connections: 100,
+                max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
+            },
+        )
+    }
+
+    pub fn open(engine: Arc<Engine>, opts: DbOptions) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             catalog: Catalog::open(engine)?,
-            locks: Arc::new(LockManager::new()),
-            policy,
+            locks: Arc::new(LockManager::with_key_limit(opts.max_key_locks)),
+            policy: opts.policy,
             stats: Arc::new(StatsCollector::new()),
+            max_connections: opts.max_connections,
         }))
+    }
+
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -113,14 +143,20 @@ impl Database {
         Session {
             db: self.clone(),
             state: State::Idle,
-            default_isolation: Isolation::ReadCommitted,
+            settings: self.default_settings(),
+            user: "mydb".to_owned(),
+            database: "mydb".to_owned(),
         }
     }
 
-    fn begin(&self, isolation: Isolation) -> Transaction {
+    /// Settings a new session starts with.
+    pub fn default_settings(&self) -> Settings {
+        Settings::new(self.policy.lock_timeout, self.policy.deadlock_timeout)
+    }
+
+    fn begin(&self, isolation: Isolation, policy: WaitPolicy) -> Transaction {
         let tm: Arc<dyn TransactionManager> = self.engine().txn().clone();
-        Transaction::begin(tm, self.locks.clone(), isolation, self.policy)
-            .with_stats(self.stats.clone())
+        Transaction::begin(tm, self.locks.clone(), isolation, policy).with_stats(self.stats.clone())
     }
 }
 
@@ -134,6 +170,8 @@ pub struct QueryResult {
     pub tag: String,
     /// NOTICE/WARNING messages raised by the statement.
     pub notices: Vec<String>,
+    /// Reported parameters whose value changed (ParameterStatus).
+    pub reports: Vec<(String, String)>,
 }
 
 impl QueryResult {
@@ -143,6 +181,7 @@ impl QueryResult {
             rows: Vec::new(),
             tag: tag.into(),
             notices: Vec::new(),
+            reports: Vec::new(),
         }
     }
 
@@ -166,7 +205,9 @@ enum State {
 pub struct Session {
     db: Arc<Database>,
     state: State,
-    default_isolation: Isolation,
+    settings: Settings,
+    user: String,
+    database: String,
 }
 
 /// Parses SQL text (PostgreSQL dialect).
@@ -183,6 +224,103 @@ impl Session {
             State::Block(_) => 'T',
             State::Failed => 'E',
         }
+    }
+
+    /// Sets who is connected (startup message `user` and `database`).
+    pub fn set_identity(&mut self, user: &str, database: &str) {
+        self.user = user.to_owned();
+        self.database = database.to_owned();
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    fn env_for_binder(&self) -> BindEnv<'_> {
+        BindEnv {
+            stats: &self.db.stats,
+            user: &self.user,
+            database: &self.database,
+        }
+    }
+
+    /// The lock waiting policy of this session's transactions.
+    fn policy(&self) -> WaitPolicy {
+        WaitPolicy {
+            lock_timeout: self.settings.lock_timeout,
+            deadlock_timeout: self.settings.deadlock_timeout,
+        }
+    }
+
+    fn begin(&self, isolation: Option<Isolation>) -> Transaction {
+        self.db.begin(
+            isolation.unwrap_or(self.settings.default_isolation),
+            self.policy(),
+        )
+    }
+
+    /// SET, SHOW, and RESET (`txn`: the open block's transaction, which
+    /// picks up a new lock_timeout at once).
+    fn session_command(
+        &mut self,
+        txn: Option<&mut Transaction>,
+        u: &Utility,
+    ) -> Result<QueryResult> {
+        let defaults = self.db.default_settings();
+        let r = match u {
+            Utility::Set { name, value } => {
+                let name = self.settings.set(name, value.as_deref(), &defaults)?;
+                let mut r = QueryResult::tag("SET");
+                if settings::is_reported(name) {
+                    let (n, v) = self.settings.show(name, None, 0)?;
+                    r.reports.push((n.to_owned(), v));
+                }
+                r
+            }
+            Utility::Reset(name) => {
+                let mut r = QueryResult::tag("RESET");
+                match name {
+                    Some(n) => {
+                        let name = self.settings.set(n, None, &defaults)?;
+                        if settings::is_reported(name) {
+                            let (n, v) = self.settings.show(name, None, 0)?;
+                            r.reports.push((n.to_owned(), v));
+                        }
+                    }
+                    None => {
+                        self.settings = defaults;
+                        let (n, v) = self.settings.show("application_name", None, 0)?;
+                        r.reports.push((n.to_owned(), v));
+                    }
+                }
+                r
+            }
+            Utility::Show(name) => {
+                let iso = txn.as_ref().map(|t| t.isolation());
+                let (n, v) = self.settings.show(name, iso, self.db.max_connections())?;
+                QueryResult {
+                    columns: vec![OutCol {
+                        name: n.to_ascii_lowercase(),
+                        ty: crate::types::DataType::Text,
+                    }],
+                    rows: vec![vec![Value::Text(v)]],
+                    ..QueryResult::tag("SHOW")
+                }
+            }
+            _ => return Err(SqlError::internal("not a session command")),
+        };
+        if let Some(t) = txn {
+            t.set_policy(self.policy());
+        }
+        Ok(r)
     }
 
     /// Runs every statement in `sql`, stopping at the first error.
@@ -204,10 +342,10 @@ impl Session {
         let [stmt] = stmts.as_slice() else {
             return Err(SqlError::new(code::SYNTAX_ERROR, "expected one statement"));
         };
-        let mut t = self.db.begin(self.default_isolation);
+        let mut t = self.begin(None);
         t.statement_snapshot();
         let plan = match Binder::new(&self.db.catalog, &mut t)
-            .with_stats(&self.db.stats)
+            .with_env(self.env_for_binder())
             .bind(stmt)
         {
             Ok(Bound::Query { plan, .. }) => self.optimize(&mut t, plan),
@@ -243,7 +381,7 @@ impl Session {
                 ))
             }
             (State::Idle, Kind::Utility(Utility::Begin(iso))) => {
-                let t = self.db.begin(iso.unwrap_or(self.default_isolation));
+                let t = self.begin(iso);
                 self.state = State::Block(Box::new(t));
                 Ok(QueryResult::tag("BEGIN"))
             }
@@ -279,6 +417,21 @@ impl Session {
             }
             (State::Idle, Kind::Utility(Utility::SetTransaction(_))) => Ok(QueryResult::tag("SET")
                 .with_notice("WARNING: SET TRANSACTION can only be used in transaction blocks")),
+            (
+                State::Block(mut t),
+                Kind::Utility(u @ (Utility::Set { .. } | Utility::Show(_) | Utility::Reset(_))),
+            ) => {
+                let r = self.session_command(Some(&mut t), &u);
+                self.state = State::Block(t);
+                if r.is_err() {
+                    self.fail()?;
+                }
+                r
+            }
+            (
+                State::Idle,
+                Kind::Utility(u @ (Utility::Set { .. } | Utility::Show(_) | Utility::Reset(_))),
+            ) => self.session_command(None, &u),
             (State::Block(t), Kind::Utility(Utility::Vacuum { .. })) => {
                 self.state = State::Block(t);
                 self.fail()?;
@@ -303,7 +456,7 @@ impl Session {
                 r
             }
             (State::Idle, kind) => {
-                let mut t = self.db.begin(self.default_isolation);
+                let mut t = self.begin(None);
                 match self.run_in(&mut t, &kind) {
                     Ok(r) => {
                         t.commit()?;
@@ -322,7 +475,7 @@ impl Session {
     /// in its own transaction.
     fn vacuum(&self, name: Option<&str>) -> Result<QueryResult> {
         let cat = &self.db.catalog;
-        let mut t = self.db.begin(self.default_isolation);
+        let mut t = self.begin(None);
         t.statement_snapshot();
         let mut r = QueryResult::tag("VACUUM");
         let targets = match name {
@@ -367,7 +520,7 @@ impl Session {
             Kind::Utility(u) => self.utility(txn, u),
             Kind::Plannable(stmt) => {
                 let bound = Binder::new(&self.db.catalog, txn)
-                    .with_stats(&self.db.stats)
+                    .with_env(self.env_for_binder())
                     .bind(stmt)?;
                 self.execute_bound(txn, bound)
             }
@@ -489,7 +642,10 @@ impl Session {
             | Utility::Commit
             | Utility::Rollback
             | Utility::SetTransaction(_)
-            | Utility::Vacuum { .. } => Err(SqlError::internal(
+            | Utility::Vacuum { .. }
+            | Utility::Set { .. }
+            | Utility::Show(_)
+            | Utility::Reset(_) => Err(SqlError::internal(
                 "transaction control or VACUUM inside a statement",
             )),
         }
@@ -660,6 +816,7 @@ impl Session {
                     columns,
                     rows,
                     notices: Vec::new(),
+                    reports: Vec::new(),
                 })
             }
             Bound::Insert {

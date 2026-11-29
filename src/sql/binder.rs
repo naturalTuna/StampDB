@@ -86,6 +86,14 @@ pub enum Utility {
     Vacuum {
         table: Option<String>,
     },
+    /// SET name = value (`None`: DEFAULT).
+    Set {
+        name: String,
+        value: Option<String>,
+    },
+    Show(String),
+    /// RESET name, or RESET ALL (`None`).
+    Reset(Option<String>),
 }
 
 /// A table constraint as written in CREATE TABLE.
@@ -454,6 +462,39 @@ fn is_default_keyword(e: &ast::Expr) -> bool {
     matches!(e, ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"))
 }
 
+/// The value of SET as text (`None` for DEFAULT); several values are
+/// joined with ", " as PostgreSQL does for list parameters.
+fn set_value(values: &[ast::Expr]) -> Result<Option<String>> {
+    if let [v] = values
+        && is_default_keyword(v)
+    {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    for v in values {
+        parts.push(match v {
+            ast::Expr::Value(v) => match &v.value {
+                ast::Value::SingleQuotedString(s) => s.clone(),
+                ast::Value::Number(n, _) => n.clone(),
+                ast::Value::Boolean(b) => b.to_string(),
+                other => return Err(SqlError::unsupported(format!("SET value {other}"))),
+            },
+            ast::Expr::Identifier(i) => ident(i),
+            ast::Expr::UnaryOp {
+                op: ast::UnaryOperator::Minus,
+                expr,
+            } => match expr.as_ref() {
+                ast::Expr::Value(v) if matches!(v.value, ast::Value::Number(..)) => {
+                    format!("-{}", v.value)
+                }
+                other => return Err(SqlError::unsupported(format!("SET value -{other}"))),
+            },
+            other => return Err(SqlError::unsupported(format!("SET value {other}"))),
+        });
+    }
+    Ok(Some(parts.join(", ")))
+}
+
 /// Splits off statements that need no catalog binding.
 pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
     use ast::Statement as S;
@@ -555,6 +596,48 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                 if_not_exists: ci.if_not_exists,
             }
         }
+        S::Set(ast::Set::SingleAssignment {
+            scope,
+            hivevar: false,
+            variable,
+            values,
+        }) => {
+            if matches!(scope, Some(ast::ContextModifier::Local)) {
+                return Err(SqlError::unsupported("SET LOCAL"));
+            }
+            Utility::Set {
+                name: object_name(variable)?,
+                value: set_value(values)?,
+            }
+        }
+        S::Set(ast::Set::SetTimeZone {
+            local: false,
+            value,
+        }) => Utility::Set {
+            name: "TimeZone".to_owned(),
+            value: set_value(std::slice::from_ref(value))?,
+        },
+        S::ShowVariable { variable } => {
+            let words: Vec<String> = variable
+                .iter()
+                .map(|i| i.value.to_ascii_lowercase())
+                .collect();
+            let name = match words.join(" ").as_str() {
+                "transaction isolation level" => "transaction_isolation".to_owned(),
+                "time zone" => "TimeZone".to_owned(),
+                "all" => return Err(SqlError::unsupported("SHOW ALL")),
+                _ if variable.len() == 1 => ident(&variable[0]),
+                _ => return Err(SqlError::unsupported(format!("statement {stmt}"))),
+            };
+            Utility::Show(name)
+        }
+        S::Reset(r) => match &r.reset {
+            ast::Reset::ALL => Utility::Reset(None),
+            ast::Reset::ConfigurationParameter(n) => Utility::Reset(Some(object_name(n)?)),
+            ast::Reset::SessionAuthorization => {
+                return Err(SqlError::unsupported(format!("statement {stmt}")));
+            }
+        },
         S::Vacuum(v) => {
             if v.full
                 || v.sort_only
@@ -837,8 +920,17 @@ pub struct Binder<'a> {
     txn: &'a mut Transaction,
     aggs: Vec<AggCall>,
     in_agg: bool,
-    /// Statistics for the statistics views (none: the views are empty).
-    stats: Option<&'a StatsCollector>,
+    /// The session and database the statement runs in (none: system
+    /// views are empty and session functions return defaults).
+    env: Option<Env<'a>>,
+}
+
+/// What a statement may see of its session and database.
+#[derive(Clone, Copy)]
+pub struct Env<'a> {
+    pub stats: &'a StatsCollector,
+    pub user: &'a str,
+    pub database: &'a str,
 }
 
 impl<'a> Binder<'a> {
@@ -848,13 +940,13 @@ impl<'a> Binder<'a> {
             txn,
             aggs: Vec::new(),
             in_agg: false,
-            stats: None,
+            env: None,
         }
     }
 
-    /// Lets queries read the statistics views from `stats`.
-    pub fn with_stats(mut self, stats: &'a StatsCollector) -> Self {
-        self.stats = Some(stats);
+    /// Gives queries the session's view of the database.
+    pub fn with_env(mut self, env: Env<'a>) -> Self {
+        self.env = Some(env);
         self
     }
 
@@ -987,7 +1079,7 @@ impl<'a> Binder<'a> {
             } if with_hints.is_empty() => {
                 let tname = object_name(name)?;
                 let empty = StatsCollector::new();
-                let stats = self.stats.unwrap_or(&empty);
+                let stats = self.env.map_or(&empty, |e| e.stats);
                 if let Some(v) = sysviews::view(&tname, self.cat, self.txn, stats)? {
                     return view_factor(&tname, alias.as_ref(), v);
                 }
@@ -2197,6 +2289,9 @@ impl<'a> Binder<'a> {
 
     fn bind_function(&mut self, f: &ast::Function, scope: &Scope, clause: Clause) -> Result<BExpr> {
         let name = object_name(&f.name)?;
+        if let Some(v) = self.session_function(&name, &f.args) {
+            return Ok(BExpr::known(Expr::Const(Value::Text(v)), DataType::Text));
+        }
         if f.filter.is_some() || f.over.is_some() || !f.within_group.is_empty() {
             return Err(SqlError::unsupported(format!("function call {f}")));
         }
@@ -2313,6 +2408,24 @@ impl<'a> Binder<'a> {
             }
             _ => return Err(no_func(&args)),
         })
+    }
+
+    /// Functions answered from the session: version(), current_database(),
+    /// current_schema[()], and current_user / session_user / user.
+    fn session_function(&self, name: &str, args: &ast::FunctionArguments) -> Option<String> {
+        let no_parens = matches!(args, ast::FunctionArguments::None);
+        let empty = match args {
+            ast::FunctionArguments::List(l) => l.args.is_empty() && l.clauses.is_empty(),
+            _ => false,
+        };
+        let user = self.env.map_or("mydb", |e| e.user);
+        match name {
+            "version" if empty => Some(super::settings::version_string()),
+            "current_database" if empty => Some(self.env.map_or("mydb", |e| e.database).to_owned()),
+            "current_schema" if empty || no_parens => Some("public".to_owned()),
+            "current_user" | "session_user" | "user" if no_parens => Some(user.to_owned()),
+            _ => None,
+        }
     }
 
     fn bind_aggregate(

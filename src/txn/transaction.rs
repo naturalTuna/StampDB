@@ -106,6 +106,11 @@ impl Transaction {
         self.counts.entry(oid).or_default().deleted += 1;
     }
 
+    /// Changes how later lock waits of this transaction behave.
+    pub fn set_policy(&mut self, policy: WaitPolicy) {
+        self.policy = policy;
+    }
+
     pub fn id(&self) -> TxnId {
         self.id
     }
