@@ -2,8 +2,19 @@
 //! Ignored by default: run with the path of a PostgreSQL 18 psql, e.g.
 //! `MYDB_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
+use std::io::Write;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const SCRIPT: &str = r"
+CREATE TABLE acct (id int PRIMARY KEY, owner text NOT NULL, bal int CHECK (bal >= 0));
+INSERT INTO acct VALUES (1, 'kim', 100), (2, 'lee', 50);
+UPDATE acct SET bal = bal - 70 WHERE id = 2;
+SELECT id, owner, bal + $1 AS more FROM acct WHERE id >= $2 ORDER BY id \bind 1000 1 \g
+SELECT owner FROM acct WHERE id = $1 \parse q1
+\bind_named q1 2 \g
+SELECT current_user, current_database();
+";
 
 #[test]
 #[ignore = "needs MYDB_PSQL"]
@@ -40,9 +51,9 @@ fn psql_session() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err() {
-        assert!(std::time::Instant::now() < deadline, "server did not start");
+        assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
     let mut child = Command::new(&psql)
@@ -64,12 +75,11 @@ fn psql_session() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    use std::io::Write;
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(script.as_bytes())
+        .write_all(SCRIPT.as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
     let _ = Command::new("kill")
