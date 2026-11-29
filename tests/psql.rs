@@ -1,0 +1,97 @@
+//! The server with a real psql (libpq), simple and extended protocol.
+//! Ignored by default: run with the path of a PostgreSQL 18 psql, e.g.
+//! `MYDB_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
+
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+#[test]
+#[ignore = "needs MYDB_PSQL"]
+fn psql_session() {
+    let Ok(psql) = std::env::var("MYDB_PSQL") else {
+        panic!("set MYDB_PSQL to a psql binary");
+    };
+    let bin = env!("CARGO_BIN_EXE_mydb");
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = dir.path().join("data");
+    assert!(
+        Command::new(bin)
+            .args(["initdb", "-D"])
+            .arg(&data)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let mut server = Command::new(bin)
+        .args(["server", "-D"])
+        .arg(&data)
+        .args([
+            "-c",
+            &format!("port={port}"),
+            "-c",
+            "listen_addresses=127.0.0.1",
+        ])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err() {
+        assert!(std::time::Instant::now() < deadline, "server did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut child = Command::new(&psql)
+        .args([
+            "-X",
+            "-A",
+            "-t",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port,
+            "-U",
+            "alice",
+            "-d",
+            "shop",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = Command::new("kill")
+        .args(["-TERM", &server.id().to_string()])
+        .status();
+    assert!(server.wait().unwrap().success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stdout.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(),
+        [
+            "CREATE TABLE",
+            "INSERT 0 2",
+            "1|kim|1100",
+            "2|lee|1050",
+            "lee",
+            "alice|shop"
+        ],
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("violates check constraint \"acct_bal_check\""),
+        "{stderr}"
+    );
+}
