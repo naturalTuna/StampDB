@@ -392,6 +392,35 @@ impl Session {
         Ok(r)
     }
 
+    /// Parses `sql`; a syntax error fails an open block, as running it
+    /// would.
+    pub fn parse_statements(&mut self, sql: &str) -> Result<Vec<ast::Statement>> {
+        match parse(sql) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                self.fail()?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Fails an open block (an error outside statement execution, such as
+    /// a bad Bind message).
+    pub fn fail_block(&mut self) -> Result<()> {
+        self.fail()
+    }
+
+    /// Sets a parameter given in the startup message.
+    pub fn set_parameter(&mut self, name: &str, value: &str) -> Result<()> {
+        let defaults = self.db.default_settings();
+        self.settings.set(name, Some(value), &defaults)?;
+        let app = self.settings.application_name.clone();
+        self.db
+            .activity
+            .update(self.pid, |b| b.application_name = app);
+        Ok(())
+    }
+
     /// Runs every statement in `sql`, stopping at the first error.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
         let stmts = match parse(sql) {
