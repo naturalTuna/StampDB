@@ -6,6 +6,7 @@ pub mod error;
 pub mod expr;
 
 pub use error::{Result, SqlError};
+pub mod activity;
 pub mod autovacuum;
 pub mod binder;
 pub mod exec;

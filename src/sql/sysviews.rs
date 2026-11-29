@@ -1,9 +1,12 @@
-//! System views computed when queried (no stored rows): the statistics
-//! views of PostgreSQL's pg_catalog. Only pg_stat_user_tables so far
-//! (DESIGN r14), with a subset of its columns.
+//! System views computed when queried (no stored rows), with a subset of
+//! the columns of PostgreSQL's: pg_stat_user_tables (DESIGN r14),
+//! pg_stat_activity and pg_locks (r15). Without a session environment
+//! the views are empty.
 
+use super::binder::Env;
 use super::error::Result;
 use crate::catalog::Catalog;
+use crate::lock::LockTag;
 use crate::stats::StatsCollector;
 use crate::txn::Transaction;
 use crate::types::{DataType, Value};
@@ -20,12 +23,103 @@ pub fn view(
     name: &str,
     cat: &Catalog,
     txn: &mut Transaction,
-    stats: &StatsCollector,
+    env: Option<Env<'_>>,
 ) -> Result<Option<ViewRows>> {
-    match name {
-        "pg_stat_user_tables" => Ok(Some(stat_user_tables(cat, txn, stats)?)),
-        _ => Ok(None),
+    let mut v = match name {
+        "pg_stat_user_tables" => {
+            let empty = StatsCollector::new();
+            stat_user_tables(cat, txn, env.map_or(&empty, |e| e.stats))?
+        }
+        "pg_stat_activity" => stat_activity(env),
+        "pg_locks" => locks(env),
+        _ => return Ok(None),
+    };
+    if env.is_none() {
+        v.rows.clear();
     }
+    Ok(Some(v))
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.to_owned())
+}
+
+fn stat_activity(env: Option<Env<'_>>) -> ViewRows {
+    use DataType::{Int4, Text, Timestamp};
+    let columns = vec![
+        ("pid", Int4),
+        ("datname", Text),
+        ("usename", Text),
+        ("application_name", Text),
+        ("client_addr", Text),
+        ("backend_start", Timestamp),
+        ("xact_start", Timestamp),
+        ("state", Text),
+        ("query", Text),
+    ];
+    let rows = env
+        .map(|e| e.activity.snapshot())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| {
+            vec![
+                Value::Int4(i32::try_from(b.pid).unwrap_or(i32::MAX)),
+                text(&b.database),
+                text(&b.user),
+                text(&b.application_name),
+                b.client_addr.as_deref().map_or(Value::Null, text),
+                Value::Timestamp(b.backend_start),
+                b.xact_start.map_or(Value::Null, Value::Timestamp),
+                text(b.state.name()),
+                text(&b.query),
+            ]
+        })
+        .collect();
+    ViewRows { columns, rows }
+}
+
+fn locks(env: Option<Env<'_>>) -> ViewRows {
+    use DataType::{Bool, Int4, Int8, Text};
+    let columns = vec![
+        ("locktype", Text),
+        ("relation", Int8),
+        ("transactionid", Int8),
+        ("mode", Text),
+        ("granted", Bool),
+        ("pid", Int4),
+    ];
+    let mut rows = Vec::new();
+    if let Some(e) = env {
+        let backends = e.activity.snapshot();
+        for l in e.locks.snapshot() {
+            let (kind, rel, xid) = match &l.tag {
+                LockTag::Relation(r) => ("relation", Value::Int8(i64::from(r.0)), Value::Null),
+                LockTag::Transaction(x) => (
+                    "transactionid",
+                    Value::Null,
+                    Value::Int8(i64::try_from(x.0).unwrap_or(i64::MAX)),
+                ),
+                // Foreign key locks on a unique index key (no PostgreSQL
+                // counterpart: it uses tuple locks).
+                LockTag::Key { index, .. } => ("key", Value::Int8(i64::from(index.0)), Value::Null),
+            };
+            let pid = backends
+                .iter()
+                .find(|b| b.txn == Some(l.owner))
+                .map_or(Value::Null, |b| {
+                    Value::Int4(i32::try_from(b.pid).unwrap_or(i32::MAX))
+                });
+            rows.push(vec![
+                text(kind),
+                rel,
+                xid,
+                text(l.mode.pg_name()),
+                Value::Bool(l.granted),
+                pid,
+            ]);
+        }
+    }
+    ViewRows { columns, rows }
 }
 
 fn stat_user_tables(

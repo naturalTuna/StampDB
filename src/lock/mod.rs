@@ -175,9 +175,48 @@ impl Default for LockManager {
     }
 }
 
+/// One granted or awaited lock (pg_locks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockInfo {
+    pub tag: LockTag,
+    pub mode: LockMode,
+    pub owner: TxnId,
+    pub granted: bool,
+}
+
 impl LockManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// All locks held or waited for right now: one entry per owner and
+    /// mode (waiters after holders of the same lock).
+    pub fn snapshot(&self) -> Vec<LockInfo> {
+        let table = self.table.lock();
+        let mut out = Vec::new();
+        for (tag, st) in table.iter() {
+            for (&owner, counts) in &st.holders {
+                for m in LockMode::ALL {
+                    if counts[m.index()] > 0 {
+                        out.push(LockInfo {
+                            tag: tag.clone(),
+                            mode: m,
+                            owner,
+                            granted: true,
+                        });
+                    }
+                }
+            }
+            for w in &st.waiters {
+                out.push(LockInfo {
+                    tag: tag.clone(),
+                    mode: w.mode,
+                    owner: w.owner,
+                    granted: false,
+                });
+            }
+        }
+        out
     }
 
     /// A lock manager holding at most `max_keys` key locks.

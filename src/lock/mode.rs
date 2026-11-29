@@ -37,6 +37,20 @@ impl LockMode {
         AccessExclusive,
     ];
 
+    /// The name PostgreSQL's pg_locks shows.
+    pub fn pg_name(self) -> &'static str {
+        match self {
+            AccessShare => "AccessShareLock",
+            RowShare => "RowShareLock",
+            RowExclusive => "RowExclusiveLock",
+            ShareUpdateExclusive => "ShareUpdateExclusiveLock",
+            Share => "ShareLock",
+            ShareRowExclusive => "ShareRowExclusiveLock",
+            Exclusive => "ExclusiveLock",
+            AccessExclusive => "AccessExclusiveLock",
+        }
+    }
+
     pub fn index(self) -> usize {
         self as usize
     }

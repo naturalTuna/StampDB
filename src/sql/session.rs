@@ -11,6 +11,7 @@ use sqlparser::ast;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
+use super::activity::{Activity, BackendState};
 use super::binder::{
     Binder, Bound, ConstraintDef, Env as BindEnv, Kind, Rules, Utility, classify, parse_expr,
 };
@@ -28,6 +29,7 @@ use crate::access::visibility::Me;
 use crate::catalog::{Catalog, Column, ConstraintKind, NewConstraint, RelKind, RelationInfo};
 use crate::lock::LockMode;
 use crate::lock::{LockManager, WaitPolicy};
+use crate::stats::now_micros;
 use crate::stats::{StatsCollector, VacuumReport};
 use crate::txn::{Isolation, Transaction, TransactionManager};
 use crate::types::Value;
@@ -43,6 +45,7 @@ pub struct Database {
     policy: WaitPolicy,
     stats: Arc<StatsCollector>,
     max_connections: usize,
+    activity: Activity,
 }
 
 /// Settings of a database instance.
@@ -74,7 +77,13 @@ impl Database {
             policy: opts.policy,
             stats: Arc::new(StatsCollector::new()),
             max_connections: opts.max_connections,
+            activity: Activity::default(),
         }))
+    }
+
+    /// What every session is doing.
+    pub fn activity(&self) -> &Activity {
+        &self.activity
     }
 
     pub fn max_connections(&self) -> usize {
@@ -146,6 +155,7 @@ impl Database {
             settings: self.default_settings(),
             user: "mydb".to_owned(),
             database: "mydb".to_owned(),
+            pid: self.activity.register("mydb", "mydb"),
         }
     }
 
@@ -208,6 +218,14 @@ pub struct Session {
     settings: Settings,
     user: String,
     database: String,
+    /// The session's number (pg_stat_activity.pid, BackendKeyData).
+    pid: u32,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.db.activity.remove(self.pid);
+    }
 }
 
 /// Parses SQL text (PostgreSQL dialect).
@@ -230,6 +248,44 @@ impl Session {
     pub fn set_identity(&mut self, user: &str, database: &str) {
         self.user = user.to_owned();
         self.database = database.to_owned();
+        self.db.activity.update(self.pid, |b| {
+            b.user = user.to_owned();
+            b.database = database.to_owned();
+        });
+    }
+
+    /// Records the client's network address (pg_stat_activity).
+    pub fn set_client_addr(&self, addr: &str) {
+        self.db
+            .activity
+            .update(self.pid, |b| b.client_addr = Some(addr.to_owned()));
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Marks the session active running `query` (pg_stat_activity).
+    pub fn begin_statement(&self, query: &str) {
+        let in_block = self.status() != 'I';
+        self.db.activity.update(self.pid, |b| {
+            b.state = BackendState::Active;
+            b.query = query.to_owned();
+            if !in_block || b.xact_start.is_none() {
+                b.xact_start = Some(now_micros());
+            }
+        });
+    }
+
+    /// Marks the session idle again after a statement.
+    pub fn end_statement(&self) {
+        let status = self.status();
+        self.db.activity.update(self.pid, |b| {
+            b.state = BackendState::from_status(status);
+            if status == 'I' {
+                b.xact_start = None;
+            }
+        });
     }
 
     pub fn user(&self) -> &str {
@@ -247,8 +303,11 @@ impl Session {
     fn env_for_binder(&self) -> BindEnv<'_> {
         BindEnv {
             stats: &self.db.stats,
+            activity: &self.db.activity,
+            locks: &self.db.locks,
             user: &self.user,
             database: &self.database,
+            pid: self.pid,
         }
     }
 
@@ -261,10 +320,13 @@ impl Session {
     }
 
     fn begin(&self, isolation: Option<Isolation>) -> Transaction {
-        self.db.begin(
+        let t = self.db.begin(
             isolation.unwrap_or(self.settings.default_isolation),
             self.policy(),
-        )
+        );
+        let id = t.id();
+        self.db.activity.update(self.pid, |b| b.txn = Some(id));
+        t
     }
 
     /// SET, SHOW, and RESET (`txn`: the open block's transaction, which
@@ -278,6 +340,10 @@ impl Session {
         let r = match u {
             Utility::Set { name, value } => {
                 let name = self.settings.set(name, value.as_deref(), &defaults)?;
+                let app = self.settings.application_name.clone();
+                self.db
+                    .activity
+                    .update(self.pid, |b| b.application_name = app);
                 let mut r = QueryResult::tag("SET");
                 if settings::is_reported(name) {
                     let (n, v) = self.settings.show(name, None, 0)?;
@@ -297,6 +363,9 @@ impl Session {
                     }
                     None => {
                         self.settings = defaults;
+                        self.db
+                            .activity
+                            .update(self.pid, |b| b.application_name = String::new());
                         let (n, v) = self.settings.show("application_name", None, 0)?;
                         r.reports.push((n.to_owned(), v));
                     }
@@ -332,7 +401,10 @@ impl Session {
                 return Err(e);
             }
         };
-        stmts.iter().map(|s| self.run(s)).collect()
+        self.begin_statement(sql);
+        let r = stmts.iter().map(|s| self.run(s)).collect();
+        self.end_statement();
+        r
     }
 
     /// The optimized plan of one query or DML statement, bound in a

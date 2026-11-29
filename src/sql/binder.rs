@@ -929,8 +929,11 @@ pub struct Binder<'a> {
 #[derive(Clone, Copy)]
 pub struct Env<'a> {
     pub stats: &'a StatsCollector,
+    pub activity: &'a super::activity::Activity,
+    pub locks: &'a crate::lock::LockManager,
     pub user: &'a str,
     pub database: &'a str,
+    pub pid: u32,
 }
 
 impl<'a> Binder<'a> {
@@ -1078,9 +1081,7 @@ impl<'a> Binder<'a> {
                 ..
             } if with_hints.is_empty() => {
                 let tname = object_name(name)?;
-                let empty = StatsCollector::new();
-                let stats = self.env.map_or(&empty, |e| e.stats);
-                if let Some(v) = sysviews::view(&tname, self.cat, self.txn, stats)? {
+                if let Some(v) = sysviews::view(&tname, self.cat, self.txn, self.env)? {
                     return view_factor(&tname, alias.as_ref(), v);
                 }
                 let table = self.open_table(&tname, LockMode::AccessShare)?;
@@ -2290,7 +2291,11 @@ impl<'a> Binder<'a> {
     fn bind_function(&mut self, f: &ast::Function, scope: &Scope, clause: Clause) -> Result<BExpr> {
         let name = object_name(&f.name)?;
         if let Some(v) = self.session_function(&name, &f.args) {
-            return Ok(BExpr::known(Expr::Const(Value::Text(v)), DataType::Text));
+            let ty = match v {
+                Value::Int4(_) => DataType::Int4,
+                _ => DataType::Text,
+            };
+            return Ok(BExpr::known(Expr::Const(v), ty));
         }
         if f.filter.is_some() || f.over.is_some() || !f.within_group.is_empty() {
             return Err(SqlError::unsupported(format!("function call {f}")));
@@ -2411,19 +2416,25 @@ impl<'a> Binder<'a> {
     }
 
     /// Functions answered from the session: version(), current_database(),
-    /// current_schema[()], and current_user / session_user / user.
-    fn session_function(&self, name: &str, args: &ast::FunctionArguments) -> Option<String> {
+    /// current_schema[()], pg_backend_pid(), and current_user /
+    /// session_user / user.
+    fn session_function(&self, name: &str, args: &ast::FunctionArguments) -> Option<Value> {
         let no_parens = matches!(args, ast::FunctionArguments::None);
         let empty = match args {
             ast::FunctionArguments::List(l) => l.args.is_empty() && l.clauses.is_empty(),
             _ => false,
         };
         let user = self.env.map_or("mydb", |e| e.user);
+        let text = |s: &str| Some(Value::Text(s.to_owned()));
         match name {
-            "version" if empty => Some(super::settings::version_string()),
-            "current_database" if empty => Some(self.env.map_or("mydb", |e| e.database).to_owned()),
-            "current_schema" if empty || no_parens => Some("public".to_owned()),
-            "current_user" | "session_user" | "user" if no_parens => Some(user.to_owned()),
+            "version" if empty => Some(Value::Text(super::settings::version_string())),
+            "current_database" if empty => text(self.env.map_or("mydb", |e| e.database)),
+            "current_schema" if empty || no_parens => text("public"),
+            "current_user" | "session_user" | "user" if no_parens => text(user),
+            "pg_backend_pid" if empty => Some(Value::Int4(
+                self.env
+                    .map_or(0, |e| i32::try_from(e.pid).unwrap_or(i32::MAX)),
+            )),
             _ => None,
         }
     }

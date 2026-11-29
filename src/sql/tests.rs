@@ -1359,3 +1359,77 @@ fn session_functions() {
         rows(&[&["ALICE!"]])
     );
 }
+
+#[test]
+fn pg_stat_activity_and_pg_locks() {
+    let db = db();
+    let mut a = db.session();
+    let mut b = db.session();
+    let mut w = db.session();
+    a.set_identity("alice", "shop");
+    ok(&mut a, "SET application_name = 'app'");
+    ok(&mut a, "CREATE TABLE t (id int PRIMARY KEY, v int)");
+    ok(&mut a, "INSERT INTO t VALUES (1, 0)");
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE t SET v = 1 WHERE id = 1");
+    let (pa, pb) = (a.pid().to_string(), b.pid().to_string());
+    let ((act, locks), r) = blocked(&mut b, "UPDATE t SET v = 2 WHERE id = 1", || {
+        let act = q(
+            &mut w,
+            "SELECT pid, usename, datname, application_name, state, query, xact_start IS NULL \
+             FROM pg_stat_activity ORDER BY pid",
+        );
+        let locks = q(
+            &mut w,
+            "SELECT locktype, relation IS NULL, mode, granted, pid FROM pg_locks \
+             WHERE locktype <> 'relation' OR relation >= 16384 ORDER BY pid, granted DESC, mode",
+        );
+        ok(&mut a, "COMMIT");
+        (act, locks)
+    });
+    r.unwrap();
+    let pw = w.pid().to_string();
+    assert_eq!(
+        act,
+        vec![
+            vec![pa.clone(), "alice".into(), "shop".into(), "app".into(), "idle in transaction".into(), "UPDATE t SET v = 1 WHERE id = 1".into(), "f".into()],
+            vec![pb.clone(), "mydb".into(), "mydb".into(), "".into(), "active".into(), "UPDATE t SET v = 2 WHERE id = 1".into(), "f".into()],
+            vec![pw, "mydb".into(), "mydb".into(), "".into(), "active".into(), "SELECT pid, usename, datname, application_name, state, query, xact_start IS NULL FROM pg_stat_activity ORDER BY pid".into(), "f".into()],
+        ]
+    );
+    // a: RowExclusive on t and its index, its own xid; b: the same table
+    // locks, its xid, and a wait for a's xid.
+    let row = |k: &str, null: &str, m: &str, g: &str, p: &str| -> Vec<String> {
+        vec![k.into(), null.into(), m.into(), g.into(), p.into()]
+    };
+    assert!(
+        locks.contains(&row("relation", "f", "RowExclusiveLock", "t", &pa)),
+        "{locks:?}"
+    );
+    assert!(
+        locks.contains(&row("transactionid", "t", "ExclusiveLock", "t", &pa)),
+        "{locks:?}"
+    );
+    assert!(
+        locks.contains(&row("relation", "f", "RowExclusiveLock", "t", &pb)),
+        "{locks:?}"
+    );
+    assert!(
+        locks
+            .iter()
+            .any(|l| l[0] == "transactionid" && !l[3].starts_with('t') && l[4] == pb),
+        "{locks:?}"
+    );
+    drop(b);
+    assert_eq!(
+        q(&mut w, "SELECT count(*) FROM pg_stat_activity"),
+        rows(&[&["2"]])
+    );
+    assert_eq!(
+        q(
+            &mut a,
+            "SELECT state, xact_start IS NULL FROM pg_stat_activity WHERE pid = pg_backend_pid()"
+        ),
+        rows(&[&["active", "f"]])
+    );
+}
