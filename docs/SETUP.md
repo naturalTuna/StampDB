@@ -78,6 +78,46 @@ cargo build --release
 - 종료는 Ctrl+C 또는 `kill -TERM <pid>` (세션에 57P01을 보내고 체크포인트 후 종료).
 - 실제 psql로 서버를 확인하는 테스트: `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
+## WAL 아카이브, 베이스 백업, 시점 복구 (DESIGN r16, r17)
+
+`tidemark.conf`(또는 `-c`)에 설정한다. 상대 경로는 데이터 디렉터리 기준이다.
+
+```
+archive_mode = on                  # 다 쓴 WAL 세그먼트를 archive_dir로 복사 (기본 off)
+archive_dir = '/backup/arch'       # archive_mode = on이면 필수
+archive_timeout = 60s              # 기록이 있는 세그먼트를 이 시간마다 강제 전환 (0 = 끔)
+backup_directory = '/backup/base'  # tidemark_base_backup()이 쓰는 곳 (비어 있으면 백업 불가, 55000)
+```
+
+백업과 현재 위치 (psql에서, 트랜잭션 블록 밖):
+
+```sql
+SELECT * FROM tidemark_base_backup('nightly');   -- label | start_lsn | end_lsn, backup_directory/nightly에 생성
+SELECT pg_current_wal_lsn();                     -- 복구 목표로 쓸 LSN (text, X/Y)
+SELECT pg_switch_wal();                          -- 현재 세그먼트를 끝내 바로 아카이브되게 함
+```
+
+- 백업은 자체 완결이다 (필요한 WAL 포함). 데이터 파일, `wal/`, `control`, `tidemark.conf`, `backup_label`이 들어 있고, `backup_label`이 있어야 완성된 백업이다.
+- 서버가 종료될 때 archive_mode = on이면 마지막 세그먼트를 전환해 아카이브한다. 아카이브되지 않은 WAL은 체크포인트가 지우지 않는다.
+- 아카이브에 같은 이름의 다른 세그먼트가 있으면 덮어쓰지 않고 `archiver: ... the archive has a different file with this name` WARNING을 남기고 WAL을 로컬에 보존한다 (두 클러스터가 같은 timeline으로 한 아카이브에 쓰는 경우, r17). 이때는 이 클러스터용으로 다른 archive_dir을 지정한다.
+
+복원 (새 디렉터리로, 서버는 실행하지 않은 상태에서):
+
+```sh
+# LSN까지 (그 위치 이전에 시작한 레코드까지 재생)
+./target/release/tidemark restore -B /backup/base/nightly -D ~/restored --archive /backup/arch --target-lsn 0/3A2F10
+# 트랜잭션까지 (그 커밋/abort 포함) 또는 시각까지 (UTC, 그 시각 이후 첫 커밋 직전까지)
+./target/release/tidemark restore -B ... -D ... --archive /backup/arch --target-xid 1234
+./target/release/tidemark restore -B ... -D ... --archive /backup/arch --target-time '2026-11-30 09:00:00'
+# 목표 없음: 아카이브 끝까지. --archive도 없으면 백업 시점 상태
+./target/release/tidemark restore -B /backup/base/nightly -D ~/restored
+./target/release/tidemark server -D ~/restored -c port=55433
+```
+
+- 끝나면 `restore complete: recovery stopped at X/Y, the cluster continues on timeline N`을 출력한다. 복원된 클러스터는 항상 새 timeline으로 갈라진다 (아카이브에 있는 최대 timeline + 1).
+- 대상 디렉터리는 없거나 비어 있어야 한다. 목표에 닿지 못하거나 백업 끝보다 앞에서 멈추면 실패한다. 이때 복구 요청이 control 파일에 남아 `tidemark server`도 같은 오류로 기동을 거부한다. 다른 목표로 하려면 새 디렉터리에 다시 복원한다.
+- 한계: timeline history 파일이 없어 백업의 timeline만 따라간다 (16단계). 원본 서버와 같은 아카이브를 쓰려면 복원 시 `--archive`를 주어 timeline이 겹치지 않게 한다.
+
 ## Claude Code로 이어서 작업하기
 
 1. 저장소 루트에서 Claude Code를 실행한다. `CLAUDE.md`가 자동으로 읽힌다.
