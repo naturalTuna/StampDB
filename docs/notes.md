@@ -24,25 +24,6 @@ moved into `DESIGN.md`.
     "reader lag limit" in `ha_and_backup_design`)?
 - Decide before step 20.
 
-### Archive: a restored cluster can collide with another one's segments
-
-- Where: `backup::archiver::archive_pass` (skips a segment the archive
-  already has with the full size) and the new timeline chosen at the end
-  of archive recovery (`max(current, archive's max) + 1`).
-- Problem: `mydb restore` without `--archive` cannot see the archive, so
-  two restores of the same backup can both fork timeline 2. If both then
-  run with archive_mode=on into the same archive, the second one's
-  segments are skipped as "already archived" and silently lost from the
-  archive (observed in a manual test, step 14).
-- PostgreSQL has the same exposure and documents that archive_command
-  must refuse to overwrite an existing file (`test ! -f`).
-- Options: (a) compare contents and log an error instead of skipping when
-  they differ (the archiver then stops advancing the floor, so the WAL
-  stays local); (b) record the archive path in the control file at
-  restore and always consult it; (c) keep as is and document.
-- Recommendation: (a), small and makes the failure visible. Decide in
-  chat review.
-
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

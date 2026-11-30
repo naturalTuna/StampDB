@@ -2,10 +2,13 @@
 //! segments into the archive, then lets checkpoints remove them.
 //!
 //! A segment is complete once the flushed WAL has passed its end. The
-//! archive position is not stored: each pass looks at the local segments,
-//! and segments the archive already has (with the full size) are skipped,
-//! so a restart re-checks whatever is still in the data directory. The
-//! WAL's removal floor stays at the first segment not yet archived.
+//! archive position is not stored: each pass looks at the local segments
+//! not handled yet by this run, and a segment the archive already has is
+//! compared with the local copy: equal is skipped (archived before a
+//! restart), different is an error (DESIGN r17: another cluster on the
+//! same timeline writes to this archive). The WAL's removal floor stays
+//! at the first segment not yet archived, so a failing segment and the
+//! ones after it stay local.
 //!
 //! PostgreSQL runs archive_command for each segment marked `.ready`; here
 //! the copy is built in (no shell command).
@@ -87,6 +90,7 @@ impl Drop for Archiver {
 fn run(engine: &Engine, archive: &ArchiveDir, signal: &Signal, timeout: Duration) {
     let mut since = Instant::now();
     let mut done = 0;
+    let mut last_error = None;
     loop {
         let stopping = {
             let mut g = signal.lock.lock();
@@ -109,14 +113,22 @@ fn run(engine: &Engine, archive: &ArchiveDir, signal: &Signal, timeout: Duration
                 &format!("archiver: segment switch failed: {e}"),
             );
         }
-        match archive_pass(engine, archive) {
+        match archive_pass(engine, archive, done) {
             Ok(upto) => {
                 if upto > done {
                     done = upto;
                     since = Instant::now();
                 }
+                last_error = None;
             }
-            Err(e) => log("WARNING", None, &format!("archiver: {e}")),
+            Err(e) => {
+                // Logged once per distinct failure, not on every pass.
+                let msg = e.to_string();
+                if last_error.as_ref() != Some(&msg) {
+                    log("WARNING", None, &format!("archiver: {msg}"));
+                    last_error = Some(msg);
+                }
+            }
         }
         if stopping {
             return;
@@ -124,9 +136,10 @@ fn run(engine: &Engine, archive: &ArchiveDir, signal: &Signal, timeout: Duration
     }
 }
 
-/// Archives every complete local segment the archive lacks and raises the
+/// Archives every complete local segment from `from` on that the archive
+/// lacks, checks that the ones it has are the same, and raises the
 /// removal floor past them. Returns the first segment not complete yet.
-pub fn archive_pass(engine: &Engine, archive: &ArchiveDir) -> io::Result<u64> {
+pub fn archive_pass(engine: &Engine, archive: &ArchiveDir, from: u64) -> io::Result<u64> {
     let wal = engine.wal();
     let cfg = wal.config();
     let complete_below = wal.segno(wal.flushed_lsn());
@@ -137,7 +150,7 @@ pub fn archive_pass(engine: &Engine, archive: &ArchiveDir) -> io::Result<u64> {
         .into_iter()
         .filter_map(|k| match k {
             FileKey::Wal { timeline, segno }
-                if timeline == cfg.timeline && segno < complete_below =>
+                if timeline == cfg.timeline && (from..complete_below).contains(&segno) =>
             {
                 Some(segno)
             }
@@ -145,11 +158,9 @@ pub fn archive_pass(engine: &Engine, archive: &ArchiveDir) -> io::Result<u64> {
         })
         .collect();
     segnos.sort_unstable();
+    let mut buf = AlignedBuf::new(cfg.segment_size as usize).map_err(io::Error::other)?;
+    let mut archived = vec![0u8; cfg.segment_size as usize];
     for segno in segnos {
-        if archive.has(cfg.timeline, segno, cfg.segment_size)? {
-            continue;
-        }
-        let mut buf = AlignedBuf::new(cfg.segment_size as usize).map_err(io::Error::other)?;
         let key = FileKey::Wal {
             timeline: cfg.timeline,
             segno,
@@ -157,7 +168,19 @@ pub fn archive_pass(engine: &Engine, archive: &ArchiveDir) -> io::Result<u64> {
         let r = backend
             .read_at(key, 0, &mut buf)
             .map_err(io::Error::other)
-            .and_then(|()| archive.put(cfg.timeline, segno, &buf));
+            .and_then(|()| {
+                if !archive.get(cfg.timeline, segno, &mut archived)? {
+                    archive.put(cfg.timeline, segno, &buf)
+                } else if archived[..] == buf[..] {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "the archive has a different file with this name (another cluster \
+                         on the same timeline archives here?); keeping it and the local WAL",
+                    ))
+                }
+            });
         if let Err(e) = r {
             wal.set_floor(segno);
             return Err(io::Error::new(
@@ -232,7 +255,7 @@ mod tests {
         fill(&e, 3 * SEG as usize);
         e.checkpoint().unwrap();
         assert_eq!(local_segments(&mem), [0, 1, 2, 3], "kept for the archiver");
-        assert_eq!(archive_pass(&e, &archive).unwrap(), 3);
+        assert_eq!(archive_pass(&e, &archive, 0).unwrap(), 3);
         for segno in 0..3 {
             assert!(archive.has(1, segno, SEG).unwrap());
         }
@@ -240,7 +263,39 @@ mod tests {
         e.checkpoint().unwrap();
         assert_eq!(local_segments(&mem), [3]);
         // A second pass has nothing new to do.
-        assert_eq!(archive_pass(&e, &archive).unwrap(), 3);
+        assert_eq!(archive_pass(&e, &archive, 3).unwrap(), 3);
+    }
+
+    #[test]
+    fn a_different_archived_segment_is_an_error_and_keeps_the_wal() {
+        let t = tempfile::tempdir().unwrap();
+        let archive = ArchiveDir::open(t.path()).unwrap();
+        let (mem, e) = engine();
+        fill(&e, 3 * SEG as usize);
+        // Another cluster on timeline 1 archived segment 1 already.
+        archive.put(1, 1, &vec![9u8; SEG as usize]).unwrap();
+        let err = archive_pass(&e, &archive, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(err.to_string().contains(&FileKey::wal_name(1, 1)), "{err}");
+        assert!(archive.has(1, 0, SEG).unwrap(), "earlier segment archived");
+        let mut got = vec![0u8; SEG as usize];
+        assert!(archive.get(1, 1, &mut got).unwrap());
+        assert_eq!(got, vec![9u8; SEG as usize], "not overwritten");
+        e.checkpoint().unwrap();
+        assert_eq!(local_segments(&mem), [1, 2, 3], "kept from the failing one");
+        // An equal copy (archived before a restart) is accepted.
+        let mut local = AlignedBuf::new(SEG as usize).unwrap();
+        mem.read_at(
+            FileKey::Wal {
+                timeline: 1,
+                segno: 1,
+            },
+            0,
+            &mut local,
+        )
+        .unwrap();
+        archive.put(1, 1, &local).unwrap();
+        assert_eq!(archive_pass(&e, &archive, 0).unwrap(), 3);
     }
 
     #[test]
