@@ -8,6 +8,7 @@ decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 �
   - [추가] WAL 스트리밍 복제(15단계, async)의 채널과 sender: 별도 복제 포트와 자체 이진 프레임, 연결 직후 HMAC 상호 인증(r16), 시작 요청(timeline, 시작 LSN), 저장된 WAL 바이트 그대로 전송, keepalive와 대기 사본 피드백(flush/재생 위치), 연결 중에만 유지하는 세그먼트 hold(슬롯 없음), wal_sender_timeout, 종료 시 남은 WAL 전송 후 대기 사본 flush를 잠시 기다림. ha_and_backup_design [WAL 스트리밍 복제] 참고.
   - [추가] 운영 노드 복제 설정: max_wal_senders(기본 0 = 끔), replication_port(기본 5433, listen_addresses의 주소), replication_secret_file(max_wal_senders > 0이면 필수), allowed_standbys, wal_sender_timeout(기본 60s). 비밀 파일 권한 검사, keepalive 간격.
   - [추가] 대기 사본 모드: 대기 사본 상태는 control 파일의 복구 요청(종류 Standby)으로 영속한다. 대기 사본은 운영 노드의 timeline에 머물고 WAL을 쓰지 않으며, 받은 WAL을 끝없이 재생한다.
+  - [추가] 대기 사본 restartpoint: 체크포인트 레코드를 재생한 뒤 checkpoint_timeout마다와 정지 시, 재생 스레드가 직접 페이지를 쓰고 control 파일의 체크포인트를 옮기고 오래된 세그먼트를 지운다.
 - r18 (2026-11-30)
   - [수정] 프로젝트 이름을 mydb에서 Tidemark로 바꾼다: 크레이트·바이너리 `tidemark`, 설정 파일 `tidemark.conf`, SQL 함수 `tidemark_base_backup(label)`, version() 문자열, 내장 세션의 기본 사용자·DB 이름, 테스트 환경 변수(`TIDEMARK_*`). 이전 이력 항목의 이름은 당시 기록 그대로 둔다.
 - r17 (2026-11-30)
@@ -502,6 +503,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: PG의 standby.signal 파일과 같은 역할이지만, r16과 같은 이유로 control 파일에 둔다 (상태 전환이 control 파일 한 번의 쓰기로 원자적). 대기 사본을 실수로 일반 기동해 새 timeline으로 갈라지는 일을 막는다.
 - 대기 사본은 로컬 WAL을 재생한 뒤 그 끝에서 WAL을 열고(수신기가 이어 붙임), 재생 스레드가 flush된 끝을 레코드 단위로 따라간다. 스스로 WAL을 쓰지 않고 운영 노드의 timeline에 머문다.
   페이지를 디스크에 쓰기 직전에 control 파일의 일관 지점(backup_end, PG minRecoveryPoint)을 재생 위치까지 올린다 (아카이브 복구와 같은 규칙). 재생 코드는 기동 복구와 공유한다.
+- restartpoint(PG CreateRestartPoint): 체크포인트 레코드를 재생한 뒤 마지막 restartpoint로부터 checkpoint_timeout이 지났으면, 그리고 정상 정지할 때, 재생한 페이지를 모두 쓰고(일관 지점 규칙) → control 파일의 checkpoint/redo를 그 레코드로 옮기고 → redo 이전 세그먼트를 지운다. 재시작은 거기서부터 재생한다.
+  페이지 쓰기는 재생 스레드가 직접 한다 (PG는 checkpointer가 따로 한다). 단순한 대신 그동안 재생이 멈춘다 (한계).
 - 종료: 종료 체크포인트 뒤에 sender를 멈춘다. 각 sender는 남은 WAL을 보내고 대기 사본이 그 끝까지 flush했다고 보고하기를 최대 5초 기다린 뒤 끊는다 (PG walsender가 종료 체크포인트를 보낸 뒤 응답을 기다리는 것과 같음).
 
 [WAL 아카이브] (r16)

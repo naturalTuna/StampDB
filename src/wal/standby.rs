@@ -13,11 +13,19 @@
 //! point (PostgreSQL's minRecoveryPoint) is moved to the replay position.
 //! Like PostgreSQL's startup process, the standby does not log anything
 //! itself; it stays on the primary's timeline.
+//!
+//! Restartpoints (PostgreSQL's CreateRestartPoint): when replay has passed
+//! a checkpoint record and the restartpoint interval has elapsed, and at
+//! stop, the replayed pages are written, the control file's checkpoint
+//! and redo point move to that record, and older WAL segments are removed.
+//! A restart then replays from there. The replay thread writes the pages
+//! itself (PostgreSQL leaves it to the checkpointer), so replay pauses
+//! meanwhile.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -70,6 +78,11 @@ struct Replayer {
     fence: Arc<dyn FenceSource>,
     rd: WalReader,
     max_oid: u32,
+    /// The last checkpoint record replayed and its redo point, not yet
+    /// used for a restartpoint.
+    pending: Option<(Lsn, Lsn)>,
+    interval: Duration,
+    last_restart: Instant,
 }
 
 impl Replayer {
@@ -87,6 +100,10 @@ impl Replayer {
                 self.fence.as_ref(),
                 &mut self.max_oid,
             )?;
+            if is_checkpoint(&d.record) {
+                let redo = checkpoint_redo(&d.record).ok_or(RecoveryError::BadRecord(start))?;
+                self.pending = Some((start, redo));
+            }
             let at = self.rd.end_lsn();
             self.replay.replayed.store(at.0, Ordering::SeqCst);
             shared.progress.lock().replayed = at;
@@ -99,12 +116,43 @@ impl Replayer {
         Ok(n)
     }
 
-    /// Follows the WAL as it is flushed until stopped; then writes the
-    /// replayed pages.
-    fn follow(mut self, wal: &Wal, shared: &Shared) -> Result<()> {
-        let mut seen = wal.flushed_lsn();
+    /// Writes the replayed pages and moves the control file's checkpoint
+    /// to the last checkpoint record replayed; removes older segments.
+    fn restartpoint(&mut self, wal: &Wal) -> Result<()> {
+        let Some((checkpoint, redo)) = self.pending.take() else {
+            return Ok(());
+        };
+        // Pages first (each moves the consistent point before it is
+        // written), durably, then the control file.
+        self.pool.flush_all()?;
+        {
+            let mut c = self.replay.control.lock();
+            c.1.checkpoint = checkpoint;
+            c.1.redo = redo;
+            c.1.next_oid = c.1.next_oid.max(self.max_oid);
+            let data = c.1.clone();
+            c.0.write(&data);
+        }
+        let removed = wal.remove_segments_before(redo)?;
+        self.last_restart = Instant::now();
+        log(
+            "LOG",
+            None,
+            &format!("restartpoint at {checkpoint} (redo {redo}), {removed} WAL segments removed"),
+        );
+        Ok(())
+    }
+
+    /// Follows the WAL as it is flushed until stopped; then makes a last
+    /// restartpoint (or at least writes the replayed pages).
+    /// `seen` is the end of the WAL the reader has read (where the WAL
+    /// was opened): bytes appended later make it reread.
+    fn follow(mut self, wal: &Wal, shared: &Shared, mut seen: Lsn) -> Result<()> {
         let r = (|| {
             while !shared.stop.load(Ordering::SeqCst) {
+                if self.pending.is_some() && self.last_restart.elapsed() >= self.interval {
+                    self.restartpoint(wal)?;
+                }
                 if self.replay_available(shared)? > 0 {
                     continue;
                 }
@@ -116,6 +164,9 @@ impl Replayer {
             }
             Ok(())
         })();
+        if r.is_ok() {
+            self.restartpoint(wal)?;
+        }
         // Written under the consistent-point rule, also after a failure.
         self.pool.flush_all()?;
         r
@@ -124,12 +175,15 @@ impl Replayer {
 
 impl Standby {
     /// Starts a standby on a cluster made for it: replays the local WAL,
-    /// then keeps replaying what is appended to [`Standby::wal`].
+    /// then keeps replaying what is appended to [`Standby::wal`]. A
+    /// restartpoint is made at most once per `restartpoint_interval`
+    /// (checkpoint_timeout).
     pub fn start(
         backend: Arc<dyn StorageBackend>,
         flush: Arc<dyn FlushControl>,
         cfg: WalConfig,
         nframes: usize,
+        restartpoint_interval: Duration,
     ) -> Result<Self> {
         let fence: Arc<dyn FenceSource> = flush.clone();
         let (mut cf, mut data) = ControlFile::open(backend.clone(), fence.clone())?;
@@ -184,6 +238,9 @@ impl Standby {
             fence: fence.clone(),
             rd: reader(redo)?,
             max_oid,
+            pending: None,
+            interval: restartpoint_interval,
+            last_restart: Instant::now(),
         };
         // The local WAL first, so that the WAL can be opened at its end.
         replayer.replay_available(&shared)?;
@@ -202,7 +259,7 @@ impl Standby {
             std::thread::Builder::new()
                 .name("standby-replay".into())
                 .spawn(move || {
-                    let r = replayer.follow(&wal, &shared);
+                    let r = replayer.follow(&wal, &shared, end);
                     if let Err(e) = &r {
                         log("FATAL", None, &format!("standby replay failed: {e}"));
                         shared.progress.lock().error = Some(e.to_string());
@@ -348,13 +405,32 @@ mod tests {
     }
 
     fn standby(mem: &Arc<MemBackend>) -> Standby {
+        standby_every(mem, Duration::from_secs(3600))
+    }
+
+    fn standby_every(mem: &Arc<MemBackend>, interval: Duration) -> Standby {
         Standby::start(
             mem.clone(),
             Arc::new(SingleModeFlush::new(FENCE)),
             cfg(),
             32,
+            interval,
         )
         .unwrap()
+    }
+
+    fn wal_segments(mem: &MemBackend) -> Vec<u64> {
+        let mut v: Vec<u64> = mem
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter_map(|k| match k {
+                crate::storage::backend::FileKey::Wal { segno, .. } => Some(segno),
+                _ => None,
+            })
+            .collect();
+        v.sort_unstable();
+        v
     }
 
     /// Copies the primary's flushed WAL into the standby's (what the WAL
@@ -415,12 +491,81 @@ mod tests {
         assert_eq!(count(&p), 500);
     }
 
+    /// Replayed checkpoints become restartpoints: the control file moves
+    /// forward, old segments go, and a restart replays from there.
+    #[test]
+    fn restartpoints_move_the_checkpoint_and_remove_segments() {
+        let pm = Arc::new(MemBackend::default());
+        initdb(pm.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
+        let p = engine(&pm).unwrap();
+        p.create_relation(HEAP).unwrap();
+        insert(&p, 0, 10);
+        let sm = make_standby(&p);
+        let first = ControlFile::open(sm.clone(), Arc::new(FixedFence(FENCE)))
+            .unwrap()
+            .1;
+
+        let s = standby_every(&sm, Duration::ZERO);
+        // As a connected WAL sender would, keep the primary's segments.
+        p.wal().hold(99, Some(0));
+        for round in 0..4 {
+            insert(&p, 10 + round * 100, 100);
+            p.wal().switch_segment().unwrap();
+            p.checkpoint().unwrap();
+        }
+        ship(&p, &s);
+        let end = p.wal().flushed_lsn();
+        assert_eq!(s.wait_replayed(end, Duration::from_secs(10)), end);
+        // The last checkpoint's restartpoint happens on the next pass.
+        let primary_redo = p.control_data().redo;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let data = ControlFile::open(sm.clone(), Arc::new(FixedFence(FENCE)))
+                .unwrap()
+                .1;
+            if data.redo == primary_redo {
+                assert!(data.checkpoint > first.checkpoint);
+                break;
+            }
+            assert!(Instant::now() < deadline, "{data:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let segs = wal_segments(&sm);
+        assert_eq!(
+            segs.first().copied(),
+            Some(primary_redo.0 / SEG),
+            "older segments removed: {segs:?}"
+        );
+        s.stop().unwrap();
+
+        // A restart starts from the restartpoint and keeps following.
+        let s = standby(&sm);
+        assert_eq!(s.wal().insert_lsn(), end);
+        insert(&p, 1000, 10);
+        ship(&p, &s);
+        let end = p.wal().flushed_lsn();
+        assert_eq!(s.wait_replayed(end, Duration::from_secs(10)), end);
+        s.stop().unwrap();
+        let (mut cf, mut data) =
+            ControlFile::open(sm.clone(), Arc::new(FixedFence(FENCE))).unwrap();
+        data.recovery = None;
+        data.backup_end = Lsn::INVALID;
+        cf.write(&data);
+        assert_eq!(count(&engine(&sm).unwrap()), 420);
+    }
+
     #[test]
     fn only_a_standby_starts_as_one() {
         let mem = Arc::new(MemBackend::default());
         initdb(mem.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
         assert!(matches!(
-            Standby::start(mem, Arc::new(SingleModeFlush::new(FENCE)), cfg(), 32),
+            Standby::start(
+                mem,
+                Arc::new(SingleModeFlush::new(FENCE)),
+                cfg(),
+                32,
+                Duration::ZERO
+            ),
             Err(RecoveryError::NotStandby)
         ));
     }
