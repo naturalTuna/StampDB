@@ -7,9 +7,11 @@ rust-version = "1.100"
 [dependencies]
 bytes = "1"
 crc32c = "0.6.9"
+hmac = "0.12"
 libc = "0.2.191"
 parking_lot = "0.13.0"
 pgwire = { version = "0.42", default-features = false }
+sha2 = "0.10"
 sqlparser = { version = "0.64", features = ["visitor"] }
 thiserror = "2"
 
