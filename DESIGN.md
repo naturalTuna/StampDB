@@ -4,6 +4,9 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r21 (2026-11-30)
+  - [추가] pg_stat_replication(운영 노드): 연결된 대기 사본마다 한 행, 조회 시 sender 상태로 계산하는 가상 relation. ha_and_backup_design [WAL 스트리밍 복제] 참고.
+  - [추가] 뒤처진 대기 사본: 실행 중에는 아카이브로 WAL 출처를 바꾸지 않고, 재시작하면 기동 재생이 아카이브에서 따라잡는다. 대기 사본 쪽 아카이브는 r20대로 이후로 미룬다. (docs/notes.md 제안, 답변: 추천)
 - r20 (2026-11-30)
   - [추가] 대기 사본 기동: `tidemark restore -B <백업> -D <dir> [--archive <dir>] --standby`가 복구 요청 Standby를 기록하고(복구는 실행하지 않음) `tidemark server`가 그 요청을 보면 대기 사본으로 기동한다. 대기 사본은 클라이언트 포트를 열되 모든 접속을 startup 뒤 FATAL 57P03으로 거절한다(hot standby 없음). 대기 사본 설정 primary_address, wal_receiver_timeout, wal_retrieve_retry_interval, cluster_name. ha_and_backup_design [WAL 스트리밍 복제] 참고.
 - r19 (2026-11-30)
@@ -513,6 +516,10 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 대기 사본의 클라이언트 접속(r20): 클라이언트 포트는 열되 startup 메시지 뒤 FATAL 57P03 "the database system is not accepting connections"(DETAIL "Hot standby mode is disabled.")로 거절한다.
   근거: PG의 hot_standby = off와 같은 동작이라 클라이언트와 모니터링 도구(pg_isready는 "rejecting")가 대기 사본을 구분할 수 있다. 읽기 질의(hot standby)는 3단계의 running-xacts와 스냅샷(21단계) 이후의 일이다.
 - 대기 사본 설정(r20): primary_address(`host:port`, 운영 노드의 복제 포트; PG primary_conninfo를 주소로 줄인 것), replication_secret_file(운영 노드와 같은 비밀), wal_receiver_timeout(기본 60s, 0이면 끔), wal_retrieve_retry_interval(기본 5s), cluster_name(시작 요청의 이름, 없으면 walreceiver — PG와 같음). 대기 사본에서 archive_mode와 max_wal_senders는 무시하고 로그만 남긴다 (대기 사본 아카이브는 이후, 연쇄 복제는 범위 밖). restartpoint 간격은 checkpoint_timeout.
+- pg_stat_replication(r21, 운영 노드): 연결된 대기 사본마다 한 행. 컬럼 pid(sender 번호; PG의 walsender 프로세스 pid 자리), application_name(시작 요청의 이름), client_addr, client_port, state(시작 요청 전 'startup', 이후 'streaming'), sent_lsn, write_lsn, flush_lsn, replay_lsn, sync_state('async').
+  LSN 컬럼은 pg_lsn이 없어 text(`X/Y`, pg_current_wal_lsn()과 같은 형식)이고 'startup'에서는 NULL이다. write_lsn은 flush_lsn과 같다 (수신기가 append와 flush를 함께 보고). sender는 pg_stat_activity에 보이지 않는다(PG는 보임). sender가 없는 서버(대기 사본 포함)에서는 빈 뷰.
+- 뒤처진 대기 사본(r21): 실행 중인 대기 사본은 운영 노드가 "already been removed"로 거절해도 아카이브로 출처를 바꾸지 않고 wal_retrieve_retry_interval마다 재접속한다(로그는 오류가 바뀔 때 한 번). 아카이브 경로가 있으면 대기 사본을 재시작해 기동 재생이 아카이브에서 따라잡게 한다. 없으면 새 베이스 백업으로 다시 만든다. 대기 사본 쪽 아카이브는 이후 단계로 미룬다(r20).
+  근거: PG startup 프로세스는 스트리밍과 restore_command를 번갈아 시도하지만, 수신기가 이어 붙이는 로컬 WAL 끝과 아카이브에서 복원한 세그먼트를 맞추는 상태 기계가 필요하다. 15단계 범위에서는 재시작으로 같은 결과를 얻는다.
 
 [WAL 아카이브] (r16)
 - 내장 archiver 스레드가 다 쓴 세그먼트(flush 위치가 세그먼트 끝을 지난 것)를 archive_dir에 같은 이름으로 복사한다: 임시 파일에 쓰고 fsync → rename → 디렉토리 fsync. 이미 같은 이름의 파일이 있으면 내용을 비교해 같으면 건너뛰고, 다르면 덮어쓰지 않고 오류(WARNING 로그, 같은 오류는 한 번만)로 남긴다. 그 세그먼트부터는 아카이브되지 않은 것으로 보아 로컬에 보존한다 (r17).

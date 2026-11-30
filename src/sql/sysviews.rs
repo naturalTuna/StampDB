@@ -1,8 +1,7 @@
 //! System views computed when queried (no stored rows), with a subset of
 //! the columns of PostgreSQL's: pg_stat_user_tables (DESIGN r14),
-//! pg_stat_activity and pg_locks (r15), pg_stat_replication (step 15,
-//! docs/notes.md). Without a session environment
-//! the views are empty.
+//! pg_stat_activity and pg_locks (r15), pg_stat_replication (r21).
+//! Without a session environment the views are empty.
 
 use super::binder::Env;
 use super::error::Result;
