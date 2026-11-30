@@ -119,8 +119,11 @@ struct FlushState {
     /// Segments below this number have been removed (or never existed).
     removed_upto: u64,
     /// Segments at or above this number are kept even if a checkpoint no
-    /// longer needs them: not archived yet, or being copied by a backup.
+    /// longer needs them: not archived yet (set by the archiver).
     floor: u64,
+    /// Like `floor`, for a base backup copying segments (independent of
+    /// the archiver's floor).
+    hold: u64,
 }
 
 /// The write side of the WAL.
@@ -210,6 +213,7 @@ impl Wal {
                 created_upto: 0,
                 removed_upto: 0,
                 floor: u64::MAX,
+                hold: u64::MAX,
             }),
         }
     }
@@ -370,7 +374,7 @@ impl Wal {
     /// recorded in the control file). Returns how many files were removed.
     pub fn remove_segments_before(&self, redo: Lsn) -> Result<usize> {
         let mut f = self.flush.lock();
-        let keep_from = (redo.0 / self.cfg.segment_size).min(f.floor);
+        let keep_from = (redo.0 / self.cfg.segment_size).min(f.floor).min(f.hold);
         let mut removed = 0;
         while f.removed_upto < keep_from {
             let key = self.cfg.key(f.removed_upto);
@@ -388,6 +392,12 @@ impl Wal {
     /// limit). Returns the previous floor.
     pub fn set_floor(&self, segno: u64) -> u64 {
         std::mem::replace(&mut self.flush.lock().floor, segno)
+    }
+
+    /// Keeps segments `segno` and later for a base backup, on top of the
+    /// floor (`u64::MAX`: release). Returns the previous hold.
+    pub fn set_hold(&self, segno: u64) -> u64 {
+        std::mem::replace(&mut self.flush.lock().hold, segno)
     }
 
     /// Flushes everything inserted so far.
@@ -865,7 +875,12 @@ mod tests {
         assert_eq!(wal.remove_segments_before(Lsn(3 * SEG)).unwrap(), 1);
         assert!(mem.file_len(cfg().key(1)).is_ok());
         wal.set_floor(u64::MAX);
-        assert_eq!(wal.remove_segments_before(Lsn(3 * SEG)).unwrap(), 2);
+        // A backup's hold works the same way, independently of the floor.
+        assert_eq!(wal.set_hold(2), u64::MAX);
+        assert_eq!(wal.remove_segments_before(Lsn(3 * SEG)).unwrap(), 1);
+        assert!(mem.file_len(cfg().key(2)).is_ok());
+        wal.set_hold(u64::MAX);
+        assert_eq!(wal.remove_segments_before(Lsn(3 * SEG)).unwrap(), 1);
         assert!(mem.file_len(cfg().key(3)).is_ok());
     }
 

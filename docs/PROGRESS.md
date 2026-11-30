@@ -53,7 +53,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 318개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 336개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 진행 중: 2단계 14번 (WAL 아카이브 + 백업 + PITR, DESIGN r16)
 
@@ -66,9 +66,9 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - `wal::archive::ArchiveDir`, `Wal::set_floor`(세그먼트 삭제 하한), `WalReader::with_restore`(아카이브 우선 읽기)
 - `Engine::start`의 아카이브 복구: 목표에서 멈춤, 일관 지점 검사(`ReplayFlush`가 minRecoveryPoint 기록), 새 timeline 분기(`fork_timeline`), 이전 timeline 세그먼트 삭제, `Engine::recovery_info`
 - `Engine::start_with(StartOptions{keep_wal})`, `Engine::backend`, `backup::Archiver`(완료 세그먼트 복사, archive_timeout, 종료 시 전환 후 아카이브)
+- `backup::base`: `BaseBackups::run(engine, root, label, conf)`(한 번에 하나, 실패 시 디렉토리 삭제), `copy_cluster`(WAL hold → 체크포인트 → 관계 파일 복사 → 끝 LSN → 세그먼트 → control), `Wal::set_hold`(archiver floor와 독립), `Engine::checkpoint_control`
 
 남은 작업 단위 (이 순서로):
-1. `backup::base`: `base_backup(engine, dir, label, conf)` — floor로 WAL 보존 → 체크포인트 → 관계 파일 복사(LocalDirBackend로 대상 쓰기) → flush 후 끝 LSN → 세그먼트 복사 → control(backup_end, 시작 체크포인트) → backup_label → mydb.conf 복사 → floor 해제. 한 번에 하나(mutex).
 2. 서버: 설정 archive_mode/archive_dir/archive_timeout/backup_directory(검증), main에서 `start_with(keep_wal)`·Archiver 기동/정지 순서, SQL `pg_current_wal_lsn()`(바인드 시 값), `pg_switch_wal()`·`mydb_base_backup(label)`(classify에서 Utility로, 블록 안 25001, Describe 컬럼).
 3. `mydb restore -B -D [--archive] [--target-lsn|--target-xid|--target-time]`: 복사 → control에 요청 기록 → `Engine::start` → shutdown, 결과 출력. 시각 파싱은 `sql::datum::parse_timestamp` 공개.
 4. 통합 테스트(바이너리): archive on 서버 → 백업 → 변경 → LSN 기록 → DROP → 종료 → restore(LSN 목표) → 기동해서 확인, 백업만으로 복원, 실패 후 재시도 오류.

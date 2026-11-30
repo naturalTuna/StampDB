@@ -433,6 +433,12 @@ impl Engine {
 
     /// Runs a checkpoint and returns its redo point.
     pub fn checkpoint(&self) -> Result<Lsn> {
+        Ok(self.checkpoint_control()?.redo)
+    }
+
+    /// Runs a checkpoint and returns the control data it recorded (its
+    /// location and redo point; a base backup starts from it).
+    pub fn checkpoint_control(&self) -> Result<ControlData> {
         let _serial = self.checkpoint_lock.lock();
         let redo = self.wal.begin_checkpoint();
         let stats = self.pool.write_all()?;
@@ -455,7 +461,7 @@ impl Engine {
         drop(ctl);
         // Segments before the redo point are no longer needed.
         self.wal.remove_segments_before(redo)?;
-        Ok(redo)
+        Ok(data)
     }
 
     /// Checkpoints and marks the cluster cleanly shut down. Background
