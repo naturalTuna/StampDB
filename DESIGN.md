@@ -4,6 +4,8 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r19 (2026-11-30)
+  - [추가] WAL 스트리밍 복제(15단계, async)의 채널과 sender: 별도 복제 포트와 자체 이진 프레임, 연결 직후 HMAC 상호 인증(r16), 시작 요청(timeline, 시작 LSN), 저장된 WAL 바이트 그대로 전송, keepalive와 대기 사본 피드백(flush/재생 위치), 연결 중에만 유지하는 세그먼트 hold(슬롯 없음), wal_sender_timeout, 종료 시 남은 WAL 전송 후 대기 사본 flush를 잠시 기다림. ha_and_backup_design [WAL 스트리밍 복제] 참고.
 - r18 (2026-11-30)
   - [수정] 프로젝트 이름을 mydb에서 Tidemark로 바꾼다: 크레이트·바이너리 `tidemark`, 설정 파일 `tidemark.conf`, SQL 함수 `tidemark_base_backup(label)`, version() 문자열, 내장 세션의 기본 사용자·DB 이름, 테스트 환경 변수(`TIDEMARK_*`). 이전 이력 항목의 이름은 당시 기록 그대로 둔다.
 - r17 (2026-11-30)
@@ -479,6 +481,18 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 [백업]
 - 복제본은 백업이 아니다. 논리적 오류(DROP TABLE 등) 대응을 위해 백업 + WAL 아카이브 기반 PITR을 제공한다.
 - 백업은 복원 테스트로 검증한다.
+
+[WAL 스트리밍 복제] (r19, 15단계 async)
+- 채널: 운영 노드의 별도 복제 포트에서 받는다. 프레임은 `tag u8, 길이 u32(big endian), payload`. 연결 직후 HMAC-SHA256 상호 인증(r16)을 마친 뒤에만 다른 메시지를 주고받는다.
+  근거: PG는 클라이언트 프로토콜 안에서(replication 파라미터 + CopyBoth) 스트리밍하지만, 여기서는 클라이언트 인증(trust)과 노드 간 인증(HMAC)이 달라 채널을 나눈다.
+- 메시지: Hello/Auth/AuthOk(인증), Start{timeline, lsn, name}(대기 사본 → 운영), Wal{start, 바이트}, Keepalive{flushed}(운영 → 대기 사본, 유휴 시), Feedback{flushed, replayed}(대기 사본 → 운영), Error(어느 쪽이든, 이후 연결 종료).
+- 대기 사본의 WAL은 운영 노드 WAL의 바이트 복사본이다: sender는 flush된 WAL을 저장된 그대로(세그먼트를 넘지 않는 덩어리로) 보내고, 대기 사본은 자기 WAL 끝에 이어 붙인다. 레코드 경계와 무관하다 (PG와 같음).
+- sender: 접속마다 스레드 하나(전송)와 피드백 읽기 스레드 하나. 주소 검사(loopback은 항상, 그 밖은 allowed_standbys) → max_wal_senders 검사 → 인증 → Start 검사(timeline이 운영 노드와 같아야 함, 시작 LSN ≤ flush 위치, 시작 세그먼트가 남아 있어야 함; 아니면 Error와 PG 문구).
+  timeline이 다른 대기 사본은 16단계(timeline history)에서 다룬다.
+- 세그먼트 보존: 연결된 동안만 대기 사본이 마지막으로 보고한 flush 위치의 세그먼트부터 지우지 않는다 (sender별 hold). 연결이 끊기면 해제한다.
+  근거: PG의 복제 슬롯처럼 끊긴 대기 사본을 위해 보존하면 그 대기 사본이 돌아오지 않을 때 운영 노드 디스크가 찬다. 뒤처진 대기 사본은 아카이브에서 따라잡거나 새 베이스 백업으로 다시 만든다 (PG의 슬롯 없는 스트리밍과 같음).
+- 유휴 시 keepalive를 보내고 대기 사본은 매번 피드백으로 답한다. wal_sender_timeout 동안 피드백이 없으면 연결을 끊는다 (0이면 끄기).
+- 종료: 종료 체크포인트 뒤에 sender를 멈춘다. 각 sender는 남은 WAL을 보내고 대기 사본이 그 끝까지 flush했다고 보고하기를 최대 5초 기다린 뒤 끊는다 (PG walsender가 종료 체크포인트를 보낸 뒤 응답을 기다리는 것과 같음).
 
 [WAL 아카이브] (r16)
 - 내장 archiver 스레드가 다 쓴 세그먼트(flush 위치가 세그먼트 끝을 지난 것)를 archive_dir에 같은 이름으로 복사한다: 임시 파일에 쓰고 fsync → rename → 디렉토리 fsync. 이미 같은 이름의 파일이 있으면 내용을 비교해 같으면 건너뛰고, 다르면 덮어쓰지 않고 오류(WARNING 로그, 같은 오류는 한 번만)로 남긴다. 그 세그먼트부터는 아카이브되지 않은 것으로 보아 로컬에 보존한다 (r17).
