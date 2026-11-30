@@ -42,6 +42,9 @@ pub enum ConfigError {
 
     #[error("archive_mode = on requires archive_dir")]
     ArchiveDirMissing,
+
+    #[error("max_wal_senders > 0 requires replication_secret_file")]
+    ReplicationSecretMissing,
 }
 
 /// Result alias for this module.
@@ -128,6 +131,16 @@ pub struct Config {
     pub archive_timeout: Duration,
     /// Where tidemark_base_backup() writes (`None`: base backups disabled).
     pub backup_directory: Option<String>,
+    /// Most standbys streaming at once (0: replication off; DESIGN r19).
+    pub max_wal_senders: usize,
+    /// Port of the replication listener (on listen_addresses).
+    pub replication_port: u16,
+    /// File holding the replication channel's shared secret.
+    pub replication_secret_file: Option<String>,
+    /// Non-loopback standby addresses that may connect.
+    pub allowed_standbys: Vec<Cidr>,
+    /// A standby silent for this long is disconnected (zero: never).
+    pub wal_sender_timeout: Duration,
 }
 
 impl Default for Config {
@@ -148,6 +161,11 @@ impl Default for Config {
             archive_dir: None,
             archive_timeout: Duration::ZERO,
             backup_directory: None,
+            max_wal_senders: 0,
+            replication_port: 5433,
+            replication_secret_file: None,
+            allowed_standbys: Vec::new(),
+            wal_sender_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -173,6 +191,13 @@ pub const DEFAULT_FILE: &str = "\
 #archive_dir = ''
 #archive_timeout = 0
 #backup_directory = ''
+# Streaming replication (primary side); the secret file must not be
+# readable by group or others.
+#max_wal_senders = 0
+#replication_port = 5433
+#replication_secret_file = ''
+#allowed_standbys = ''
+#wal_sender_timeout = 60s
 ";
 
 impl Config {
@@ -281,6 +306,20 @@ impl Config {
                 self.archive_timeout = time(v, Duration::from_secs(1)).ok_or_else(bad)?;
             }
             "backup_directory" => self.backup_directory = (!v.is_empty()).then(|| v.to_owned()),
+            "max_wal_senders" => self.max_wal_senders = v.parse().map_err(|_| bad())?,
+            "replication_port" => self.replication_port = v.parse().map_err(|_| bad())?,
+            "replication_secret_file" => {
+                self.replication_secret_file = (!v.is_empty()).then(|| v.to_owned());
+            }
+            "allowed_standbys" => {
+                self.allowed_standbys = list(v)
+                    .iter()
+                    .map(|c| Cidr::parse(c).ok_or_else(bad))
+                    .collect::<Result<_>>()?;
+            }
+            "wal_sender_timeout" => {
+                self.wal_sender_timeout = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
+            }
             _ => return Err(ConfigError::UnknownParameter(name.to_owned())),
         }
         Ok(())
@@ -298,6 +337,9 @@ impl Config {
         }
         if self.archive_mode && self.archive_dir.is_none() {
             return Err(ConfigError::ArchiveDirMissing);
+        }
+        if self.max_wal_senders > 0 && self.replication_secret_file.is_none() {
+            return Err(ConfigError::ReplicationSecretMissing);
         }
         Ok(())
     }
@@ -515,6 +557,29 @@ mod tests {
         assert_eq!(c.backup_directory.as_deref(), Some("backups"));
         c.apply_option("backup_directory=''").unwrap();
         assert_eq!(c.backup_directory, None);
+    }
+
+    #[test]
+    fn replication_settings() {
+        let mut c = Config::default();
+        assert_eq!(c.max_wal_senders, 0);
+        c.apply_file("max_wal_senders = 2\nwal_sender_timeout = 30s\n")
+            .unwrap();
+        assert_eq!(c.validate(), Err(ConfigError::ReplicationSecretMissing));
+        c.apply_option("replication_secret_file=repl.secret")
+            .unwrap();
+        c.apply_option("allowed_standbys='10.0.0.0/8, 192.168.1.7'")
+            .unwrap();
+        c.apply_option("replication_port=6000").unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.replication_secret_file.as_deref(), Some("repl.secret"));
+        assert_eq!(c.allowed_standbys.len(), 2);
+        assert_eq!(c.replication_port, 6000);
+        assert_eq!(c.wal_sender_timeout, Duration::from_secs(30));
+        c.apply_option("wal_sender_timeout=0").unwrap();
+        assert!(c.wal_sender_timeout.is_zero());
+        assert!(c.apply_option("allowed_standbys=nope").is_err());
+        assert!(c.apply_option("max_wal_senders=-1").is_err());
     }
 
     #[test]

@@ -6,6 +6,7 @@ decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 �
 ## 변경 이력
 - r19 (2026-11-30)
   - [추가] WAL 스트리밍 복제(15단계, async)의 채널과 sender: 별도 복제 포트와 자체 이진 프레임, 연결 직후 HMAC 상호 인증(r16), 시작 요청(timeline, 시작 LSN), 저장된 WAL 바이트 그대로 전송, keepalive와 대기 사본 피드백(flush/재생 위치), 연결 중에만 유지하는 세그먼트 hold(슬롯 없음), wal_sender_timeout, 종료 시 남은 WAL 전송 후 대기 사본 flush를 잠시 기다림. ha_and_backup_design [WAL 스트리밍 복제] 참고.
+  - [추가] 운영 노드 복제 설정: max_wal_senders(기본 0 = 끔), replication_port(기본 5433, listen_addresses의 주소), replication_secret_file(max_wal_senders > 0이면 필수), allowed_standbys, wal_sender_timeout(기본 60s). 비밀 파일 권한 검사, keepalive 간격.
 - r18 (2026-11-30)
   - [수정] 프로젝트 이름을 mydb에서 Tidemark로 바꾼다: 크레이트·바이너리 `tidemark`, 설정 파일 `tidemark.conf`, SQL 함수 `tidemark_base_backup(label)`, version() 문자열, 내장 세션의 기본 사용자·DB 이름, 테스트 환경 변수(`TIDEMARK_*`). 이전 이력 항목의 이름은 당시 기록 그대로 둔다.
 - r17 (2026-11-30)
@@ -492,6 +493,10 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 세그먼트 보존: 연결된 동안만 대기 사본이 마지막으로 보고한 flush 위치의 세그먼트부터 지우지 않는다 (sender별 hold). 연결이 끊기면 해제한다.
   근거: PG의 복제 슬롯처럼 끊긴 대기 사본을 위해 보존하면 그 대기 사본이 돌아오지 않을 때 운영 노드 디스크가 찬다. 뒤처진 대기 사본은 아카이브에서 따라잡거나 새 베이스 백업으로 다시 만든다 (PG의 슬롯 없는 스트리밍과 같음).
 - 유휴 시 keepalive를 보내고 대기 사본은 매번 피드백으로 답한다. wal_sender_timeout 동안 피드백이 없으면 연결을 끊는다 (0이면 끄기).
+- 설정(운영 노드): max_wal_senders(기본 0, 0이면 복제 끔), replication_port(기본 5433; 주소는 listen_addresses), replication_secret_file(데이터 디렉토리 기준 경로, max_wal_senders > 0이면 필수), allowed_standbys(쉼표로 구분한 IP 또는 CIDR), wal_sender_timeout(기본 60s, 0이면 끔).
+- 비밀 파일: 끝의 줄바꿈은 무시하고 16바이트 이상이어야 한다. 그룹이나 다른 사용자에게 권한이 있으면 기동을 거부한다 (PG가 SSL 키 파일 권한을 검사하는 것과 같음).
+  근거: 비밀값을 tidemark.conf에 두면 베이스 백업과 설정 복사에 따라 퍼지고, 설정 파일은 보통 권한 관리가 느슨하다.
+- keepalive 간격은 wal_sender_timeout의 절반 (0이면 10초). 대기 사본은 keepalive마다 답하므로 한 번 유실돼도 끊기지 않는다 (PG와 같음).
 - 종료: 종료 체크포인트 뒤에 sender를 멈춘다. 각 sender는 남은 WAL을 보내고 대기 사본이 그 끝까지 flush했다고 보고하기를 최대 5초 기다린 뒤 끊는다 (PG walsender가 종료 체크포인트를 보낸 뒤 응답을 기다리는 것과 같음).
 
 [WAL 아카이브] (r16)

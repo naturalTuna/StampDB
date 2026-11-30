@@ -15,9 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tidemark::backup::Archiver;
 use tidemark::buffer::SingleModeFlush;
 use tidemark::lock::WaitPolicy;
-use tidemark::server::Server;
+use tidemark::replication::auth::read_secret_file;
+use tidemark::replication::sender::{SenderConfig, WalSenders};
 use tidemark::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
 use tidemark::server::log::log;
+use tidemark::server::{Server, socket_addrs};
 use tidemark::sql::{Autovacuum, Database, DbOptions};
 use tidemark::storage::backend::FenceToken;
 use tidemark::storage::local::LocalDirBackend;
@@ -267,6 +269,7 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
             );
         }
     }
+    let senders = start_senders(dir, &engine, &cfg)?;
     let server = Server::bind(db, cfg).map_err(|e| e.to_string())?;
     log("LOG", None, "ready to accept connections");
     server.run(&STOP).map_err(|e| e.to_string())?;
@@ -280,6 +283,47 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
     engine
         .checkpoint()
         .map_err(|e| format!("shutdown checkpoint: {e}"))?;
+    if let Some(s) = senders {
+        // After the shutdown checkpoint, so that the standbys get it.
+        s.stop();
+    }
     log("LOG", None, "database system is shut down");
     Ok(())
+}
+
+/// Starts the WAL senders when max_wal_senders > 0 (DESIGN r19).
+fn start_senders(
+    dir: &Path,
+    engine: &Arc<Engine>,
+    cfg: &Config,
+) -> Result<Option<WalSenders>, String> {
+    if cfg.max_wal_senders == 0 {
+        return Ok(None);
+    }
+    let Some(file) = &cfg.replication_secret_file else {
+        return Err("max_wal_senders > 0 requires replication_secret_file".into());
+    };
+    let path = dir.join(file);
+    let secret = read_secret_file(&path)
+        .map_err(|e| format!("replication secret {}: {e}", path.display()))?;
+    let timeout = cfg.wal_sender_timeout;
+    let senders = WalSenders::start(
+        engine,
+        SenderConfig {
+            addrs: socket_addrs(cfg, cfg.replication_port).map_err(|e| e.to_string())?,
+            secret,
+            max_senders: cfg.max_wal_senders,
+            allowed: cfg.allowed_standbys.clone(),
+            timeout,
+            // A standby answers every keepalive, so half the timeout
+            // leaves room for one lost round (PostgreSQL does the same).
+            keepalive: if timeout.is_zero() {
+                std::time::Duration::from_secs(10)
+            } else {
+                timeout / 2
+            },
+        },
+    )
+    .map_err(|e| format!("replication listener: {e}"))?;
+    Ok(Some(senders))
 }

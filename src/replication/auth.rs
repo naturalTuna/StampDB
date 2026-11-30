@@ -50,6 +50,40 @@ pub fn nonce() -> Result<[u8; NONCE_LEN]> {
     Ok(n)
 }
 
+/// Reads the shared secret from `path` (DESIGN r19): trailing line breaks
+/// are ignored, at least [`MIN_SECRET_LEN`] bytes, and the file must not be
+/// readable or writable by group or others (like PostgreSQL's check of
+/// its SSL key file).
+pub fn read_secret_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "{} has group or world access (mode {:o}); use chmod 600",
+                path.display(),
+                mode & 0o777
+            ),
+        ));
+    }
+    let mut s = std::fs::read(path)?;
+    while matches!(s.last(), Some(b'\n' | b'\r')) {
+        s.pop();
+    }
+    if s.len() < MIN_SECRET_LEN {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "the secret in {} is shorter than {MIN_SECRET_LEN} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(s)
+}
+
 const STANDBY: &[u8] = b"tidemark standby";
 const PRIMARY: &[u8] = b"tidemark primary";
 
@@ -166,6 +200,40 @@ mod tests {
             Err(ProtoError::AuthFailed(_))
         ));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn secret_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("secret");
+        let write = |text: &str, mode: u32| {
+            if p.exists() {
+                // The previous mode may be read-only.
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write("0123456789abcdef\n", 0o600);
+        assert_eq!(read_secret_file(&p).unwrap(), b"0123456789abcdef");
+        write("0123456789abcdef\r\n", 0o400);
+        assert_eq!(read_secret_file(&p).unwrap(), b"0123456789abcdef");
+        write("0123456789abcdef", 0o640);
+        assert!(
+            read_secret_file(&p)
+                .unwrap_err()
+                .to_string()
+                .contains("chmod 600")
+        );
+        write("short\n", 0o600);
+        assert!(
+            read_secret_file(&p)
+                .unwrap_err()
+                .to_string()
+                .contains("shorter")
+        );
+        assert!(read_secret_file(&t.path().join("none")).is_err());
     }
 
     #[test]

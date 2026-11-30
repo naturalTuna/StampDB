@@ -181,6 +181,12 @@ impl Server {
 /// The socket addresses for listen_addresses (`localhost`: loopback,
 /// `*`: all interfaces).
 fn listen_socket_addrs(cfg: &Config) -> io::Result<Vec<SocketAddr>> {
+    socket_addrs(cfg, cfg.port)
+}
+
+/// The socket addresses of listen_addresses on `port` (the client port or
+/// the replication port).
+pub fn socket_addrs(cfg: &Config, port: u16) -> io::Result<Vec<SocketAddr>> {
     let mut out = Vec::new();
     for a in &cfg.listen_addresses {
         let ips: Vec<IpAddr> = match a.as_str() {
@@ -188,14 +194,11 @@ fn listen_socket_addrs(cfg: &Config) -> io::Result<Vec<SocketAddr>> {
             "*" => vec![Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()],
             host => match host.parse::<IpAddr>() {
                 Ok(ip) => vec![ip],
-                Err(_) => (host, cfg.port)
-                    .to_socket_addrs()?
-                    .map(|s| s.ip())
-                    .collect(),
+                Err(_) => (host, port).to_socket_addrs()?.map(|s| s.ip()).collect(),
             },
         };
         for ip in ips {
-            let sa = SocketAddr::new(ip, cfg.port);
+            let sa = SocketAddr::new(ip, port);
             if !out.contains(&sa) {
                 out.push(sa);
             }
@@ -203,7 +206,7 @@ fn listen_socket_addrs(cfg: &Config) -> io::Result<Vec<SocketAddr>> {
     }
     // With port 0 every socket would get its own port: keep one address
     // family's first socket only.
-    if cfg.port == 0 {
+    if port == 0 {
         out.truncate(1);
     }
     Ok(out)
