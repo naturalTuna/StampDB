@@ -40,6 +40,7 @@ use crate::server::log::log;
 use crate::storage::backend::{FenceSource, StorageBackend};
 use crate::storage::disk::DiskManager;
 use crate::storage::page::Lsn;
+use crate::txn::Xid;
 
 /// How long the replay thread waits for new WAL before checking for stop.
 const POLL: Duration = Duration::from_millis(50);
@@ -78,6 +79,9 @@ struct Replayer {
     fence: Arc<dyn FenceSource>,
     rd: WalReader,
     max_oid: u32,
+    /// Newest xid in the replayed records, for the control file's next
+    /// xid at a restartpoint (checkpoint records do not carry it).
+    max_xid: Xid,
     /// The last checkpoint record replayed and its redo point, not yet
     /// used for a restartpoint.
     pending: Option<(Lsn, Lsn)>,
@@ -90,6 +94,7 @@ impl Replayer {
     fn replay_available(&mut self, shared: &Shared) -> Result<usize> {
         let mut n = 0;
         while let Some((start, end, d)) = self.rd.next_record()? {
+            self.max_xid = self.max_xid.max(d.record.xid);
             replay_record(
                 &self.disk,
                 &self.pool,
@@ -130,6 +135,10 @@ impl Replayer {
             c.1.checkpoint = checkpoint;
             c.1.redo = redo;
             c.1.next_oid = c.1.next_oid.max(self.max_oid);
+            // Replayed pages may hold xids newer than the control file's;
+            // a later start (after promotion, or a copy) must not reuse
+            // them.
+            c.1.next_xid = c.1.next_xid.max(self.max_xid.next());
             let data = c.1.clone();
             c.0.write(&data);
         }
@@ -247,6 +256,7 @@ impl Standby {
             fence: fence.clone(),
             rd: reader(redo)?,
             max_oid,
+            max_xid: Xid::INVALID,
             pending: None,
             interval: restartpoint_interval,
             last_restart: Instant::now(),
@@ -537,6 +547,9 @@ mod tests {
                 .1;
             if data.redo == primary_redo {
                 assert!(data.checkpoint > first.checkpoint);
+                // The replayed rows' xid is not handed out again.
+                assert!(first.next_xid <= Xid(7), "{first:?}");
+                assert!(data.next_xid > Xid(7), "{data:?}");
                 break;
             }
             assert!(Instant::now() < deadline, "{data:?}");
