@@ -4,6 +4,8 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r20 (2026-11-30)
+  - [추가] 대기 사본 기동: `tidemark restore -B <백업> -D <dir> [--archive <dir>] --standby`가 복구 요청 Standby를 기록하고(복구는 실행하지 않음) `tidemark server`가 그 요청을 보면 대기 사본으로 기동한다. 대기 사본은 클라이언트 포트를 열되 모든 접속을 startup 뒤 FATAL 57P03으로 거절한다(hot standby 없음). 대기 사본 설정 primary_address, wal_receiver_timeout, wal_retrieve_retry_interval, cluster_name. ha_and_backup_design [WAL 스트리밍 복제] 참고.
 - r19 (2026-11-30)
   - [추가] WAL 스트리밍 복제(15단계, async)의 채널과 sender: 별도 복제 포트와 자체 이진 프레임, 연결 직후 HMAC 상호 인증(r16), 시작 요청(timeline, 시작 LSN), 저장된 WAL 바이트 그대로 전송, keepalive와 대기 사본 피드백(flush/재생 위치), 연결 중에만 유지하는 세그먼트 hold(슬롯 없음), wal_sender_timeout, 종료 시 남은 WAL 전송 후 대기 사본 flush를 잠시 기다림. ha_and_backup_design [WAL 스트리밍 복제] 참고.
   - [추가] 운영 노드 복제 설정: max_wal_senders(기본 0 = 끔), replication_port(기본 5433, listen_addresses의 주소), replication_secret_file(max_wal_senders > 0이면 필수), allowed_standbys, wal_sender_timeout(기본 60s). 비밀 파일 권한 검사, keepalive 간격.
@@ -506,6 +508,11 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - restartpoint(PG CreateRestartPoint): 체크포인트 레코드를 재생한 뒤 마지막 restartpoint로부터 checkpoint_timeout이 지났으면, 그리고 정상 정지할 때, 재생한 페이지를 모두 쓰고(일관 지점 규칙) → control 파일의 checkpoint/redo를 그 레코드로 옮기고 → redo 이전 세그먼트를 지운다. 재시작은 거기서부터 재생한다.
   페이지 쓰기는 재생 스레드가 직접 한다 (PG는 checkpointer가 따로 한다). 단순한 대신 그동안 재생이 멈춘다 (한계).
 - 종료: 종료 체크포인트 뒤에 sender를 멈춘다. 각 sender는 남은 WAL을 보내고 대기 사본이 그 끝까지 flush했다고 보고하기를 최대 5초 기다린 뒤 끊는다 (PG walsender가 종료 체크포인트를 보낸 뒤 응답을 기다리는 것과 같음).
+- 대기 사본 만들기와 기동(r20): `tidemark restore ... --standby`는 백업을 복사하고 복구 요청 Standby(아카이브 경로 포함 가능, 목표 없음)만 기록한다. `tidemark server`는 control 파일에 그 요청이 있으면 대기 사본으로 기동한다: Standby 재생 → WAL 수신기 → 클라이언트 포트.
+  재생 실패 시 서버를 멈추고 오류로 종료한다 (PG startup 프로세스 실패와 같음). 정지 시 수신기를 먼저 멈춘 뒤 마지막 restartpoint를 만든다.
+- 대기 사본의 클라이언트 접속(r20): 클라이언트 포트는 열되 startup 메시지 뒤 FATAL 57P03 "the database system is not accepting connections"(DETAIL "Hot standby mode is disabled.")로 거절한다.
+  근거: PG의 hot_standby = off와 같은 동작이라 클라이언트와 모니터링 도구(pg_isready는 "rejecting")가 대기 사본을 구분할 수 있다. 읽기 질의(hot standby)는 3단계의 running-xacts와 스냅샷(21단계) 이후의 일이다.
+- 대기 사본 설정(r20): primary_address(`host:port`, 운영 노드의 복제 포트; PG primary_conninfo를 주소로 줄인 것), replication_secret_file(운영 노드와 같은 비밀), wal_receiver_timeout(기본 60s, 0이면 끔), wal_retrieve_retry_interval(기본 5s), cluster_name(시작 요청의 이름, 없으면 walreceiver — PG와 같음). 대기 사본에서 archive_mode와 max_wal_senders는 무시하고 로그만 남긴다 (대기 사본 아카이브는 이후, 연쇄 복제는 범위 밖). restartpoint 간격은 checkpoint_timeout.
 
 [WAL 아카이브] (r16)
 - 내장 archiver 스레드가 다 쓴 세그먼트(flush 위치가 세그먼트 끝을 지난 것)를 archive_dir에 같은 이름으로 복사한다: 임시 파일에 쓰고 fsync → rename → 디렉토리 fsync. 이미 같은 이름의 파일이 있으면 내용을 비교해 같으면 건너뛰고, 다르면 덮어쓰지 않고 오류(WARNING 로그, 같은 오류는 한 번만)로 남긴다. 그 세그먼트부터는 아카이브되지 않은 것으로 보아 로컬에 보존한다 (r17).
