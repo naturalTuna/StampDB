@@ -39,6 +39,19 @@ pub mod xlog_info {
     pub const FPI_FOR_HINT: u8 = 1;
     /// OIDs below the value in main data (u32 LE) may be in use.
     pub const NEXTOID: u8 = 2;
+    /// End of the segment's records: the next record starts at the next
+    /// segment boundary (the rest of the segment stays zero).
+    pub const SWITCH: u8 = 3;
+}
+
+/// Where the record after one ending at `end` starts: past a SWITCH
+/// record, the next segment boundary.
+fn next_start(rec: &Record, end: Lsn, segment_size: u64) -> Lsn {
+    if rec.rmgr == RmgrId::Xlog && rec.info == xlog_info::SWITCH {
+        Lsn(end.0.next_multiple_of(segment_size))
+    } else {
+        end
+    }
 }
 
 const BLOCK: u64 = IO_ALIGN as u64;
@@ -295,15 +308,7 @@ impl Wal {
         if end <= f.flushed.0 {
             return;
         }
-        let touched = match self.write_range(&mut f, start, &bytes) {
-            Ok(t) => t,
-            Err(e) => fatal("WAL write failed", &e),
-        };
-        for segno in touched {
-            if let Err(e) = self.backend.sync(self.cfg.key(segno)) {
-                fatal("WAL fsync failed", &e);
-            }
-        }
+        self.write_durably(&mut f, start, &bytes);
         f.flushed = Lsn(end);
 
         // Drop fully written blocks; the partial last block stays buffered.
@@ -312,6 +317,48 @@ impl Wal {
         let cut = (keep_from - g.buf_start) as usize;
         g.buf.drain(..cut);
         g.buf_start = keep_from;
+    }
+
+    /// Writes and syncs `bytes` at block-aligned `start`; aborts the
+    /// process on failure.
+    fn write_durably(&self, f: &mut FlushState, start: u64, bytes: &[u8]) {
+        let touched = match self.write_range(f, start, bytes) {
+            Ok(t) => t,
+            Err(e) => fatal("WAL write failed", &e),
+        };
+        for segno in touched {
+            if let Err(e) = self.backend.sync(self.cfg.key(segno)) {
+                fatal("WAL fsync failed", &e);
+            }
+        }
+    }
+
+    /// Ends the current segment: logs a SWITCH record, flushes, and moves
+    /// the insert position to the next segment boundary, so the segment is
+    /// complete (and can be archived). Returns the SWITCH record's end, or
+    /// `None` if the insert position already is at a boundary.
+    pub fn switch_segment(&self) -> Result<Option<Lsn>> {
+        let seg = self.cfg.segment_size;
+        let mut f = self.flush.lock();
+        let mut g = self.insert.lock();
+        if g.next.0.is_multiple_of(seg) {
+            return Ok(None);
+        }
+        let rec = Record::new(RmgrId::Xlog, xlog_info::SWITCH);
+        let (_, end) = Self::append(&mut g, &rec)?;
+        let bytes = std::mem::take(&mut g.buf);
+        self.write_durably(&mut f, g.buf_start, &bytes);
+        // The skipped rest of the segment was zero-filled at creation.
+        let boundary = next_start(&rec, end, seg);
+        g.next = boundary;
+        g.buf_start = boundary.0;
+        f.flushed = boundary;
+        Ok(Some(end))
+    }
+
+    /// Segment number of `lsn`.
+    pub fn segno(&self, lsn: Lsn) -> u64 {
+        lsn.0 / self.cfg.segment_size
     }
 
     /// Deletes the segments that lie entirely before `redo` (no longer
@@ -455,10 +502,11 @@ impl WalReader {
             return Ok(None);
         }
         let start = self.next;
-        self.next = Lsn(start.0 + len as u64);
+        let end = Lsn(start.0 + len as u64);
+        self.next = next_start(&d.record, end, self.cfg.segment_size);
         self.prev = start;
         self.check_prev = true;
-        Ok(Some((start, self.next, d)))
+        Ok(Some((start, end, d)))
     }
 
     /// After `next_record` returned `None`: where valid WAL ends.
@@ -697,6 +745,53 @@ mod tests {
                 "per-thread order kept"
             );
         }
+    }
+
+    #[test]
+    fn switch_moves_to_the_next_segment() {
+        let mem = Arc::new(MemBackend::default());
+        let wal = Wal::create(mem.clone(), fence(), cfg()).unwrap();
+        wal.insert(&rec(1, 100)).unwrap();
+        let end = wal.switch_segment().unwrap().unwrap();
+        assert!(end.0 < SEG);
+        assert_eq!(wal.insert_lsn(), Lsn(SEG));
+        assert_eq!(wal.flushed_lsn(), Lsn(SEG));
+        // At a boundary there is nothing to switch.
+        assert_eq!(wal.switch_segment().unwrap(), None);
+        let (s2, _) = wal.insert(&rec(2, 100)).unwrap();
+        assert_eq!(s2, Lsn(SEG));
+        wal.flush_all();
+        let (got, rd) = read_all(&mem);
+        let infos: Vec<(RmgrId, u8)> = got.iter().map(|(_, r)| (r.rmgr, r.info)).collect();
+        assert_eq!(
+            infos,
+            [
+                (RmgrId::Heap, 1),
+                (RmgrId::Xlog, xlog_info::SWITCH),
+                (RmgrId::Heap, 2)
+            ]
+        );
+        assert_eq!(got[2].0, Lsn(SEG));
+        assert_eq!(rd.end_lsn(), wal.insert_lsn());
+
+        // Reopening right after a switch continues at the boundary.
+        wal.insert(&rec(3, 10)).unwrap();
+        wal.switch_segment().unwrap().unwrap();
+        let (got, rd) = read_all(&mem);
+        assert_eq!(rd.end_lsn(), Lsn(2 * SEG));
+        let wal2 = Wal::open_at(
+            mem.clone(),
+            fence(),
+            cfg(),
+            rd.end_lsn(),
+            rd.last_start(),
+            FIRST_LSN,
+        )
+        .unwrap();
+        assert_eq!(got.len(), 5);
+        wal2.insert(&rec(4, 10)).unwrap();
+        wal2.flush_all();
+        assert_eq!(read_all(&mem).0.len(), 6);
     }
 
     #[test]

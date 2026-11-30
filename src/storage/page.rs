@@ -50,6 +50,21 @@ pub struct Lsn(pub u64);
 impl Lsn {
     /// "No WAL record" marker.
     pub const INVALID: Lsn = Lsn(0);
+
+    /// Parses PostgreSQL's `X/Y` form (high and low 32 bits in hex).
+    pub fn parse(s: &str) -> Option<Lsn> {
+        let (hi, lo) = s.trim().split_once('/')?;
+        let hi = u32::from_str_radix(hi, 16).ok()?;
+        let lo = u32::from_str_radix(lo, 16).ok()?;
+        Some(Lsn((u64::from(hi) << 32) | u64::from(lo)))
+    }
+}
+
+/// PostgreSQL's `X/Y` form, e.g. `0/16B3748`.
+impl std::fmt::Display for Lsn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:X}/{:X}", self.0 >> 32, self.0 & 0xFFFF_FFFF)
+    }
 }
 
 /// Block number within a file (page index).
@@ -251,6 +266,16 @@ pub(super) fn read_u64(b: &[u8], at: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lsn_text_form() {
+        let l = Lsn(0x1_0000_00A8);
+        assert_eq!(l.to_string(), "1/A8");
+        assert_eq!(Lsn::parse("1/A8"), Some(l));
+        assert_eq!(Lsn::parse("0/16b3748"), Some(Lsn(0x16B_3748)));
+        assert_eq!(Lsn::parse("16B3748"), None);
+        assert_eq!(Lsn::parse("1/100000000"), None);
+    }
     use crate::storage::AlignedBuf;
     use proptest::prelude::*;
 

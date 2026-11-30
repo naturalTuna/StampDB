@@ -302,7 +302,12 @@ fn apply(
             }
             return Ok(());
         }
-        RmgrId::Xlog if rec.info == xlog_info::CHECKPOINT || rec.info == xlog_info::NEXTOID => {
+        RmgrId::Xlog
+            if matches!(
+                rec.info,
+                xlog_info::CHECKPOINT | xlog_info::NEXTOID | xlog_info::SWITCH
+            ) =>
+        {
             return Ok(());
         }
         _ => {}
