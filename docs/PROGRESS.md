@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 14개 (약 64%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 1개 (20%) |
-| 작업량 가중 추정 (전체) | 약 55% (15번 약 78% 반영) |
+| 작업량 가중 추정 (전체) | 약 56% (15번 약 85% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(복제·전환·fencing)와 3단계(공유 스토리지 다중 reader).
 
@@ -56,9 +56,9 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 367개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 368개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
-## 진행 중: 2단계 15번 (WAL 전송 + 대기 사본 재생, async) — 약 78%
+## 진행 중: 2단계 15번 (WAL 전송 + 대기 사본 재생, async) — 약 85%
 
 결정은 DESIGN.md r19, r20 (ha_and_backup_design [WAL 스트리밍 복제]).
 
@@ -71,13 +71,14 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - `7fc8a07` replication: WAL 수신기(receiver.rs) — 접속·인증·Start(로컬 WAL 끝), append+flush+피드백, 재접속
 - `31b68e2` wal: 대기 사본 모드(standby.rs) — control 파일 복구 요청 종류 Standby, 일반 기동 거부, 로컬 WAL 재생 후 flush된 끝을 따라가는 재생 스레드, 재생 단계 공유(recovery::replay_record)
 - `d01e5be` wal: restartpoint — 체크포인트 레코드 재생 후 restartpoint_interval마다와 정지 시, 페이지 쓰기 → control checkpoint/redo 이동 → 오래된 세그먼트 삭제
-- (이 커밋) server: `tidemark restore --standby`(복구 요청 Standby만 기록), `tidemark server`의 대기 사본 기동(Standby + WalReceiver + 재생 위치 피드백, 재생 실패 시 종료), 클라이언트는 FATAL 57P03 "Hot standby mode is disabled."로 거절(r20), 설정 primary_address·wal_receiver_timeout·wal_retrieve_retry_interval·cluster_name
+- `4780c20` server: `tidemark restore --standby`(복구 요청 Standby만 기록), `tidemark server`의 대기 사본 기동(Standby + WalReceiver + 재생 위치 피드백, 재생 실패 시 종료), 클라이언트는 FATAL 57P03 "Hot standby mode is disabled."로 거절(r20), 설정 primary_address·wal_receiver_timeout·wal_retrieve_retry_interval·cluster_name
+- `497ee99` wal: restartpoint가 control 파일의 next_xid도 재생한 레코드의 최대 xid 다음으로 올린다 (이전에는 next_oid만 올려, restartpoint 뒤 재생할 것 없이 기동한 사본이 백업 시점 next_xid로 시작해 이후 커밋된 행이 보이지 않았음; 통합 테스트가 찾음)
+- (이 커밋) tests/standby.rs: 운영 노드 + 대기 사본 두 프로세스 — restore --standby, 57P03 거절, 대기 사본 재시작, 운영 노드 재시작 후 재접속, 운영 노드 종료 체크포인트까지 restartpoint, 복구 요청을 지운 사본으로 내용(UPDATE/DELETE/새 테이블/unique 인덱스) 확인
 
 남은 단위:
-1. 통합 테스트: 운영 노드 + 대기 사본 두 프로세스, SQL로 넣은 데이터가 대기 사본에 재생되는지(대기 사본을 멈추고 복구 요청을 지운 사본으로 확인), 대기 사본 재시작·운영 노드 재시작.
-2. 관측: pg_stat_replication(운영 노드, WalSenders::status) — 필요하면.
-3. 대기 사본 쪽 아카이브(r16: 같은 archiver를 대기 사본에서), 뒤처진 대기 사본의 아카이브 복원(restore 경로는 control 파일 archive로 이미 지원) — 범위 확인 필요.
-4. 단계 마무리: docs/SETUP.md(대기 사본 구성), 이 문서 갱신.
+1. 관측: pg_stat_replication(운영 노드, WalSenders::status) — 필요하면.
+2. 대기 사본 쪽 아카이브(r16: 같은 archiver를 대기 사본에서), 뒤처진 대기 사본의 아카이브 복원(restore 경로는 control 파일 archive로 이미 지원) — 범위 확인 필요.
+3. 단계 마무리: docs/SETUP.md(대기 사본 구성), 이 문서 갱신.
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 
