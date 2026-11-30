@@ -24,6 +24,32 @@ moved into `DESIGN.md`.
     "reader lag limit" in `ha_and_backup_design`)?
 - Decide before step 20.
 
+### Step 15 wrap-up: pg_stat_replication and lagging standbys (proposed DESIGN r21)
+
+Implemented with the recommendation; to be moved into DESIGN.md
+([WAL 스트리밍 복제]) after review.
+
+- pg_stat_replication (primary): one row per connected standby, computed
+  from the sender state when queried. Columns: pid (sender number, in
+  place of PG's walsender pid), application_name (name in the start
+  request), client_addr, client_port, state ('streaming'), sent_lsn,
+  write_lsn, flush_lsn, replay_lsn, sync_state ('async'). LSNs are text
+  (`X/Y`, like pg_current_wal_lsn(); no pg_lsn type). write_lsn equals
+  flush_lsn (the receiver reports append and flush together). A
+  connection before its start request shows state 'startup' with NULL
+  LSNs (PG lists walsenders in startup too). Senders do not
+  appear in pg_stat_activity (PG lists them). Empty on a standby.
+- Lagging standby: a running standby does not switch its WAL source to the
+  archive when the primary answers "already been removed"; the receiver
+  keeps retrying every wal_retrieve_retry_interval (logged once per
+  distinct error). With an archive path, restarting the standby lets its
+  startup replay catch up from the archive; without one, rebuild it from a
+  new base backup. PG's startup process alternates between streaming and
+  restore_command, which needs a state machine reconciling the receiver's
+  local WAL end with restored segments; a restart gives the same result in
+  step 15.
+- Standby-side archiving stays deferred (as DESIGN r20 says).
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

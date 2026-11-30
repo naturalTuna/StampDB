@@ -5,7 +5,7 @@
 //! failed state where everything but COMMIT/ROLLBACK is refused (25P02).
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use sqlparser::ast;
@@ -31,6 +31,7 @@ use crate::backup::{BackupError, BaseBackups};
 use crate::catalog::{Catalog, Column, ConstraintKind, NewConstraint, RelKind, RelationInfo};
 use crate::lock::LockMode;
 use crate::lock::{LockManager, WaitPolicy};
+use crate::replication::sender::SenderStatusSource;
 use crate::stats::now_micros;
 use crate::stats::{StatsCollector, VacuumReport};
 use crate::txn::{Isolation, Transaction, TransactionManager};
@@ -51,6 +52,8 @@ pub struct Database {
     backups: BaseBackups,
     backup_directory: Option<PathBuf>,
     config_file: Option<PathBuf>,
+    /// The WAL senders' standbys (pg_stat_replication), once started.
+    replication: OnceLock<SenderStatusSource>,
 }
 
 /// Settings of a database instance.
@@ -92,7 +95,14 @@ impl Database {
             backups: BaseBackups::new(),
             backup_directory: opts.backup_directory,
             config_file: opts.config_file,
+            replication: OnceLock::new(),
         }))
+    }
+
+    /// Shows the standbys of `senders` in pg_stat_replication. Only the
+    /// first call has an effect.
+    pub fn set_replication(&self, senders: SenderStatusSource) {
+        let _ = self.replication.set(senders);
     }
 
     /// What every session is doing.
@@ -345,6 +355,7 @@ impl Session {
             database: &self.database,
             pid: self.pid,
             wal_lsn: self.db.engine().wal().flushed_lsn(),
+            replication: self.db.replication.get(),
         }
     }
 

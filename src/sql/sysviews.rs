@@ -1,6 +1,7 @@
 //! System views computed when queried (no stored rows), with a subset of
 //! the columns of PostgreSQL's: pg_stat_user_tables (DESIGN r14),
-//! pg_stat_activity and pg_locks (r15). Without a session environment
+//! pg_stat_activity and pg_locks (r15), pg_stat_replication (step 15,
+//! docs/notes.md). Without a session environment
 //! the views are empty.
 
 use super::binder::Env;
@@ -32,6 +33,7 @@ pub fn view(
         }
         "pg_stat_activity" => stat_activity(env),
         "pg_locks" => locks(env),
+        "pg_stat_replication" => stat_replication(env),
         _ => return Ok(None),
     };
     if env.is_none() {
@@ -119,6 +121,52 @@ fn locks(env: Option<Env<'_>>) -> ViewRows {
             ]);
         }
     }
+    ViewRows { columns, rows }
+}
+
+fn stat_replication(env: Option<Env<'_>>) -> ViewRows {
+    use DataType::{Int4, Text};
+    let columns = vec![
+        ("pid", Int4),
+        ("application_name", Text),
+        ("client_addr", Text),
+        ("client_port", Int4),
+        ("state", Text),
+        ("sent_lsn", Text),
+        ("write_lsn", Text),
+        ("flush_lsn", Text),
+        ("replay_lsn", Text),
+        ("sync_state", Text),
+    ];
+    let rows = env
+        .and_then(|e| e.replication)
+        .map(|r| r.status())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| {
+            // Before the start request the positions are not known yet.
+            let lsn = |l: crate::storage::page::Lsn| {
+                if s.streaming {
+                    text(&l.to_string())
+                } else {
+                    Value::Null
+                }
+            };
+            // The receiver reports append and flush together.
+            vec![
+                Value::Int4(i32::try_from(s.id).unwrap_or(i32::MAX)),
+                text(&s.name),
+                text(&crate::server::config::canonical(s.peer.ip()).to_string()),
+                Value::Int4(i32::from(s.peer.port())),
+                text(if s.streaming { "streaming" } else { "startup" }),
+                lsn(s.sent),
+                lsn(s.flushed),
+                lsn(s.flushed),
+                lsn(s.replayed),
+                text("async"),
+            ]
+        })
+        .collect();
     ViewRows { columns, rows }
 }
 

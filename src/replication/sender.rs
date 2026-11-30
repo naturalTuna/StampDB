@@ -70,6 +70,9 @@ pub struct SenderStatus {
     /// The standby's last reported flush and replay positions.
     pub flushed: Lsn,
     pub replayed: Lsn,
+    /// Past authentication and the start request (pg_stat_replication
+    /// state 'streaming'; before that 'startup').
+    pub streaming: bool,
 }
 
 #[derive(Debug, Error)]
@@ -103,6 +106,8 @@ struct Peer {
     last_reply: Mutex<Instant>,
     /// Set when the connection broke or the standby said goodbye.
     closed: AtomicBool,
+    /// Set once the start request was accepted.
+    streaming: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -190,22 +195,13 @@ impl WalSenders {
 
     /// The connected standbys, by id.
     pub fn status(&self) -> Vec<SenderStatus> {
-        let mut v: Vec<SenderStatus> = self
-            .shared
-            .peers
-            .lock()
-            .iter()
-            .map(|(&id, p)| SenderStatus {
-                id,
-                name: p.name.lock().clone(),
-                peer: p.peer,
-                sent: Lsn(p.sent.load(Ordering::SeqCst)),
-                flushed: Lsn(p.flushed.load(Ordering::SeqCst)),
-                replayed: Lsn(p.replayed.load(Ordering::SeqCst)),
-            })
-            .collect();
-        v.sort_by_key(|s| s.id);
-        v
+        self.status_source().status()
+    }
+
+    /// A handle that keeps reporting [`WalSenders::status`] (for
+    /// pg_stat_replication).
+    pub fn status_source(&self) -> SenderStatusSource {
+        SenderStatusSource(self.shared.clone())
     }
 
     /// Stops accepting, lets each sender send the rest of the flushed WAL
@@ -224,6 +220,34 @@ impl WalSenders {
         for h in threads {
             let _ = h.join();
         }
+    }
+}
+
+/// The connected standbys of a [`WalSenders`], readable while it runs and
+/// empty once it has stopped.
+#[derive(Debug, Clone)]
+pub struct SenderStatusSource(Arc<Shared>);
+
+impl SenderStatusSource {
+    /// The connected standbys, by id.
+    pub fn status(&self) -> Vec<SenderStatus> {
+        let mut v: Vec<SenderStatus> = self
+            .0
+            .peers
+            .lock()
+            .iter()
+            .map(|(&id, p)| SenderStatus {
+                id,
+                name: p.name.lock().clone(),
+                peer: p.peer,
+                sent: Lsn(p.sent.load(Ordering::SeqCst)),
+                flushed: Lsn(p.flushed.load(Ordering::SeqCst)),
+                replayed: Lsn(p.replayed.load(Ordering::SeqCst)),
+                streaming: p.streaming.load(Ordering::SeqCst),
+            })
+            .collect();
+        v.sort_by_key(|s| s.id);
+        v
     }
 }
 
@@ -310,6 +334,7 @@ fn spawn(shared: &Arc<Shared>, stream: TcpStream, peer: SocketAddr) -> io::Resul
                 replayed: AtomicU64::new(0),
                 last_reply: Mutex::new(Instant::now()),
                 closed: AtomicBool::new(false),
+                streaming: AtomicBool::new(false),
             }),
         );
     }
@@ -399,6 +424,7 @@ fn serve(shared: &Arc<Shared>, id: u64, mut stream: TcpStream) -> Result<(), Sen
     }
     peer.sent.store(start.0, Ordering::SeqCst);
     peer.flushed.store(start.0, Ordering::SeqCst);
+    peer.streaming.store(true, Ordering::SeqCst);
     log(
         "LOG",
         None,

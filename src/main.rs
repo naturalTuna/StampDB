@@ -312,6 +312,9 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
     };
     install_signal_handlers();
     let senders = start_senders(dir, &engine, &cfg)?;
+    if let Some(s) = &senders {
+        db.set_replication(s.status_source());
+    }
     let server = Server::bind(db, cfg).map_err(|e| e.to_string())?;
     log("LOG", None, "ready to accept connections");
     server.run(&STOP).map_err(|e| e.to_string())?;

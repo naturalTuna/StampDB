@@ -1432,6 +1432,14 @@ fn pg_stat_activity_and_pg_locks() {
         ),
         rows(&[&["active", "f"]])
     );
+    // No WAL senders: no standbys (tests/standby.rs covers the rows).
+    assert_eq!(
+        q(
+            &mut w,
+            "SELECT count(*), count(replay_lsn), count(sync_state) FROM pg_stat_replication"
+        ),
+        rows(&[&["0", "0", "0"]])
+    );
 }
 
 #[test]

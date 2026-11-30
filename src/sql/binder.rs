@@ -1127,6 +1127,8 @@ pub struct Env<'a> {
     /// pg_current_wal_lsn(): the flushed WAL position when the statement
     /// was bound.
     pub wal_lsn: crate::storage::page::Lsn,
+    /// The connected standbys (pg_stat_replication; none without senders).
+    pub replication: Option<&'a crate::replication::sender::SenderStatusSource>,
 }
 
 impl<'a> Binder<'a> {

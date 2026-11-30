@@ -330,6 +330,23 @@ fn a_standby_replays_the_primary_across_restarts() {
     c.query("CREATE TABLE u (k int)");
     c.query("INSERT INTO u VALUES (1), (2), (3)");
     insert(&mut c, 500..600);
+
+    // pg_stat_replication shows the standby catching up to the primary.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let rows = c.query(
+            "SELECT application_name, client_addr, state, sync_state, \
+             replay_lsn = pg_current_wal_lsn(), flush_lsn = write_lsn \
+             FROM pg_stat_replication",
+        );
+        let row = rows.first().cloned().unwrap_or_default();
+        if rows.len() == 1 && row.get(4).map(String::as_str) == Some("t") {
+            assert_eq!(row, ["s1", "127.0.0.1", "streaming", "async", "t", "t"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{rows:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     drop(c);
     let plog = primary.stop();
     assert!(!plog.contains("had not flushed"), "{plog}");
