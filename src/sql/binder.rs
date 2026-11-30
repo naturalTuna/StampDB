@@ -94,6 +94,15 @@ pub enum Utility {
     Show(String),
     /// RESET name, or RESET ALL (`None`).
     Reset(Option<String>),
+    /// `SELECT pg_switch_wal()`; `column` is the result column's name.
+    SwitchWal {
+        column: String,
+    },
+    /// `SELECT mydb_base_backup('label')` or `SELECT * FROM
+    /// mydb_base_backup('label')` (DESIGN r16).
+    BaseBackup {
+        label: String,
+    },
 }
 
 /// A table constraint as written in CREATE TABLE.
@@ -499,6 +508,7 @@ fn set_value(values: &[ast::Expr]) -> Result<Option<String>> {
 pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
     use ast::Statement as S;
     Ok(Kind::Utility(match stmt {
+        S::Query(q) if let Some(u) = wal_function(q)? => u,
         S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) => {
             return Ok(Kind::Plannable(stmt));
         }
@@ -655,6 +665,116 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
         }
         _ => return Err(SqlError::unsupported(format!("statement {stmt}"))),
     }))
+}
+
+/// Functions with side effects outside the transaction, which run as
+/// utility statements when called alone: `SELECT f(args) [AS name]`, or
+/// `SELECT * FROM f(args)`.
+fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
+    let ast::SetExpr::Select(sel) = q.body.as_ref() else {
+        return Ok(None);
+    };
+    let plain = q.with.is_none()
+        && q.order_by.is_none()
+        && q.limit_clause.is_none()
+        && q.fetch.is_none()
+        && q.locks.is_empty()
+        && sel.distinct.is_none()
+        && sel.selection.is_none()
+        && sel.having.is_none()
+        && matches!(&sel.group_by, ast::GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
+        && sel.projection.len() == 1;
+    if !plain {
+        return Ok(None);
+    }
+    let (name, args, alias) = match (sel.from.as_slice(), &sel.projection[0]) {
+        ([], ast::SelectItem::UnnamedExpr(ast::Expr::Function(f))) => {
+            (&f.name, function_args(&f.args), None)
+        }
+        (
+            [],
+            ast::SelectItem::ExprWithAlias {
+                expr: ast::Expr::Function(f),
+                alias,
+            },
+        ) => (&f.name, function_args(&f.args), Some(ident(alias))),
+        (
+            [
+                ast::TableWithJoins {
+                    relation:
+                        ast::TableFactor::Table {
+                            name,
+                            args: Some(args),
+                            ..
+                        },
+                    joins,
+                },
+            ],
+            ast::SelectItem::Wildcard(_),
+        ) if joins.is_empty() => (name, Some(args.args.as_slice()), None),
+        _ => return Ok(None),
+    };
+    let Ok(name) = object_name(name) else {
+        return Ok(None);
+    };
+    let no_func = |n: &str| {
+        err(
+            code::UNDEFINED_FUNCTION,
+            format!("function {n} with these arguments does not exist"),
+        )
+    };
+    match name.as_str() {
+        "pg_switch_wal" => match args {
+            Some([]) => Ok(Some(Utility::SwitchWal {
+                column: alias.unwrap_or(name),
+            })),
+            _ => Err(no_func("pg_switch_wal")),
+        },
+        "mydb_base_backup" => match args {
+            Some([arg]) => match string_arg(arg) {
+                Some(label) => Ok(Some(Utility::BaseBackup { label })),
+                None => Err(SqlError::unsupported(
+                    "mydb_base_backup() takes a string literal label",
+                )),
+            },
+            _ => Err(no_func("mydb_base_backup")),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn function_args(a: &ast::FunctionArguments) -> Option<&[ast::FunctionArg]> {
+    match a {
+        ast::FunctionArguments::List(l)
+            if l.clauses.is_empty() && l.duplicate_treatment.is_none() =>
+        {
+            Some(&l.args)
+        }
+        _ => None,
+    }
+}
+
+/// A string literal argument (possibly cast to text, as bound parameters
+/// with a declared type are).
+fn string_arg(a: &ast::FunctionArg) -> Option<String> {
+    let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) = a else {
+        return None;
+    };
+    let mut e = e;
+    if let ast::Expr::Cast {
+        expr, data_type, ..
+    } = e
+        && matches!(data_type, ast::DataType::Text | ast::DataType::Varchar(_))
+    {
+        e = expr;
+    }
+    match e {
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::SingleQuotedString(s) => Some(s.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// A system view in FROM: its rows as constants.
@@ -934,6 +1054,9 @@ pub struct Env<'a> {
     pub user: &'a str,
     pub database: &'a str,
     pub pid: u32,
+    /// pg_current_wal_lsn(): the flushed WAL position when the statement
+    /// was bound.
+    pub wal_lsn: crate::storage::page::Lsn,
 }
 
 impl<'a> Binder<'a> {
@@ -2416,7 +2539,8 @@ impl<'a> Binder<'a> {
     }
 
     /// Functions answered from the session: version(), current_database(),
-    /// current_schema[()], pg_backend_pid(), and current_user /
+    /// current_schema[()], pg_backend_pid(), pg_current_wal_lsn() (text:
+    /// there is no pg_lsn type), and current_user /
     /// session_user / user.
     fn session_function(&self, name: &str, args: &ast::FunctionArguments) -> Option<Value> {
         let no_parens = matches!(args, ast::FunctionArguments::None);
@@ -2431,6 +2555,11 @@ impl<'a> Binder<'a> {
             "current_database" if empty => text(self.env.map_or("mydb", |e| e.database)),
             "current_schema" if empty || no_parens => text("public"),
             "current_user" | "session_user" | "user" if no_parens => text(user),
+            "pg_current_wal_lsn" if empty => Some(Value::Text(
+                self.env
+                    .map_or(crate::storage::page::Lsn::INVALID, |e| e.wal_lsn)
+                    .to_string(),
+            )),
             "pg_backend_pid" if empty => Some(Value::Int4(
                 self.env
                     .map_or(0, |e| i32::try_from(e.pid).unwrap_or(i32::MAX)),

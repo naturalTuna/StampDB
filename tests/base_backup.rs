@@ -85,3 +85,59 @@ fn backup_directory_is_complete_and_starts() {
     );
     r.shutdown().unwrap();
 }
+
+#[test]
+fn sql_base_backup_restores_rows() {
+    use mydb::lock::WaitPolicy;
+    use mydb::sql::{Database, DbOptions};
+    use std::time::Duration;
+
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = t.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let backend = || Arc::new(LocalDirBackend::open(&data).unwrap());
+    mydb::catalog::initdb(backend(), Arc::new(SingleModeFlush::new(FENCE)), cfg()).unwrap();
+    let open = |dir: &std::path::Path, backups: Option<std::path::PathBuf>| {
+        let engine = Arc::new(start(dir));
+        let db = Database::open(
+            engine.clone(),
+            DbOptions {
+                policy: WaitPolicy {
+                    lock_timeout: Some(Duration::from_secs(10)),
+                    deadlock_timeout: Duration::from_millis(100),
+                },
+                max_connections: 10,
+                max_key_locks: 1000,
+                backup_directory: backups,
+                config_file: None,
+            },
+        )
+        .unwrap();
+        (engine, db)
+    };
+    let (engine, db) = open(&data, Some(t.path().join("backups")));
+    let mut s = db.session();
+    s.execute("CREATE TABLE t (id int PRIMARY KEY, v text)")
+        .unwrap();
+    s.execute("INSERT INTO t SELECT 1, 'a'").unwrap();
+    let r = s
+        .execute("SELECT * FROM mydb_base_backup('nightly')")
+        .unwrap();
+    let row = &r[0].rows[0];
+    assert_eq!(row[0], mydb::types::Value::Text("nightly".into()));
+    let err = s.execute("SELECT mydb_base_backup('nightly')").unwrap_err();
+    assert_eq!(err.code, "58P02");
+    s.execute("INSERT INTO t SELECT 2, 'b'").unwrap();
+    drop(s);
+    drop(db);
+    engine.shutdown().unwrap();
+    drop(engine);
+
+    // The backup has the row from before it, not the one after.
+    let (engine, db) = open(&t.path().join("backups/nightly"), None);
+    assert_eq!(engine.recovery_info().unwrap().timeline, 2);
+    let mut s = db.session();
+    let r = s.execute("SELECT id, v FROM t").unwrap();
+    assert_eq!(r[0].rows.len(), 1);
+    s.execute("INSERT INTO t SELECT 2, 'c'").unwrap();
+}

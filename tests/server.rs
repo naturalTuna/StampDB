@@ -72,6 +72,8 @@ fn start(tweak: impl FnOnce(&mut Config)) -> TestServer {
             },
             max_connections: cfg.max_connections,
             max_key_locks: 1000,
+            backup_directory: None,
+            config_file: None,
         },
     )
     .unwrap();

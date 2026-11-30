@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use mydb::backup::Archiver;
 use mydb::buffer::SingleModeFlush;
 use mydb::lock::WaitPolicy;
 use mydb::server::Server;
@@ -18,7 +19,7 @@ use mydb::server::log::log;
 use mydb::sql::{Autovacuum, Database, DbOptions};
 use mydb::storage::backend::FenceToken;
 use mydb::storage::local::LocalDirBackend;
-use mydb::wal::{Background, Engine, WalConfig};
+use mydb::wal::{ArchiveDir, Background, Engine, StartOptions, WalConfig};
 
 /// The fencing token of a single-mode server (DESIGN: ignored there).
 const FENCE: FenceToken = FenceToken::new(1);
@@ -120,17 +121,46 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(dir, opts)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
     log("LOG", None, "starting (recovering from WAL if needed)");
+    // Relative paths in the settings are under the data directory.
+    let archive = match &cfg.archive_dir {
+        Some(d) if cfg.archive_mode => Some(
+            ArchiveDir::open(dir.join(d))
+                .map_err(|e| format!("archive directory {}: {e}", dir.join(d).display()))?,
+        ),
+        _ => None,
+    };
     let engine = Arc::new(
-        Engine::start(
+        Engine::start_with(
             backend,
             Arc::new(SingleModeFlush::new(FENCE)),
             WalConfig::default(),
             cfg.shared_buffers,
+            StartOptions {
+                keep_wal: archive.is_some(),
+            },
         )
         .map_err(|e| e.to_string())?,
     );
+    if let Some(info) = engine.recovery_info() {
+        log(
+            "LOG",
+            None,
+            &format!(
+                "archive recovery complete: stopped at {}, new timeline {}",
+                info.stop, info.timeline
+            ),
+        );
+    }
     let background = Background::start(&engine, cfg.background)
         .map_err(|e| format!("background threads: {e}"))?;
+    let archiver = match archive {
+        Some(a) => Some(
+            Archiver::start(&engine, a, cfg.archive_timeout)
+                .map_err(|e| format!("archiver: {e}"))?,
+        ),
+        None => None,
+    };
+    let config_file = dir.join(CONFIG_FILE);
     let db = Database::open(
         engine.clone(),
         DbOptions {
@@ -140,6 +170,8 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
             },
             max_connections: cfg.max_connections,
             max_key_locks: cfg.max_key_locks,
+            backup_directory: cfg.backup_directory.as_ref().map(|d| dir.join(d)),
+            config_file: config_file.exists().then_some(config_file),
         },
     )
     .map_err(|e| e.to_string())?;
@@ -167,6 +199,10 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
     server.run(&STOP).map_err(|e| e.to_string())?;
     log("LOG", None, "shutting down");
     drop(autovacuum);
+    if let Some(a) = archiver {
+        // Switches to a new segment and archives the last one.
+        a.stop();
+    }
     background.stop();
     engine
         .checkpoint()

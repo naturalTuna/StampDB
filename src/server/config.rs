@@ -39,6 +39,9 @@ pub enum ConfigError {
         connections: usize,
         needed: usize,
     },
+
+    #[error("archive_mode = on requires archive_dir")]
+    ArchiveDirMissing,
 }
 
 /// Result alias for this module.
@@ -117,6 +120,14 @@ pub struct Config {
     pub autovacuum: bool,
     pub autovacuum_config: AutovacuumConfig,
     pub background: BackgroundConfig,
+    /// Copy complete WAL segments into `archive_dir` (DESIGN r16).
+    pub archive_mode: bool,
+    /// Archive directory (relative paths are under the data directory).
+    pub archive_dir: Option<String>,
+    /// Force a segment switch after this long (zero: never).
+    pub archive_timeout: Duration,
+    /// Where mydb_base_backup() writes (`None`: base backups disabled).
+    pub backup_directory: Option<String>,
 }
 
 impl Default for Config {
@@ -133,6 +144,10 @@ impl Default for Config {
             autovacuum: true,
             autovacuum_config: AutovacuumConfig::default(),
             background: BackgroundConfig::default(),
+            archive_mode: false,
+            archive_dir: None,
+            archive_timeout: Duration::ZERO,
+            backup_directory: None,
         }
     }
 }
@@ -154,6 +169,10 @@ pub const DEFAULT_FILE: &str = "\
 #autovacuum_naptime = 1min
 #checkpoint_timeout = 5min
 #max_wal_size = 256MB
+#archive_mode = off
+#archive_dir = ''
+#archive_timeout = 0
+#backup_directory = ''
 ";
 
 impl Config {
@@ -256,6 +275,12 @@ impl Config {
             "bgwriter_lru_maxpages" => {
                 self.background.bgwriter_max_pages = v.parse().map_err(|_| bad())?;
             }
+            "archive_mode" => self.archive_mode = boolean(v).ok_or_else(bad)?,
+            "archive_dir" => self.archive_dir = (!v.is_empty()).then(|| v.to_owned()),
+            "archive_timeout" => {
+                self.archive_timeout = time(v, Duration::from_secs(1)).ok_or_else(bad)?;
+            }
+            "backup_directory" => self.backup_directory = (!v.is_empty()).then(|| v.to_owned()),
             _ => return Err(ConfigError::UnknownParameter(name.to_owned())),
         }
         Ok(())
@@ -270,6 +295,9 @@ impl Config {
                 connections: self.max_connections,
                 needed,
             });
+        }
+        if self.archive_mode && self.archive_dir.is_none() {
+            return Err(ConfigError::ArchiveDirMissing);
         }
         Ok(())
     }
@@ -470,6 +498,23 @@ mod tests {
             c.validate(),
             Err(ConfigError::TooFewBuffers { needed: 32064, .. })
         ));
+    }
+
+    #[test]
+    fn archive_settings() {
+        let mut c = Config::default();
+        assert!(!c.archive_mode && c.backup_directory.is_none());
+        c.apply_file("archive_mode = on\narchive_timeout = 1min\n")
+            .unwrap();
+        assert_eq!(c.validate(), Err(ConfigError::ArchiveDirMissing));
+        c.apply_option("archive_dir='/srv/arch'").unwrap();
+        c.apply_option("backup_directory=backups").unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.archive_dir.as_deref(), Some("/srv/arch"));
+        assert_eq!(c.archive_timeout, Duration::from_secs(60));
+        assert_eq!(c.backup_directory.as_deref(), Some("backups"));
+        c.apply_option("backup_directory=''").unwrap();
+        assert_eq!(c.backup_directory, None);
     }
 
     #[test]

@@ -66,6 +66,9 @@ pub mod code {
     pub const DUPLICATE_PREPARED_STATEMENT: &str = "42P05";
     pub const UNDEFINED_PARAMETER: &str = "42P02";
     pub const INVALID_BINARY_REPRESENTATION: &str = "22P03";
+    pub const OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
+    pub const IO_ERROR: &str = "58030";
+    pub const DUPLICATE_FILE: &str = "58P02";
 }
 
 /// An error reported to the client: SQLSTATE plus message.

@@ -1513,3 +1513,58 @@ fn describe_and_parameters() {
     );
     assert_eq!(s.status(), 'I');
 }
+
+#[test]
+fn wal_functions() {
+    use crate::storage::page::Lsn;
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (id int)");
+    let lsn = |s: &mut Session, sql: &str| Lsn::parse(&q(s, sql)[0][0]).unwrap();
+    let before = lsn(&mut s, "SELECT pg_current_wal_lsn()");
+    ok(&mut s, "INSERT INTO t VALUES (1)");
+    let after = lsn(&mut s, "SELECT pg_current_wal_lsn()");
+    assert!(after > before, "{before} < {after}");
+    // The switch ends the segment; a second one has nothing to switch.
+    let r = s.execute("SELECT pg_switch_wal() AS sw").unwrap();
+    assert_eq!(r[0].columns[0].name, "sw");
+    let end = lsn(&mut s, "SELECT pg_switch_wal()");
+    assert_eq!(end.0 % cfg().segment_size, 0);
+    assert_eq!(lsn(&mut s, "SELECT pg_current_wal_lsn()"), end);
+    // pg_switch_wal() also runs in a block, without affecting it.
+    ok(&mut s, "BEGIN");
+    ok(&mut s, "INSERT INTO t VALUES (2)");
+    q(&mut s, "SELECT pg_switch_wal()");
+    ok(&mut s, "COMMIT");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), rows(&[&["2"]]));
+    assert_eq!(
+        fails(&mut s, "SELECT pg_switch_wal(1)").code,
+        code::UNDEFINED_FUNCTION
+    );
+
+    // Base backups need backup_directory, and not in a block.
+    for sql in [
+        "SELECT mydb_base_backup('b1')",
+        "SELECT * FROM mydb_base_backup('b1')",
+    ] {
+        assert_eq!(
+            fails(&mut s, sql).code,
+            code::OBJECT_NOT_IN_PREREQUISITE_STATE
+        );
+    }
+    ok(&mut s, "BEGIN");
+    assert_eq!(
+        fails(&mut s, "SELECT mydb_base_backup('b1')").code,
+        code::ACTIVE_SQL_TRANSACTION
+    );
+    ok(&mut s, "ROLLBACK");
+    let stmt = &super::session::parse("SELECT * FROM mydb_base_backup('b1')").unwrap()[0];
+    let cols: Vec<String> = s
+        .describe(stmt)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(cols, ["label", "start_lsn", "end_lsn"]);
+}

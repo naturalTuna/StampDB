@@ -4,6 +4,7 @@
 //! BEGIN, statements share one transaction; an error puts the block in the
 //! failed state where everything but COMMIT/ROLLBACK is refused (25P02).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use crate::access::btree::BTree;
 use crate::access::heap::{HeapFile, TmResult};
 use crate::access::tuple::deform_tuple;
 use crate::access::visibility::Me;
+use crate::backup::{BackupError, BaseBackups};
 use crate::catalog::{Catalog, Column, ConstraintKind, NewConstraint, RelKind, RelationInfo};
 use crate::lock::LockMode;
 use crate::lock::{LockManager, WaitPolicy};
@@ -46,16 +48,23 @@ pub struct Database {
     stats: Arc<StatsCollector>,
     max_connections: usize,
     activity: Activity,
+    backups: BaseBackups,
+    backup_directory: Option<PathBuf>,
+    config_file: Option<PathBuf>,
 }
 
 /// Settings of a database instance.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DbOptions {
     /// Default lock waiting policy of sessions.
     pub policy: WaitPolicy,
     /// Shown by SHOW max_connections (the server enforces it).
     pub max_connections: usize,
     pub max_key_locks: usize,
+    /// Where mydb_base_backup() writes (`None`: disabled, 55000).
+    pub backup_directory: Option<PathBuf>,
+    /// The server's configuration file, copied into base backups.
+    pub config_file: Option<PathBuf>,
 }
 
 impl Database {
@@ -66,6 +75,8 @@ impl Database {
                 policy,
                 max_connections: 100,
                 max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
+                backup_directory: None,
+                config_file: None,
             },
         )
     }
@@ -78,6 +89,9 @@ impl Database {
             stats: Arc::new(StatsCollector::new()),
             max_connections: opts.max_connections,
             activity: Activity::default(),
+            backups: BaseBackups::new(),
+            backup_directory: opts.backup_directory,
+            config_file: opts.config_file,
         }))
     }
 
@@ -168,6 +182,28 @@ impl Database {
         let tm: Arc<dyn TransactionManager> = self.engine().txn().clone();
         Transaction::begin(tm, self.locks.clone(), isolation, policy).with_stats(self.stats.clone())
     }
+}
+
+/// Result columns of mydb_base_backup().
+fn backup_columns() -> Vec<OutCol> {
+    ["label", "start_lsn", "end_lsn"]
+        .into_iter()
+        .map(|n| OutCol {
+            name: n.to_owned(),
+            ty: crate::types::DataType::Text,
+        })
+        .collect()
+}
+
+fn backup_error(e: BackupError) -> SqlError {
+    let code = match &e {
+        BackupError::BadLabel(_) => code::INVALID_PARAMETER_VALUE,
+        BackupError::InProgress => code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        BackupError::Exists(_) => code::DUPLICATE_FILE,
+        BackupError::Io { .. } | BackupError::Storage(_) => code::IO_ERROR,
+        BackupError::Wal(_) | BackupError::Recovery(_) => code::INTERNAL_ERROR,
+    };
+    SqlError::new(code, e.to_string())
 }
 
 /// Result of one statement.
@@ -308,6 +344,7 @@ impl Session {
             user: &self.user,
             database: &self.database,
             pid: self.pid,
+            wal_lsn: self.db.engine().wal().flushed_lsn(),
         }
     }
 
@@ -462,6 +499,13 @@ impl Session {
                     ty: crate::types::DataType::Text,
                 }]));
             }
+            Kind::Utility(Utility::SwitchWal { column }) => {
+                return Ok(Some(vec![OutCol {
+                    name: column,
+                    ty: crate::types::DataType::Text,
+                }]));
+            }
+            Kind::Utility(Utility::BaseBackup { .. }) => return Ok(Some(backup_columns())),
             Kind::Plannable(stmt @ ast::Statement::Query(_)) => stmt,
             _ => return Ok(None),
         };
@@ -602,6 +646,25 @@ impl Session {
             (State::Idle, Kind::Utility(Utility::Vacuum { table })) => {
                 self.vacuum(table.as_deref())
             }
+            (state, Kind::Utility(Utility::SwitchWal { column })) => {
+                // Not transactional: allowed in a block, which it leaves
+                // as it is (as in PostgreSQL).
+                self.state = state;
+                let r = self.switch_wal(column);
+                if r.is_err() {
+                    self.fail()?;
+                }
+                r
+            }
+            (State::Block(t), Kind::Utility(Utility::BaseBackup { .. })) => {
+                self.state = State::Block(t);
+                self.fail()?;
+                Err(SqlError::new(
+                    code::ACTIVE_SQL_TRANSACTION,
+                    "mydb_base_backup() cannot run inside a transaction block",
+                ))
+            }
+            (State::Idle, Kind::Utility(Utility::BaseBackup { label })) => self.base_backup(&label),
             (State::Block(mut t), kind) => {
                 let r = self.run_in(&mut t, &kind);
                 t.next_command();
@@ -659,6 +722,55 @@ impl Session {
             self.db.vacuum_table(&info, false)?;
         }
         Ok(r)
+    }
+
+    /// pg_switch_wal(): ends the current WAL segment so it can be
+    /// archived. Returns the end of the switch record, or the current
+    /// position if the segment was empty.
+    fn switch_wal(&self, column: String) -> Result<QueryResult> {
+        let wal = self.db.engine().wal();
+        let lsn = match wal.switch_segment() {
+            Ok(Some(end)) => end,
+            Ok(None) => wal.insert_lsn(),
+            Err(e) => return Err(SqlError::new(code::IO_ERROR, e.to_string())),
+        };
+        Ok(QueryResult {
+            columns: vec![OutCol {
+                name: column,
+                ty: crate::types::DataType::Text,
+            }],
+            rows: vec![vec![Value::Text(lsn.to_string())]],
+            ..QueryResult::tag("SELECT 1")
+        })
+    }
+
+    /// mydb_base_backup(label) (DESIGN r16).
+    fn base_backup(&self, label: &str) -> Result<QueryResult> {
+        let Some(root) = &self.db.backup_directory else {
+            return Err(SqlError::new(
+                code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "base backups are disabled: backup_directory is not set",
+            ));
+        };
+        let info = self
+            .db
+            .backups
+            .run(
+                self.db.engine(),
+                root,
+                label,
+                self.db.config_file.as_deref(),
+            )
+            .map_err(backup_error)?;
+        Ok(QueryResult {
+            columns: backup_columns(),
+            rows: vec![vec![
+                Value::Text(info.label),
+                Value::Text(info.wal.start.to_string()),
+                Value::Text(info.wal.end.to_string()),
+            ]],
+            ..QueryResult::tag("SELECT 1")
+        })
     }
 
     /// Aborts an open block's transaction, leaving the block failed.
@@ -802,6 +914,8 @@ impl Session {
             | Utility::Rollback
             | Utility::SetTransaction(_)
             | Utility::Vacuum { .. }
+            | Utility::SwitchWal { .. }
+            | Utility::BaseBackup { .. }
             | Utility::Set { .. }
             | Utility::Show(_)
             | Utility::Reset(_) => Err(SqlError::internal(

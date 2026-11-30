@@ -127,6 +127,7 @@ impl BaseBackups {
     ) -> Result<BackupInfo> {
         check_label(label)?;
         let _busy = self.busy.try_lock().ok_or(BackupError::InProgress)?;
+        fs::create_dir_all(root).map_err(io_err("create directory", root))?;
         let path = root.join(label);
         match fs::create_dir(&path) {
             Ok(()) => {}
