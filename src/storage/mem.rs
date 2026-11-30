@@ -23,6 +23,14 @@ pub(crate) struct MemBackend {
 }
 
 impl MemBackend {
+    /// An independent copy of every file (tests that branch a cluster).
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            files: Mutex::new(self.files.lock().clone()),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
     }

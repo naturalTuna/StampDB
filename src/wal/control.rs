@@ -10,11 +10,13 @@
 //! 0 magic u32 | 4 version u32 | 8 seq u64 | 16 state u8 | 20 timeline u32
 //! 24 checkpoint u64 | 32 redo u64 | 40 next_xid u64 | 48 next_oid u32 |
 //! 52 backup_end u64 | 60 target kind u8 | 64 target value u64 |
-//! 72 archive path length u16 | 76 archive path (UTF-8) | ... | 4092 crc u32
+//! 72 archive path length u16 | 76 archive path (UTF-8) |
+//! 2124 target timeline u32 | ... | 4092 crc u32
 //! ```
 //!
 //! Target kind 0 means no recovery request; the archive path is empty
-//! when the request has no archive.
+//! when the request has no archive. Target timeline 0 means the latest
+//! (DESIGN r22); older control files have zeros there.
 
 use std::sync::Arc;
 
@@ -30,6 +32,7 @@ const CRC_OFF: usize = IO_ALIGN - 4;
 const PATH_OFF: usize = 76;
 /// Longest archive path the control file holds.
 pub const MAX_ARCHIVE_PATH: usize = 2048;
+const TIMELINE_OFF: usize = PATH_OFF + MAX_ARCHIVE_PATH;
 
 /// Cluster state recorded in the control file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +106,8 @@ pub struct RecoveryRequest {
     pub target: RecoveryTarget,
     /// The WAL archive to restore segments from.
     pub archive: Option<String>,
+    /// The timeline to recover to (`None`: the latest, DESIGN r22).
+    pub timeline: Option<u32>,
 }
 
 /// Control file contents.
@@ -145,6 +150,8 @@ impl ControlData {
             let n = path.len().min(MAX_ARCHIVE_PATH);
             block[72..74].copy_from_slice(&(n as u16).to_le_bytes());
             block[PATH_OFF..PATH_OFF + n].copy_from_slice(&path[..n]);
+            block[TIMELINE_OFF..TIMELINE_OFF + 4]
+                .copy_from_slice(&r.timeline.unwrap_or(0).to_le_bytes());
         }
         let crc = crc32c::crc32c(&block[..CRC_OFF]);
         block[CRC_OFF..].copy_from_slice(&crc.to_le_bytes());
@@ -170,9 +177,11 @@ impl ControlData {
             Some(target) => {
                 let n = usize::from(u16::from_le_bytes([block[72], block[73]]));
                 let path = std::str::from_utf8(block.get(PATH_OFF..PATH_OFF + n)?).ok()?;
+                let tl = u32_at(TIMELINE_OFF);
                 Some(RecoveryRequest {
                     target,
                     archive: (!path.is_empty()).then(|| path.to_owned()),
+                    timeline: (tl != 0).then_some(tl),
                 })
             }
         };
@@ -293,17 +302,18 @@ mod tests {
     fn recovery_request_roundtrip() {
         let mem = Arc::new(MemBackend::default());
         let mut cf = ControlFile::create(mem.clone(), fence(), &data(1)).unwrap();
-        for (target, archive) in [
-            (RecoveryTarget::End, None),
-            (RecoveryTarget::Lsn(Lsn(0x1234)), Some("/arch/ive")),
-            (RecoveryTarget::Xid(Xid(42)), Some("/a")),
-            (RecoveryTarget::Time(-5), None),
+        for (target, archive, timeline) in [
+            (RecoveryTarget::End, None, None),
+            (RecoveryTarget::Lsn(Lsn(0x1234)), Some("/arch/ive"), Some(3)),
+            (RecoveryTarget::Xid(Xid(42)), Some("/a"), None),
+            (RecoveryTarget::Time(-5), None, Some(7)),
         ] {
             let d = ControlData {
                 backup_end: Lsn(777),
                 recovery: Some(RecoveryRequest {
                     target,
                     archive: archive.map(str::to_owned),
+                    timeline,
                 }),
                 ..data(2)
             };

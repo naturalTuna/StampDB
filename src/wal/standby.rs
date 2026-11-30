@@ -220,12 +220,35 @@ impl Standby {
             }
             None => None,
         };
+        // Follows the latest timeline that branched off after the data
+        // files' state (DESIGN r22).
+        let history = super::timeline::recovery_target(
+            backend.as_ref(),
+            fence.as_ref(),
+            archive.as_ref(),
+            data.timeline,
+            data.checkpoint.max(data.backup_end),
+            None,
+        )?;
+        if history.current() != data.timeline {
+            log(
+                "LOG",
+                None,
+                &format!(
+                    "standby follows timeline {} (was {})",
+                    history.current(),
+                    data.timeline
+                ),
+            );
+            data.timeline = history.current();
+        }
         let cfg = WalConfig {
             timeline: data.timeline,
             ..cfg
         };
         let reader = |start: Lsn| -> Result<WalReader> {
-            let rd = WalReader::new(backend.clone(), cfg, start, None)?;
+            let rd =
+                WalReader::new(backend.clone(), cfg, start, None)?.with_history(history.clone());
             Ok(match &archive {
                 Some(a) => rd.with_restore(a.clone(), fence.clone()),
                 None => rd,
@@ -264,7 +287,17 @@ impl Standby {
         // The local WAL first, so that the WAL can be opened at its end.
         replayer.replay_available(&shared)?;
         let (end, last) = (replayer.rd.end_lsn(), replayer.rd.last_start());
-        let wal = Arc::new(Wal::open_at(backend, fence, cfg, end, last, redo)?);
+        // The current timeline's file of the last segment, if the local
+        // WAL ended on an older timeline.
+        super::log::fork_segment(
+            backend.as_ref(),
+            fence.as_ref(),
+            &history,
+            cfg.segment_size,
+            end,
+        )?;
+        let wal =
+            Arc::new(Wal::open_at(backend, fence, cfg, end, last, redo)?.with_history(history));
         log(
             "LOG",
             None,
@@ -416,6 +449,7 @@ mod tests {
         let (mut cf, mut data) =
             ControlFile::open(mem.clone(), Arc::new(FixedFence(FENCE))).unwrap();
         data.recovery = Some(RecoveryRequest {
+            timeline: None,
             target: RecoveryTarget::Standby,
             archive: None,
         });

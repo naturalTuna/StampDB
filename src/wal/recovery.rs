@@ -228,8 +228,22 @@ impl Engine {
             }
             None => None,
         };
+        // The timeline to follow and which file holds each segment.
+        let mut history = if archive_recovery {
+            super::timeline::recovery_target(
+                backend.as_ref(),
+                fence.as_ref(),
+                archive.as_ref(),
+                data.timeline,
+                data.checkpoint.max(data.backup_end),
+                data.recovery.as_ref().and_then(|r| r.timeline),
+            )?
+        } else {
+            super::timeline::load(backend.as_ref(), fence.as_ref(), None, data.timeline)?
+        };
         let reader = |start: Lsn| -> Result<WalReader> {
-            let rd = WalReader::new(backend.clone(), cfg, start, None)?;
+            let rd =
+                WalReader::new(backend.clone(), cfg, start, None)?.with_history(history.clone());
             Ok(match &archive {
                 Some(a) => rd.with_restore(a.clone(), fence.clone()),
                 None => rd,
@@ -325,24 +339,21 @@ impl Engine {
                 None => None,
             };
             let local = super::timeline::max_local_timeline(backend.as_ref())?;
-            let timeline = data
-                .timeline
+            let timeline = history
+                .current()
                 .max(archived.unwrap_or(0))
                 .max(local.unwrap_or(0))
                 + 1;
-            let parent = super::timeline::load(
+            history = history.child(timeline, end, &switch_reason(target));
+            super::log::fork_segment(
                 backend.as_ref(),
                 fence.as_ref(),
-                archive.as_ref(),
-                data.timeline,
+                &history,
+                cfg.segment_size,
+                end,
             )?;
-            fork_timeline(backend.as_ref(), fence.as_ref(), cfg, timeline, end)?;
             // Before the control file names the new timeline.
-            super::timeline::write(
-                backend.as_ref(),
-                fence.as_ref(),
-                &parent.child(timeline, end, &switch_reason(target)),
-            )?;
+            super::timeline::write(backend.as_ref(), fence.as_ref(), &history)?;
             cfg.timeline = timeline;
             data.timeline = timeline;
             data.backup_end = Lsn::INVALID;
@@ -353,14 +364,10 @@ impl Engine {
             });
         }
 
-        let wal = Arc::new(Wal::open_at(
-            backend.clone(),
-            fence.clone(),
-            cfg,
-            end,
-            last,
-            redo,
-        )?);
+        let wal = Arc::new(
+            Wal::open_at(backend.clone(), fence.clone(), cfg, end, last, redo)?
+                .with_history(history.clone()),
+        );
         if opts.keep_wal {
             // Until the archiver has looked at them.
             wal.set_floor(0);
@@ -385,15 +392,11 @@ impl Engine {
         // For an archive recovery this also records the new timeline and
         // clears the request, in one control file write.
         engine.checkpoint()?;
-        if let Some(info) = recovered {
-            // Segments of earlier timelines are no longer needed.
-            for key in backend.list()? {
-                if let FileKey::Wal { timeline, .. } = key
-                    && timeline != info.timeline
-                {
-                    backend.remove(key, fence.fence_token())?;
-                }
-            }
+        if recovered.is_some() {
+            // Segments of abandoned timelines, and older copies of segments
+            // the new history reads from a newer timeline, are no longer
+            // needed (DESIGN r22).
+            remove_unused_segments(backend.as_ref(), fence.as_ref(), &history, cfg.segment_size)?;
         }
         Ok(engine)
     }
@@ -662,6 +665,37 @@ fn stops_before(target: Option<RecoveryTarget>, start: Lsn, rec: &Record) -> boo
     }
 }
 
+/// Removes every WAL segment file that is not the one `history` reads for
+/// its segment number (the newest timeline with a file for it).
+pub(super) fn remove_unused_segments(
+    backend: &dyn StorageBackend,
+    fence: &dyn FenceSource,
+    history: &super::TimelineHistory,
+    segment_size: u64,
+) -> Result<()> {
+    let keys = backend.list()?;
+    let present: std::collections::HashSet<FileKey> = keys.iter().copied().collect();
+    for key in keys {
+        let FileKey::Wal { timeline, segno } = key else {
+            continue;
+        };
+        let used = history
+            .timelines_for_segment(segno, segment_size)
+            .into_iter()
+            .map(|(tl, _)| tl)
+            .find(|&tl| {
+                present.contains(&FileKey::Wal {
+                    timeline: tl,
+                    segno,
+                })
+            });
+        if used != Some(timeline) {
+            backend.remove(key, fence.fence_token())?;
+        }
+    }
+    Ok(())
+}
+
 /// The reason recorded in the history file for a recovery that stopped
 /// at `target` (PostgreSQL's wording where it has one).
 fn switch_reason(target: Option<RecoveryTarget>) -> String {
@@ -680,42 +714,6 @@ fn switch_reason(target: Option<RecoveryTarget>) -> String {
 /// Whether replay stops after applying `rec`.
 fn stops_after(target: Option<RecoveryTarget>, rec: &Record) -> bool {
     matches!(target, Some(RecoveryTarget::Xid(x)) if rec.xid == x && crate::txn::clog::is_outcome(rec))
-}
-
-/// Starts timeline `timeline` at `end`: its segment holding `end` is the
-/// old timeline's segment up to `end`, zeros after (DESIGN r16).
-fn fork_timeline(
-    backend: &dyn StorageBackend,
-    fence: &dyn FenceSource,
-    old: WalConfig,
-    timeline: u32,
-    end: Lsn,
-) -> Result<()> {
-    let seg = old.segment_size;
-    let (segno, off) = (end.0 / seg, (end.0 % seg) as usize);
-    if off == 0 {
-        return Ok(());
-    }
-    let mut buf = crate::storage::AlignedBuf::new(seg as usize)?;
-    backend.read_at(
-        FileKey::Wal {
-            timeline: old.timeline,
-            segno,
-        },
-        0,
-        &mut buf,
-    )?;
-    buf[off..].fill(0);
-    let key = FileKey::Wal { timeline, segno };
-    match backend.create(key, fence.fence_token()) {
-        Ok(()) => {}
-        Err(StorageError::FileIo { source, .. })
-            if source.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
-    backend.write_at(key, 0, &buf, fence.fence_token())?;
-    backend.sync(key)?;
-    Ok(())
 }
 
 fn checkpoint_record(redo: Lsn) -> Record {
@@ -1190,6 +1188,7 @@ mod tests {
         let (mem, mid) = history();
         request(&mem, |d| {
             d.recovery = Some(RecoveryRequest {
+                timeline: None,
                 target: RecoveryTarget::Lsn(mid),
                 archive: None,
             });
@@ -1228,6 +1227,86 @@ mod tests {
         assert_eq!(verify(&e), (0..200).chain(500..520).collect());
     }
 
+    /// Archives every WAL segment and history file of `mem`.
+    fn archive_all(mem: &MemBackend, archive: &crate::wal::ArchiveDir) {
+        let seg = cfg().segment_size as usize;
+        for key in mem.list().unwrap() {
+            match key {
+                FileKey::Wal { timeline, segno } => {
+                    archive.put(timeline, segno, &mem.raw(key, 0, seg)).unwrap();
+                }
+                FileKey::History(tl) => {
+                    let h = crate::wal::timeline::read(mem, tl).unwrap();
+                    archive.put_history(tl, &h.to_text()).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_follows_the_latest_timeline() {
+        use crate::wal::control::{RecoveryRequest, RecoveryTarget};
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().to_str().unwrap().to_owned();
+        let archive = crate::wal::ArchiveDir::open(&path).unwrap();
+        // `backup` is the cluster as of its checkpoint, with all its WAL.
+        let (backup, mid) = history();
+        archive_all(&backup, &archive);
+        let ask = |mem: &Arc<MemBackend>, target, timeline| {
+            request(mem, |d| {
+                d.recovery = Some(RecoveryRequest {
+                    target,
+                    archive: Some(path.clone()),
+                    timeline,
+                });
+            });
+        };
+
+        // One copy recovers to `mid` (timeline 2) and goes on there.
+        let a = Arc::new(backup.duplicate());
+        ask(&a, RecoveryTarget::Lsn(mid), None);
+        let e = try_start(&a).unwrap();
+        assert_eq!(e.recovery_info().unwrap().timeline, 2);
+        load(&e, 500..520);
+        e.wal().switch_segment().unwrap();
+        e.wal().flush_all();
+        let end2 = e.wal().insert_lsn();
+        drop(e);
+        archive_all(&a, &archive);
+
+        // Another copy follows timeline 1 to `mid`, then timeline 2.
+        let b = Arc::new(backup.duplicate());
+        ask(&b, RecoveryTarget::End, None);
+        let e = try_start(&b).unwrap();
+        let info = e.recovery_info().unwrap();
+        assert_eq!(info.timeline, 3);
+        assert_eq!(verify(&e), (0..200).chain(500..520).collect());
+        let h = crate::wal::timeline::read(b.as_ref(), 3).unwrap();
+        assert_eq!(h.switch_point(1), Some(mid));
+        assert!(h.switch_point(2).unwrap() >= end2);
+        drop(e);
+
+        // Asking for timeline 1 ignores timeline 2.
+        let c = Arc::new(backup.duplicate());
+        ask(&c, RecoveryTarget::End, Some(1));
+        let e = try_start(&c).unwrap();
+        assert_eq!(e.recovery_info().unwrap().timeline, 3);
+        assert_eq!(verify(&e), (0..300).collect());
+        drop(e);
+
+        // A timeline that does not descend from the backup's is refused.
+        let d = Arc::new(backup.duplicate());
+        ask(&d, RecoveryTarget::End, Some(7));
+        assert!(matches!(
+            try_start(&d),
+            Err(RecoveryError::Wal(WalError::TargetTimeline {
+                requested: 7,
+                ..
+            }))
+        ));
+    }
+
     #[test]
     fn unreached_target_or_backup_end_is_an_error() {
         use crate::wal::control::{RecoveryRequest, RecoveryTarget};
@@ -1238,6 +1317,7 @@ mod tests {
         };
         request(&mem, |d| {
             d.recovery = Some(RecoveryRequest {
+                timeline: None,
                 target: RecoveryTarget::Lsn(Lsn(u64::from(u32::MAX))),
                 archive: None,
             });
@@ -1249,6 +1329,7 @@ mod tests {
         // Stopping before the checkpoint the data files are from.
         request(&mem, |d| {
             d.recovery = Some(RecoveryRequest {
+                timeline: None,
                 target: RecoveryTarget::Lsn(end),
                 archive: None,
             });
@@ -1270,6 +1351,7 @@ mod tests {
         request(&mem, |d| d.backup_end = Lsn::INVALID);
         request(&mem, |d| {
             d.recovery = Some(RecoveryRequest {
+                timeline: None,
                 target: RecoveryTarget::End,
                 archive: None,
             });
@@ -1293,6 +1375,7 @@ mod tests {
         drop(e);
         let too_far = |d: &mut ControlData| {
             d.recovery = Some(RecoveryRequest {
+                timeline: None,
                 target: RecoveryTarget::Lsn(Lsn(u64::from(u32::MAX))),
                 archive: None,
             });
@@ -1310,6 +1393,7 @@ mod tests {
         assert!(d.backup_end > mid, "consistent point advanced");
         request(&mem, |d| {
             d.recovery = Some(RecoveryRequest {
+                timeline: None,
                 target: RecoveryTarget::Lsn(mid),
                 archive: None,
             });

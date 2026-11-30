@@ -110,13 +110,16 @@ SELECT pg_switch_wal();                          -- 현재 세그먼트를 끝�
 ./target/release/tidemark restore -B ... -D ... --archive /backup/arch --target-xid 1234
 ./target/release/tidemark restore -B ... -D ... --archive /backup/arch --target-time '2026-11-30 09:00:00'
 # 목표 없음: 아카이브 끝까지. --archive도 없으면 백업 시점 상태
+# timeline: 기본은 latest(아카이브에서 백업의 timeline을 이어받은 가장 새 timeline), 번호로 고정 가능
+./target/release/tidemark restore -B ... -D ... --archive /backup/arch --target-timeline 1
 ./target/release/tidemark restore -B /backup/base/nightly -D ~/restored
 ./target/release/tidemark server -D ~/restored -c port=55433
 ```
 
 - 끝나면 `restore complete: recovery stopped at X/Y, the cluster continues on timeline N`을 출력한다. 복원된 클러스터는 항상 새 timeline으로 갈라진다 (아카이브에 있는 최대 timeline + 1).
 - 대상 디렉터리는 없거나 비어 있어야 한다. 목표에 닿지 못하거나 백업 끝보다 앞에서 멈추면 실패한다. 이때 복구 요청이 control 파일에 남아 `tidemark server`도 같은 오류로 기동을 거부한다. 다른 목표로 하려면 새 디렉터리에 다시 복원한다.
-- 한계: timeline history 파일이 없어 백업의 timeline만 따라간다 (16단계). 원본 서버와 같은 아카이브를 쓰려면 복원 시 `--archive`를 주어 timeline이 겹치지 않게 한다.
+- 새 timeline마다 `TTTTTTTT.history` 파일이 `wal/`과 아카이브에 생긴다 (분기한 timeline과 LSN, DESIGN r22). 복구는 이를 따라 timeline을 넘어간다: 장애 전 백업으로 승격 뒤의 시점까지 갈 수 있다.
+- 원본 서버와 같은 아카이브를 쓰려면 복원 시 `--archive`를 주어 timeline이 겹치지 않게 한다.
 
 ## 대기 사본 (스트리밍 복제, async; DESIGN r19, r20, r21)
 

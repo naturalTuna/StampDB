@@ -135,6 +135,9 @@ pub struct Wal {
     backend: Arc<dyn StorageBackend>,
     fence: Arc<dyn FenceSource>,
     cfg: WalConfig,
+    /// Which timeline's file holds each older segment (DESIGN r22); new
+    /// segments are always the current timeline's.
+    history: super::TimelineHistory,
     insert: Mutex<InsertState>,
     flush: Mutex<FlushState>,
     /// Signalled whenever `flushed` advances (WAL senders wait on it).
@@ -235,6 +238,7 @@ impl Wal {
             backend,
             fence,
             cfg,
+            history: super::TimelineHistory::root(cfg.timeline),
             insert: Mutex::new(insert),
             flush: Mutex::new(FlushState {
                 flushed,
@@ -245,6 +249,24 @@ impl Wal {
             }),
             flushed_cv: Condvar::new(),
         }
+    }
+
+    /// Uses `history` (of the current timeline) to find older segments
+    /// for WAL senders and segment removal.
+    pub fn with_history(mut self, history: super::TimelineHistory) -> Self {
+        debug_assert_eq!(history.current(), self.cfg.timeline);
+        self.history = history;
+        self
+    }
+
+    /// The current timeline's history.
+    pub fn history(&self) -> &super::TimelineHistory {
+        &self.history
+    }
+
+    /// The file holding segment `segno` (by the history).
+    fn read_key(&self, segno: u64) -> FileKey {
+        history_key(&self.history, self.cfg.segment_size, segno)
     }
 
     pub fn config(&self) -> WalConfig {
@@ -409,11 +431,18 @@ impl Wal {
         let keep_from = (redo.0 / self.cfg.segment_size).min(f.floor).min(held);
         let mut removed = 0;
         while f.removed_upto < keep_from {
-            let key = self.cfg.key(f.removed_upto);
-            match self.backend.remove(key, self.fence.fence_token()) {
-                Ok(()) => removed += 1,
-                Err(e) if is_not_found(&e) => {}
-                Err(e) => return Err(e.into()),
+            // Every timeline's copy (DESIGN r22).
+            let segno = f.removed_upto;
+            for (timeline, _) in self
+                .history
+                .timelines_for_segment(segno, self.cfg.segment_size)
+            {
+                let key = FileKey::Wal { timeline, segno };
+                match self.backend.remove(key, self.fence.fence_token()) {
+                    Ok(()) => removed += 1,
+                    Err(e) if is_not_found(&e) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
             f.removed_upto += 1;
         }
@@ -474,7 +503,7 @@ impl Wal {
         let first = off - off % BLOCK;
         let last = (upto - segno * seg).next_multiple_of(BLOCK);
         let mut buf = AlignedBuf::new((last - first) as usize)?;
-        match self.backend.read_at(self.cfg.key(segno), first, &mut buf) {
+        match self.backend.read_at(self.read_key(segno), first, &mut buf) {
             Ok(()) => {}
             Err(e) if is_not_found(&e) => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -563,6 +592,72 @@ impl Wal {
     }
 }
 
+/// Makes the current timeline's file of the segment holding `end`
+/// (DESIGN r22): the bytes before `end` come from the newest older
+/// timeline in `history` that has the segment, zeros after. Nothing to do
+/// when `end` starts a segment or the file exists already.
+pub fn fork_segment(
+    backend: &dyn StorageBackend,
+    fence: &dyn FenceSource,
+    history: &super::TimelineHistory,
+    segment_size: u64,
+    end: Lsn,
+) -> Result<()> {
+    let (segno, off) = (end.0 / segment_size, (end.0 % segment_size) as usize);
+    let key = FileKey::Wal {
+        timeline: history.current(),
+        segno,
+    };
+    if off == 0 || backend.file_len(key).is_ok() {
+        return Ok(());
+    }
+    let mut buf = AlignedBuf::new(segment_size as usize)?;
+    let mut found = None;
+    for (tl, _) in history.timelines_for_segment(segno, segment_size) {
+        if tl == history.current() {
+            continue;
+        }
+        let from = FileKey::Wal {
+            timeline: tl,
+            segno,
+        };
+        match backend.read_at(from, 0, &mut buf) {
+            Ok(()) => {
+                found = Some(from);
+                break;
+            }
+            Err(e) if is_not_found(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if found.is_none() {
+        return Err(crate::storage::StorageError::FileIo {
+            op: "fork timeline from",
+            path: FileKey::wal_name(history.current(), segno).into(),
+            source: std::io::Error::from(std::io::ErrorKind::NotFound),
+        }
+        .into());
+    }
+    buf[off..].fill(0);
+    match backend.create(key, fence.fence_token()) {
+        Ok(()) => {}
+        Err(crate::storage::StorageError::FileIo { source, .. })
+            if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    backend.write_at(key, 0, &buf, fence.fence_token())?;
+    backend.sync(key)?;
+    Ok(())
+}
+
+/// The file of segment `segno` by `history`.
+fn history_key(history: &super::TimelineHistory, segment_size: u64, segno: u64) -> FileKey {
+    FileKey::Wal {
+        timeline: history.timeline_of_segment(segno, segment_size),
+        segno,
+    }
+}
+
 /// Whether a page must be logged with a full image: it has a header and
 /// its LSN is not past the redo point. (An all-zero page has no content to
 /// protect from torn writes.)
@@ -584,6 +679,8 @@ pub struct WalReader {
     /// local ones before reading (DESIGN r16).
     restore: Option<super::ArchiveDir>,
     fence: Option<Arc<dyn FenceSource>>,
+    /// Which timeline's file holds each segment (DESIGN r22).
+    history: super::TimelineHistory,
 }
 
 impl WalReader {
@@ -605,7 +702,18 @@ impl WalReader {
             cache: None,
             restore: None,
             fence: None,
+            history: super::TimelineHistory::root(cfg.timeline),
         })
+    }
+
+    /// Reads each segment from the timeline that `history` names for it.
+    pub fn with_history(mut self, history: super::TimelineHistory) -> Self {
+        self.history = history;
+        self
+    }
+
+    fn key(&self, segno: u64) -> FileKey {
+        history_key(&self.history, self.cfg.segment_size, segno)
     }
 
     /// Reads segments from `archive` when it has them, replacing the local
@@ -659,6 +767,7 @@ impl WalReader {
     pub fn refresh(&mut self, upto: Lsn) -> Result<()> {
         let seg = self.cfg.segment_size;
         let segno = self.next.0 / seg;
+        let key = self.key(segno);
         let Some((cached, buf)) = &mut self.cache else {
             return Ok(());
         };
@@ -673,18 +782,17 @@ impl WalReader {
             .next_multiple_of(BLOCK) as usize;
         if last > first {
             self.backend
-                .read_at(self.cfg.key(segno), first as u64, &mut buf[first..last])?;
+                .read_at(key, first as u64, &mut buf[first..last])?;
         }
         Ok(())
     }
 
     /// Archive recovery: copies segment `segno` from the archive into the
     /// data directory and `buf`, if the archive has it.
-    fn restore_segment(&self, segno: u64, buf: &mut AlignedBuf) -> Result<bool> {
+    fn restore_segment(&self, tl: u32, segno: u64, buf: &mut AlignedBuf) -> Result<bool> {
         let (Some(archive), Some(fence)) = (&self.restore, &self.fence) else {
             return Ok(false);
         };
-        let tl = self.cfg.timeline;
         match archive.get(tl, segno, buf) {
             Ok(true) => {}
             Ok(false) => return Ok(false),
@@ -697,7 +805,10 @@ impl WalReader {
                 .into());
             }
         }
-        let key = self.cfg.key(segno);
+        let key = FileKey::Wal {
+            timeline: tl,
+            segno,
+        };
         match self.backend.create(key, fence.fence_token()) {
             Ok(()) => {}
             Err(crate::storage::StorageError::FileIo { source, .. })
@@ -709,6 +820,39 @@ impl WalReader {
         Ok(true)
     }
 
+    /// Loads segment `segno` from the newest timeline that has it (archive
+    /// first, then local), keeping only the bytes before where that
+    /// timeline ended. `None` if no timeline has it.
+    fn load_segment(&self, segno: u64) -> Result<Option<AlignedBuf>> {
+        let seg = self.cfg.segment_size;
+        let mut buf = AlignedBuf::new(seg as usize)?;
+        for (tl, end) in self.history.timelines_for_segment(segno, seg) {
+            let found = self.restore_segment(tl, segno, &mut buf)? || {
+                let key = FileKey::Wal {
+                    timeline: tl,
+                    segno,
+                };
+                match self.backend.read_at(key, 0, &mut buf) {
+                    Ok(()) => true,
+                    Err(e) if is_not_found(&e) => false,
+                    Err(crate::storage::StorageError::ShortRead { .. }) => false,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            if found {
+                if let Some(end) = end
+                    && end.0 < (segno + 1) * seg
+                {
+                    // Past the switch point the old timeline's WAL is not
+                    // part of this history.
+                    buf[(end.0 - segno * seg) as usize..].fill(0);
+                }
+                return Ok(Some(buf));
+            }
+        }
+        Ok(None)
+    }
+
     /// Reads `len` bytes at `lsn`, or `None` if a segment is missing.
     fn read(&mut self, lsn: u64, len: usize) -> Result<Option<Vec<u8>>> {
         let seg = self.cfg.segment_size;
@@ -717,17 +861,9 @@ impl WalReader {
         while out.len() < len {
             let segno = pos / seg;
             if self.cache.as_ref().map(|c| c.0) != Some(segno) {
-                let mut buf = AlignedBuf::new(seg as usize)?;
-                if self.restore_segment(segno, &mut buf)? {
-                    self.cache = Some((segno, buf));
-                    continue;
-                }
-                match self.backend.read_at(self.cfg.key(segno), 0, &mut buf) {
-                    Ok(()) => {}
-                    Err(e) if is_not_found(&e) => return Ok(None),
-                    Err(crate::storage::StorageError::ShortRead { .. }) => return Ok(None),
-                    Err(e) => return Err(e.into()),
-                }
+                let Some(buf) = self.load_segment(segno)? else {
+                    return Ok(None);
+                };
                 self.cache = Some((segno, buf));
             }
             let Some((_, data)) = &self.cache else {
@@ -801,6 +937,83 @@ mod tests {
         }
         assert_eq!(rd.end_lsn(), wal.insert_lsn());
         assert!(mem.fences().iter().all(|&f| f == FenceToken::new(5)));
+    }
+
+    #[test]
+    fn reading_follows_the_timeline_history() {
+        use crate::wal::TimelineHistory;
+        let mem = Arc::new(MemBackend::default());
+        let wal = Wal::create(mem.clone(), fence(), cfg()).unwrap();
+        let mut ends = Vec::new();
+        for i in 0..60u8 {
+            ends.push(wal.insert(&rec(i, 400)).unwrap().1);
+        }
+        wal.flush_all();
+        // Timeline 2 branched off in the middle of segment 1; its copy of
+        // that segment does not exist locally yet.
+        let switch = *ends.iter().find(|e| e.0 > SEG + SEG / 2).unwrap();
+        let h = TimelineHistory::root(1).child(2, switch, "test");
+        let read = |h: &TimelineHistory| {
+            let mut rd = WalReader::new(mem.clone(), cfg(), FIRST_LSN, None)
+                .unwrap()
+                .with_history(h.clone());
+            let mut n = 0;
+            while rd.next_record().unwrap().is_some() {
+                n += 1;
+            }
+            (n, rd.end_lsn())
+        };
+        // Timeline 1's bytes after the switch point are not read.
+        let n = ends.iter().position(|e| *e == switch).unwrap() + 1;
+        assert_eq!(read(&h), (n, switch));
+        // The fork copies the segment up to the switch point.
+        fork_segment(mem.as_ref(), fence().as_ref(), &h, SEG, switch).unwrap();
+        let key2 = FileKey::Wal {
+            timeline: 2,
+            segno: 1,
+        };
+        let off = (switch.0 - SEG) as usize;
+        assert_eq!(
+            mem.raw(key2, 0, off),
+            mem.raw(
+                FileKey::Wal {
+                    timeline: 1,
+                    segno: 1
+                },
+                0,
+                off
+            )
+        );
+        assert!(
+            mem.raw(key2, off, SEG as usize - off)
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert_eq!(read(&h), (n, switch));
+        // Timeline 2 continues there; segment removal takes every copy.
+        let w2 = Wal::open_at(
+            mem.clone(),
+            fence(),
+            WalConfig {
+                timeline: 2,
+                ..cfg()
+            },
+            switch,
+            ends[n - 2],
+            FIRST_LSN,
+        )
+        .unwrap()
+        .with_history(h.clone());
+        w2.insert(&rec(99, 400)).unwrap();
+        w2.flush_all();
+        assert_eq!(read(&h).0, n + 1);
+        w2.remove_segments_before(Lsn(2 * SEG)).unwrap();
+        let left: Vec<FileKey> = mem.list().unwrap();
+        assert!(
+            left.iter()
+                .all(|k| !matches!(k, FileKey::Wal { segno: 0 | 1, .. })),
+            "{left:?}"
+        );
     }
 
     #[test]

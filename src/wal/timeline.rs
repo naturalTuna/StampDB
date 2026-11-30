@@ -9,7 +9,7 @@
 //! The history decides which timeline's file holds a WAL position or a
 //! segment. A new timeline starts in the middle of its parent's segment:
 //! its copy of that segment holds the parent's bytes up to the switch
-//! point (see `fork_timeline` in recovery), so for a segment the newest
+//! point (see [`fork_segment`](super::log::fork_segment)), so for a segment the newest
 //! timeline that had begun by then is the right file (PostgreSQL's
 //! XLogFileReadAnyTLI).
 //!
@@ -156,6 +156,31 @@ impl TimelineHistory {
             .map_or(self.current, |e| e.timeline)
     }
 
+    /// The timelines with records in segment `segno`, newest first, each
+    /// with where it ended (`None` for the current one). A reader takes
+    /// the first whose file exists and ignores its bytes from the end on
+    /// (PostgreSQL's XLogFileReadAnyTLI).
+    pub fn timelines_for_segment(&self, segno: u64, segment_size: u64) -> Vec<(u32, Option<Lsn>)> {
+        let seg_start = segno.saturating_mul(segment_size);
+        let mut v = Vec::new();
+        let mut begin = self.ancestors.last().map_or(Lsn::INVALID, |e| e.end);
+        if begin.0 / segment_size <= segno {
+            v.push((self.current, None));
+        }
+        for (i, e) in self.ancestors.iter().enumerate().rev() {
+            let end = e.end;
+            begin = if i == 0 {
+                Lsn::INVALID
+            } else {
+                self.ancestors[i - 1].end
+            };
+            if begin.0 / segment_size <= segno && end.0 > seg_start {
+                v.push((e.timeline, Some(end)));
+            }
+        }
+        v
+    }
+
     /// The timeline whose file holds segment `segno`: the newest one that
     /// had begun by the end of that segment.
     pub fn timeline_of_segment(&self, segno: u64, segment_size: u64) -> u32 {
@@ -253,6 +278,53 @@ pub fn load(
     }
 }
 
+/// The timeline an archive recovery follows (DESIGN r22): `requested`, or
+/// by default the newest timeline (in the archive or the data directory)
+/// whose history contains `current` and left it at or after `checkpoint`
+/// (where recovery starts, or the point the data files may already
+/// reflect, whichever is later). Without one, `current`.
+pub fn recovery_target(
+    backend: &dyn StorageBackend,
+    fence: &dyn FenceSource,
+    archive: Option<&super::ArchiveDir>,
+    current: u32,
+    checkpoint: Lsn,
+    requested: Option<u32>,
+) -> Result<TimelineHistory> {
+    let follows = |h: &TimelineHistory| {
+        h.current() == current
+            || (h.contains(current) && h.switch_point(current).is_some_and(|sp| sp >= checkpoint))
+    };
+    if let Some(t) = requested {
+        let h = load(backend, fence, archive, t)?;
+        if !follows(&h) {
+            return Err(WalError::TargetTimeline {
+                requested: t,
+                current,
+                checkpoint,
+            });
+        }
+        return Ok(h);
+    }
+    let archived = match archive {
+        Some(a) => a.max_timeline().map_err(|e| WalError::BadHistory {
+            timeline: current,
+            reason: format!("archive {}: {e}", a.path().display()),
+        })?,
+        None => None,
+    };
+    let newest = archived
+        .unwrap_or(0)
+        .max(max_local_timeline(backend)?.unwrap_or(0));
+    for t in (current + 1..=newest).rev() {
+        let h = load(backend, fence, archive, t)?;
+        if follows(&h) {
+            return Ok(h);
+        }
+    }
+    load(backend, fence, archive, current)
+}
+
 /// The highest timeline with a history file in the data directory.
 pub fn max_local_timeline(backend: &dyn StorageBackend) -> Result<Option<u32>> {
     Ok(backend
@@ -301,6 +373,15 @@ mod tests {
         let tls: Vec<u32> = (0..7).map(|s| h.timeline_of_segment(s, seg)).collect();
         assert_eq!(tls, [1, 2, 2, 2, 2, 3, 3]);
         assert_eq!(TimelineHistory::root(1).timeline_of_segment(9, seg), 1);
+        let l = Lsn;
+        assert_eq!(h.timelines_for_segment(0, seg), [(1, Some(l(0x1_8000)))]);
+        assert_eq!(
+            h.timelines_for_segment(1, seg),
+            [(2, Some(l(0x5_0000))), (1, Some(l(0x1_8000)))]
+        );
+        assert_eq!(h.timelines_for_segment(3, seg), [(2, Some(l(0x5_0000)))]);
+        // Timeline 2 ended exactly at the start of segment 5.
+        assert_eq!(h.timelines_for_segment(5, seg), [(3, None)]);
     }
 
     #[test]

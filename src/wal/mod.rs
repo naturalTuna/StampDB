@@ -34,6 +34,16 @@ pub enum WalError {
     #[error("no valid control file block")]
     ControlCorrupt,
 
+    #[error(
+        "requested timeline {requested} is not a child of this server's history \
+         (timeline {current}, checkpoint at {checkpoint})"
+    )]
+    TargetTimeline {
+        requested: u32,
+        current: u32,
+        checkpoint: crate::storage::page::Lsn,
+    },
+
     #[error("history file of timeline {timeline}: {reason}")]
     BadHistory { timeline: u32, reason: String },
 

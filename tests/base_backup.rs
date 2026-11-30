@@ -165,7 +165,7 @@ fn restore_prepare_checks_and_requests_recovery() {
     let end = parse_target(None, None, None).unwrap();
 
     assert!(matches!(
-        prepare(&data, &t.path().join("x"), None, end),
+        prepare(&data, &t.path().join("x"), None, end, None),
         Err(BackupError::NotABackup(_))
     ));
     assert!(matches!(
@@ -173,12 +173,13 @@ fn restore_prepare_checks_and_requests_recovery() {
             &info.path,
             &t.path().join("x"),
             Some(&t.path().join("none")),
-            end
+            end,
+            None
         ),
         Err(BackupError::NoArchive(_))
     ));
     assert!(matches!(
-        prepare(&info.path, &data, None, end),
+        prepare(&info.path, &data, None, end, None),
         Err(BackupError::NotEmpty(_))
     ));
 
@@ -186,7 +187,7 @@ fn restore_prepare_checks_and_requests_recovery() {
     // the next start and then cleared.
     let dest = t.path().join("r");
     fs::create_dir(&dest).unwrap();
-    prepare(&info.path, &dest, Some(&t.path().join("bk")), end).unwrap();
+    prepare(&info.path, &dest, Some(&t.path().join("bk")), end, None).unwrap();
     let r = start(&dest);
     assert_eq!(r.recovery_info().unwrap().timeline, 2);
     assert_eq!(r.control_data().recovery, None);

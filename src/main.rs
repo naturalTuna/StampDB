@@ -5,6 +5,7 @@
 //! tidemark server -D <dir> [-c name=value]...
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>]
 //!              [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS']
+//!              [--target-timeline N|latest]
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
 //! ```
 //!
@@ -43,8 +44,10 @@ usage:
   tidemark server -D <dir> [-c name=value]...   run the server
   tidemark restore -B <backup> -D <dir> [--archive <dir>]
        [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS[.ffffff]']
+       [--target-timeline N|latest]
                                             restore a base backup into a new directory
-                                            (point-in-time recovery; times are UTC)
+                                            (point-in-time recovery; times are UTC;
+                                            the timeline defaults to the latest)
   tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
                                             make a standby from a base backup
                                             (then set primary_address and run the server)
@@ -104,6 +107,7 @@ fn restore(args: &[String]) -> Result<(), String> {
     let mut dir = None;
     let mut archive = None;
     let (mut lsn, mut xid, mut time) = (None, None, None);
+    let mut timeline = None;
     let mut standby = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -118,6 +122,7 @@ fn restore(args: &[String]) -> Result<(), String> {
             "--target-lsn" => &mut lsn,
             "--target-xid" => &mut xid,
             "--target-time" => &mut time,
+            "--target-timeline" => &mut timeline,
             other => return Err(format!("unexpected argument \"{other}\"\n{USAGE}")),
         };
         *slot = Some(
@@ -128,8 +133,9 @@ fn restore(args: &[String]) -> Result<(), String> {
     }
     let backup = backup.ok_or_else(|| format!("no backup directory (-B)\n{USAGE}"))?;
     let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
+    let timeline = tidemark::backup::restore::parse_timeline(timeline.as_deref())?;
     let target = if standby {
-        if lsn.is_some() || xid.is_some() || time.is_some() {
+        if lsn.is_some() || xid.is_some() || time.is_some() || timeline.is_some() {
             return Err("a standby has no recovery target".to_owned());
         }
         RecoveryTarget::Standby
@@ -141,6 +147,7 @@ fn restore(args: &[String]) -> Result<(), String> {
         &dir,
         archive.as_deref().map(Path::new),
         target,
+        timeline,
     )
     .map_err(|e| e.to_string())?;
     if standby {

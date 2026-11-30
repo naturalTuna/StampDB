@@ -49,6 +49,20 @@ pub fn parse_target(
     }
 }
 
+/// `--target-timeline`: a timeline number or `latest` (the default,
+/// `None`; DESIGN r22).
+pub fn parse_timeline(s: Option<&str>) -> std::result::Result<Option<u32>, String> {
+    match s {
+        None | Some("latest") => Ok(None),
+        Some(t) => t
+            .parse::<u32>()
+            .ok()
+            .filter(|&t| t >= 1)
+            .map(Some)
+            .ok_or_else(|| format!("invalid target timeline \"{t}\" (a number or latest)")),
+    }
+}
+
 /// Copies the base backup `backup` into `dest` (absent or empty) and
 /// records the recovery request in the copy's control file. `archive` is
 /// made absolute, since the server may later run from another directory.
@@ -57,6 +71,7 @@ pub fn prepare(
     dest: &Path,
     archive: Option<&Path>,
     target: RecoveryTarget,
+    timeline: Option<u32>,
 ) -> Result<()> {
     if !backup.join(LABEL_FILE).is_file() {
         return Err(BackupError::NotABackup(backup.to_path_buf()));
@@ -85,7 +100,11 @@ pub fn prepare(
     let fence = Arc::new(FixedFence(FenceToken::new(1)));
     let backend = Arc::new(LocalDirBackend::open(dest)?);
     let (mut cf, mut data) = ControlFile::open(backend, fence)?;
-    data.recovery = Some(RecoveryRequest { target, archive });
+    data.recovery = Some(RecoveryRequest {
+        target,
+        archive,
+        timeline,
+    });
     cf.write(&data);
     Ok(())
 }
@@ -155,5 +174,10 @@ mod tests {
         ] {
             assert!(parse_target(l, x, t).is_err(), "{l:?} {x:?} {t:?}");
         }
+        assert_eq!(parse_timeline(None), Ok(None));
+        assert_eq!(parse_timeline(Some("latest")), Ok(None));
+        assert_eq!(parse_timeline(Some("3")), Ok(Some(3)));
+        assert!(parse_timeline(Some("0")).is_err());
+        assert!(parse_timeline(Some("x")).is_err());
     }
 }

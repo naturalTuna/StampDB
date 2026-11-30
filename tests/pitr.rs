@@ -90,6 +90,14 @@ impl Server {
     }
 }
 
+impl Drop for Server {
+    /// Does not leave a server behind when an assertion fails.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// A minimal simple-query client.
 struct Client {
     s: TcpStream,
@@ -261,13 +269,29 @@ fn backup_archive_and_point_in_time_recovery() {
     drop(c);
     s.stop();
 
-    // To the end of the archive: the DROP is replayed too, and the new
-    // timeline is past the one r1 archived.
+    // To the end of the archive: by default the latest timeline, which is
+    // r1's (timeline 1 up to the target, then r1's rows on timeline 2).
     let r2 = dir("r2");
     let o = restore(&backup, &r2, &["--archive", p(&arch)]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(stdout(&o).contains("timeline 3"), "{}", stdout(&o));
     let s = Server::start(&r2, &arch, &bk);
+    assert_eq!(s.client().one("SELECT count(*) FROM t"), "210");
+    s.stop();
+    let h = std::fs::read_to_string(arch.join("00000003.history")).unwrap();
+    assert!(h.starts_with(&format!("1\t{target}\t")), "{h}");
+
+    // Timeline 1 to its end instead: the DROP is replayed too, and the new
+    // timeline is past the ones r1 and r2 archived.
+    let r2b = dir("r2b");
+    let o = restore(
+        &backup,
+        &r2b,
+        &["--archive", p(&arch), "--target-timeline", "1"],
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("timeline 4"), "{}", stdout(&o));
+    let s = Server::start(&r2b, &arch, &bk);
     let (code, _) = s.client().try_query("SELECT * FROM t").unwrap_err();
     assert_eq!(code, "42P01");
     s.stop();

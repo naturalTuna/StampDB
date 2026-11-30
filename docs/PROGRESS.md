@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 15개 (약 68%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 2개 (40%) |
-| 작업량 가중 추정 (전체) | 약 59% (16번 약 15% 반영) |
+| 작업량 가중 추정 (전체) | 약 60% (16번 약 35% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(전환·timeline, sync, fencing)와 3단계(공유 스토리지 다중 reader).
 
@@ -58,17 +58,18 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 372개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 374개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
-## 진행 중: 2단계 16번 (수동 전환 + timeline) — 약 15%
+## 진행 중: 2단계 16번 (수동 전환 + timeline) — 약 35%
 
 결정은 DESIGN.md r22 (ha_and_backup_design [전환과 timeline]). 15번 결정은 r19~r21, 대기 사본 구성은 docs/SETUP.md.
 
 완료한 단위:
-- (이 커밋) wal: timeline history 파일(timeline.rs — PG 형식, FileKey::History, 읽기/쓰기/아카이브에서 가져오기, 세그먼트·LSN의 timeline 찾기), 백업에서의 복구 분기 시 history 작성(새 timeline 번호에 로컬 history 포함), archiver가 세그먼트보다 먼저 history 아카이브(내용 비교), 베이스 백업에 현재 timeline의 history 포함
+- `8b12619` wal: timeline history 파일(timeline.rs — PG 형식, FileKey::History, 읽기/쓰기/아카이브에서 가져오기, 세그먼트·LSN의 timeline 찾기), 백업에서의 복구 분기 시 history 작성(새 timeline 번호에 로컬 history 포함), archiver가 세그먼트보다 먼저 history 아카이브(내용 비교), 베이스 백업에 현재 timeline의 history 포함
+
+- (이 커밋) wal: history를 따르는 읽기 — reader는 세그먼트마다 후보 timeline을 새 것부터(아카이브 → 로컬) 시도하고 옛 timeline 파일은 분기점 뒤를 버림, sender 읽기와 체크포인트 삭제도 history 기준, fork_segment(분기 세그먼트 만들기, 복구 분기와 대기 사본 공용), 분기 후 쓰지 않는 세그먼트만 삭제, control 파일 목표 timeline(0 = latest), `restore --target-timeline N|latest`, 대기 사본도 기동 시 latest를 따름(데이터 파일이 분기점을 넘었으면 따르지 않음). tests/pitr.rs: 기본 latest가 다른 복원본의 timeline을 따라가는 것과 `--target-timeline 1`, 실패 시 서버를 남기지 않도록 Drop 추가
 
 남은 단위:
-2. history를 따르는 읽기(복구 reader, sender의 read_flushed, 세그먼트 삭제), 분기 시 옛 timeline은 분기 세그먼트부터만 삭제, `restore --target-timeline N|latest`(기본 latest), 대기 사본도 latest
 3. `tidemark promote`(promote 파일, 프로세스 안에서 운영 노드로)
 4. sender/receiver의 timeline 전환(History 메시지, 분기점 검사, 대기 사본 재기동)
 5. `tidemark make-standby`
