@@ -94,6 +94,15 @@ pub enum RecoveryError {
         "recovery stopped at {stop}, before the consistent point {consistent} (end of the base backup)"
     )]
     BeforeConsistent { stop: Lsn, consistent: Lsn },
+
+    #[error("the cluster is a standby: start it in standby mode")]
+    IsStandby,
+
+    #[error("the cluster is not a standby")]
+    NotStandby,
+
+    #[error("could not start a thread: {0}")]
+    Thread(std::io::Error),
 }
 
 /// Result alias for this module.
@@ -199,6 +208,9 @@ impl Engine {
     ) -> Result<Self> {
         let fence: Arc<dyn FenceSource> = flush.clone();
         let (mut cf, mut data) = ControlFile::open(backend.clone(), fence.clone())?;
+        if matches!(&data.recovery, Some(r) if r.target == RecoveryTarget::Standby) {
+            return Err(RecoveryError::IsStandby);
+        }
         let mut cfg = WalConfig {
             timeline: data.timeline,
             ..cfg
@@ -259,24 +271,16 @@ impl Engine {
                     break;
                 }
                 max_xid = max_xid.max(d.record.xid);
-                if d.record.rmgr == RmgrId::Xlog && d.record.info == xlog_info::NEXTOID {
-                    let b: [u8; 4] = d
-                        .record
-                        .main
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| RecoveryError::BadRecord(start))?;
-                    max_oid = max_oid.max(u32::from_le_bytes(b));
-                }
-                apply(&disk, &pool, &d.record, start, rec_end, fence.as_ref())?;
-                let dropped = crate::txn::clog::dropped_rels(&d.record);
-                if !dropped.is_empty() {
-                    // Deleting files moves the data past this record.
-                    replay.reached(rec_end);
-                }
-                for rel in dropped {
-                    pool.remove_relation(rel)?;
-                }
+                replay_record(
+                    &disk,
+                    &pool,
+                    &replay,
+                    &d.record,
+                    start,
+                    rec_end,
+                    fence.as_ref(),
+                    &mut max_oid,
+                )?;
                 (end, last) = (rd.end_lsn(), rd.last_start());
                 replay.replayed.store(end.0, Ordering::SeqCst);
                 if stops_after(target, &d.record) {
@@ -476,6 +480,39 @@ impl Engine {
     }
 }
 
+/// Replays one record of a recovery or a standby: applies it, tracks the
+/// OID counter, and drops the relations its commit deletes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn replay_record(
+    disk: &DiskManager,
+    pool: &BufferPool,
+    replay: &ReplayFlush,
+    rec: &Record,
+    start: Lsn,
+    end: Lsn,
+    fence: &dyn FenceSource,
+    max_oid: &mut u32,
+) -> Result<()> {
+    if rec.rmgr == RmgrId::Xlog && rec.info == xlog_info::NEXTOID {
+        let b: [u8; 4] = rec
+            .main
+            .as_slice()
+            .try_into()
+            .map_err(|_| RecoveryError::BadRecord(start))?;
+        *max_oid = (*max_oid).max(u32::from_le_bytes(b));
+    }
+    apply(disk, pool, rec, start, end, fence)?;
+    let dropped = crate::txn::clog::dropped_rels(rec);
+    if !dropped.is_empty() {
+        // Deleting files moves the data past this record.
+        replay.reached(end);
+    }
+    for rel in dropped {
+        pool.remove_relation(rel)?;
+    }
+    Ok(())
+}
+
 /// Replays one record.
 fn apply(
     disk: &DiskManager,
@@ -542,15 +579,29 @@ fn apply(
 /// the write: once the data files have moved past an LSN, no later recovery
 /// of them may stop before it.
 #[derive(Debug)]
-struct ReplayFlush {
+pub(super) struct ReplayFlush {
     inner: Arc<dyn FlushControl>,
     track: bool,
-    control: Mutex<(ControlFile, ControlData)>,
+    pub(super) control: Mutex<(ControlFile, ControlData)>,
     /// End of the last record replayed.
-    replayed: AtomicU64,
+    pub(super) replayed: AtomicU64,
 }
 
 impl ReplayFlush {
+    pub(super) fn new(
+        inner: Arc<dyn FlushControl>,
+        track: bool,
+        control: (ControlFile, ControlData),
+        replayed: Lsn,
+    ) -> Self {
+        Self {
+            inner,
+            track,
+            control: Mutex::new(control),
+            replayed: AtomicU64::new(replayed.0),
+        }
+    }
+
     /// The data files are about to reflect WAL up to `lsn`.
     fn reached(&self, lsn: Lsn) {
         if !self.track {
@@ -641,11 +692,11 @@ fn checkpoint_record(redo: Lsn) -> Record {
     rec
 }
 
-fn is_checkpoint(rec: &Record) -> bool {
+pub(super) fn is_checkpoint(rec: &Record) -> bool {
     rec.rmgr == RmgrId::Xlog && rec.info == xlog_info::CHECKPOINT
 }
 
-fn checkpoint_redo(rec: &Record) -> Option<Lsn> {
+pub(super) fn checkpoint_redo(rec: &Record) -> Option<Lsn> {
     let b: [u8; 8] = rec.main.as_slice().try_into().ok()?;
     Some(Lsn(u64::from_le_bytes(b)))
 }

@@ -67,6 +67,9 @@ pub enum RecoveryTarget {
     /// Before the first commit or abort record later than this time
     /// (microseconds since 2000-01-01 UTC).
     Time(i64),
+    /// Never stops: a standby replays the WAL it receives until it is
+    /// promoted (DESIGN r19). Kept across restarts like any request.
+    Standby,
 }
 
 impl RecoveryTarget {
@@ -76,6 +79,7 @@ impl RecoveryTarget {
             Self::Lsn(l) => (2, l.0),
             Self::Xid(x) => (3, x.0),
             Self::Time(t) => (4, t as u64),
+            Self::Standby => (5, 0),
         }
     }
 
@@ -86,6 +90,7 @@ impl RecoveryTarget {
             2 => Some(Self::Lsn(Lsn(v))),
             3 => Some(Self::Xid(Xid(v))),
             4 => Some(Self::Time(v as i64)),
+            5 => Some(Self::Standby),
             _ => return None,
         })
     }

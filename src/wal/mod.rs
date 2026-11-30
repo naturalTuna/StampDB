@@ -6,6 +6,7 @@ pub mod control;
 pub mod log;
 pub mod record;
 pub mod recovery;
+pub mod standby;
 
 use crate::storage::StorageError;
 
@@ -14,6 +15,7 @@ pub use background::{Background, BackgroundConfig};
 pub use control::{ControlData, ControlFile, DbState};
 pub use log::{Wal, WalConfig, WalReader};
 pub use recovery::{Engine, RecoveryError, RecoveryInfo, StartOptions, initdb};
+pub use standby::Standby;
 
 /// Errors from WAL operations that are not fatal.
 #[derive(Debug, thiserror::Error)]

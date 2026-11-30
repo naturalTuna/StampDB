@@ -1,0 +1,427 @@
+//! Standby mode (DESIGN r19): recovery that does not end.
+//!
+//! A standby is a cluster whose control file carries a recovery request
+//! of kind [`RecoveryTarget::Standby`] (set when it is made from a base
+//! backup), so a restart comes back as a standby, never as a primary on a
+//! forked timeline. [`Standby::start`] replays the local WAL like a
+//! startup recovery, opens the WAL for appending at its end (the WAL
+//! receiver writes the primary's bytes there), and leaves a replay thread
+//! that follows the flushed end of that WAL record by record.
+//!
+//! Pages are written by the replay pool under the same rule as an archive
+//! recovery: before a page reaches disk the control file's consistent
+//! point (PostgreSQL's minRecoveryPoint) is moved to the replay position.
+//! Like PostgreSQL's startup process, the standby does not log anything
+//! itself; it stays on the primary's timeline.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use parking_lot::{Condvar, Mutex};
+
+use super::archive::ArchiveDir;
+use super::control::{ControlFile, DbState, RecoveryTarget};
+use super::log::{Wal, WalConfig, WalReader};
+use super::recovery::{
+    FIRST_OID, RecoveryError, ReplayFlush, Result, checkpoint_redo, is_checkpoint, replay_record,
+};
+use crate::buffer::{BufferPool, FlushControl};
+use crate::server::log::log;
+use crate::storage::backend::{FenceSource, StorageBackend};
+use crate::storage::disk::DiskManager;
+use crate::storage::page::Lsn;
+
+/// How long the replay thread waits for new WAL before checking for stop.
+const POLL: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Default)]
+struct Progress {
+    /// End of the last record replayed.
+    replayed: Lsn,
+    /// Why replay stopped, if it failed.
+    error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    stop: AtomicBool,
+    progress: Mutex<Progress>,
+    cv: Condvar,
+}
+
+/// A running standby: its WAL and the replay thread.
+#[derive(Debug)]
+pub struct Standby {
+    wal: Arc<Wal>,
+    shared: Arc<Shared>,
+    /// Replay has reached this point (the base backup's end), so the data
+    /// files are consistent from here on.
+    consistent: Lsn,
+    handle: Option<JoinHandle<Result<()>>>,
+}
+
+/// What the replay thread owns.
+struct Replayer {
+    disk: Arc<DiskManager>,
+    pool: BufferPool,
+    replay: Arc<ReplayFlush>,
+    fence: Arc<dyn FenceSource>,
+    rd: WalReader,
+    max_oid: u32,
+}
+
+impl Replayer {
+    /// Replays every record available now; returns how many.
+    fn replay_available(&mut self, shared: &Shared) -> Result<usize> {
+        let mut n = 0;
+        while let Some((start, end, d)) = self.rd.next_record()? {
+            replay_record(
+                &self.disk,
+                &self.pool,
+                &self.replay,
+                &d.record,
+                start,
+                end,
+                self.fence.as_ref(),
+                &mut self.max_oid,
+            )?;
+            let at = self.rd.end_lsn();
+            self.replay.replayed.store(at.0, Ordering::SeqCst);
+            shared.progress.lock().replayed = at;
+            shared.cv.notify_all();
+            n += 1;
+            if shared.stop.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Follows the WAL as it is flushed until stopped; then writes the
+    /// replayed pages.
+    fn follow(mut self, wal: &Wal, shared: &Shared) -> Result<()> {
+        let mut seen = wal.flushed_lsn();
+        let r = (|| {
+            while !shared.stop.load(Ordering::SeqCst) {
+                if self.replay_available(shared)? > 0 {
+                    continue;
+                }
+                let flushed = wal.wait_flushed(seen, POLL);
+                if flushed > seen {
+                    self.rd.refresh(flushed)?;
+                    seen = flushed;
+                }
+            }
+            Ok(())
+        })();
+        // Written under the consistent-point rule, also after a failure.
+        self.pool.flush_all()?;
+        r
+    }
+}
+
+impl Standby {
+    /// Starts a standby on a cluster made for it: replays the local WAL,
+    /// then keeps replaying what is appended to [`Standby::wal`].
+    pub fn start(
+        backend: Arc<dyn StorageBackend>,
+        flush: Arc<dyn FlushControl>,
+        cfg: WalConfig,
+        nframes: usize,
+    ) -> Result<Self> {
+        let fence: Arc<dyn FenceSource> = flush.clone();
+        let (mut cf, mut data) = ControlFile::open(backend.clone(), fence.clone())?;
+        let archive = match &data.recovery {
+            Some(r) if r.target == RecoveryTarget::Standby => r.archive.clone(),
+            _ => return Err(RecoveryError::NotStandby),
+        };
+        let archive = match archive {
+            Some(path) => {
+                Some(
+                    ArchiveDir::open(&path).map_err(|source| RecoveryError::Archive {
+                        path: path.clone(),
+                        source,
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let cfg = WalConfig {
+            timeline: data.timeline,
+            ..cfg
+        };
+        let reader = |start: Lsn| -> Result<WalReader> {
+            let rd = WalReader::new(backend.clone(), cfg, start, None)?;
+            Ok(match &archive {
+                Some(a) => rd.with_restore(a.clone(), fence.clone()),
+                None => rd,
+            })
+        };
+        let mut rd = reader(data.checkpoint)?;
+        let (redo, checkpoint_end) = match rd.next_record()? {
+            Some((_, end, d)) if is_checkpoint(&d.record) => (
+                checkpoint_redo(&d.record).ok_or(RecoveryError::BadCheckpoint(data.checkpoint))?,
+                end,
+            ),
+            _ => return Err(RecoveryError::BadCheckpoint(data.checkpoint)),
+        };
+        data.state = DbState::InRecovery;
+        cf.write(&data);
+        let consistent = data.backup_end.max(checkpoint_end);
+        let max_oid = data.next_oid.max(FIRST_OID);
+
+        let disk = Arc::new(DiskManager::new(backend.clone()));
+        let replay = Arc::new(ReplayFlush::new(flush, true, (cf, data), redo));
+        let pool = BufferPool::new(nframes, disk.clone(), replay.clone())?;
+        let shared = Arc::new(Shared::default());
+        shared.progress.lock().replayed = redo;
+        let mut replayer = Replayer {
+            disk,
+            pool,
+            replay,
+            fence: fence.clone(),
+            rd: reader(redo)?,
+            max_oid,
+        };
+        // The local WAL first, so that the WAL can be opened at its end.
+        replayer.replay_available(&shared)?;
+        let (end, last) = (replayer.rd.end_lsn(), replayer.rd.last_start());
+        let wal = Arc::new(Wal::open_at(backend, fence, cfg, end, last, redo)?);
+        log(
+            "LOG",
+            None,
+            &format!(
+                "standby replayed the local WAL up to {end} on timeline {}; consistent at {consistent}",
+                cfg.timeline
+            ),
+        );
+        let handle = {
+            let (wal, shared) = (wal.clone(), shared.clone());
+            std::thread::Builder::new()
+                .name("standby-replay".into())
+                .spawn(move || {
+                    let r = replayer.follow(&wal, &shared);
+                    if let Err(e) = &r {
+                        log("FATAL", None, &format!("standby replay failed: {e}"));
+                        shared.progress.lock().error = Some(e.to_string());
+                        shared.cv.notify_all();
+                    }
+                    r
+                })
+                .map_err(RecoveryError::Thread)?
+        };
+        Ok(Self {
+            wal,
+            shared,
+            consistent,
+            handle: Some(handle),
+        })
+    }
+
+    /// The local WAL, for the WAL receiver to append to.
+    pub fn wal(&self) -> &Arc<Wal> {
+        &self.wal
+    }
+
+    /// End of the last record replayed.
+    pub fn replayed(&self) -> Lsn {
+        self.shared.progress.lock().replayed
+    }
+
+    /// Whether the data files are consistent (replay passed the base
+    /// backup's end).
+    pub fn consistent(&self) -> bool {
+        self.replayed() >= self.consistent
+    }
+
+    /// Why replay stopped, if it failed.
+    pub fn error(&self) -> Option<String> {
+        self.shared.progress.lock().error.clone()
+    }
+
+    /// Waits until replay reaches `lsn` (or fails) or `timeout` elapses;
+    /// returns the replay position.
+    pub fn wait_replayed(&self, lsn: Lsn, timeout: Duration) -> Lsn {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut p = self.shared.progress.lock();
+        while p.replayed < lsn && p.error.is_none() {
+            if self.shared.cv.wait_until(&mut p, deadline).timed_out() {
+                break;
+            }
+        }
+        p.replayed
+    }
+
+    /// Stops replay and writes the replayed pages; returns the replay
+    /// error, if any.
+    pub fn stop(mut self) -> Result<()> {
+        self.halt()
+    }
+
+    fn halt(&mut self) -> Result<()> {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        match self.handle.take() {
+            Some(h) => h
+                .join()
+                .map_err(|_| RecoveryError::Internal("standby replay thread panicked"))?,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        let _ = self.halt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::heap::HeapFile;
+    use crate::access::tuple::{TupleDesc, form_tuple};
+    use crate::backup::base::copy_cluster;
+    use crate::buffer::SingleModeFlush;
+    use crate::storage::backend::{FenceToken, FixedFence, RelFileId};
+    use crate::storage::mem::MemBackend;
+    use crate::txn::{CommandId, Xid};
+    use crate::types::{DataType, Value};
+    use crate::wal::control::RecoveryRequest;
+    use crate::wal::{Engine, StartOptions, initdb};
+
+    const FENCE: FenceToken = FenceToken::new(1);
+    const HEAP: RelFileId = RelFileId(100);
+    const SEG: u64 = 64 * 1024;
+
+    fn cfg() -> WalConfig {
+        WalConfig {
+            timeline: 1,
+            segment_size: SEG,
+        }
+    }
+
+    fn engine(mem: &Arc<MemBackend>) -> Result<Engine> {
+        Engine::start_with(
+            mem.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            32,
+            StartOptions::default(),
+        )
+    }
+
+    fn insert(e: &Engine, from: i64, n: i64) {
+        let desc = TupleDesc::new(vec![DataType::Int8, DataType::Text]).unwrap();
+        let heap = HeapFile::open(HEAP, e.pool().clone()).unwrap();
+        for i in from..from + n {
+            let t = form_tuple(
+                &desc,
+                &[Value::Int8(i), Value::Text("s".repeat(200))],
+                Xid(7),
+                CommandId(0),
+            )
+            .unwrap();
+            heap.insert(&t).unwrap();
+        }
+        e.wal().flush_all();
+    }
+
+    fn count(e: &Engine) -> usize {
+        let heap = HeapFile::open(HEAP, e.pool().clone()).unwrap();
+        heap.scan().unwrap().inspect(|r| assert!(r.is_ok())).count()
+    }
+
+    /// A base backup of `p` marked as a standby.
+    fn make_standby(p: &Engine) -> Arc<MemBackend> {
+        let mem = Arc::new(MemBackend::default());
+        copy_cluster(p, mem.clone()).unwrap();
+        let (mut cf, mut data) =
+            ControlFile::open(mem.clone(), Arc::new(FixedFence(FENCE))).unwrap();
+        data.recovery = Some(RecoveryRequest {
+            target: RecoveryTarget::Standby,
+            archive: None,
+        });
+        cf.write(&data);
+        mem
+    }
+
+    fn standby(mem: &Arc<MemBackend>) -> Standby {
+        Standby::start(
+            mem.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            32,
+        )
+        .unwrap()
+    }
+
+    /// Copies the primary's flushed WAL into the standby's (what the WAL
+    /// receiver does over the network).
+    fn ship(p: &Engine, s: &Standby) {
+        let upto = p.wal().flushed_lsn();
+        let mut at = s.wal().insert_lsn();
+        while at < upto {
+            let c = p.wal().read_flushed(at, 5000).unwrap().unwrap();
+            s.wal().append_raw(at, &c).unwrap();
+            s.wal().flush_all();
+            at = Lsn(at.0 + c.len() as u64);
+        }
+    }
+
+    /// The standby replays what it receives, survives restarts as a
+    /// standby, and ends up with the primary's rows.
+    #[test]
+    fn replays_received_wal_across_restarts() {
+        let pm = Arc::new(MemBackend::default());
+        initdb(pm.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
+        let p = engine(&pm).unwrap();
+        p.create_relation(HEAP).unwrap();
+        insert(&p, 0, 100);
+        let sm = make_standby(&p);
+        // A normal start refuses a standby.
+        assert!(matches!(engine(&sm), Err(RecoveryError::IsStandby)));
+
+        let s = standby(&sm);
+        assert!(s.consistent(), "a backup alone reaches its end");
+        insert(&p, 100, 300);
+        p.wal().switch_segment().unwrap();
+        insert(&p, 400, 50);
+        ship(&p, &s);
+        let end = p.wal().flushed_lsn();
+        assert_eq!(s.wait_replayed(end, Duration::from_secs(10)), end);
+        assert_eq!(s.error(), None);
+        s.stop().unwrap();
+
+        // Restarted, it is still a standby and continues where it was.
+        let s = standby(&sm);
+        assert_eq!(s.wal().insert_lsn(), end);
+        insert(&p, 450, 50);
+        ship(&p, &s);
+        let end = p.wal().flushed_lsn();
+        assert_eq!(s.wait_replayed(end, Duration::from_secs(10)), end);
+        s.stop().unwrap();
+
+        // Without the standby request (what promotion will do), the data
+        // is the primary's.
+        let (mut cf, mut data) =
+            ControlFile::open(sm.clone(), Arc::new(FixedFence(FENCE))).unwrap();
+        data.recovery = None;
+        data.backup_end = Lsn::INVALID;
+        cf.write(&data);
+        let s = engine(&sm).unwrap();
+        assert_eq!(count(&s), 500);
+        assert_eq!(count(&p), 500);
+    }
+
+    #[test]
+    fn only_a_standby_starts_as_one() {
+        let mem = Arc::new(MemBackend::default());
+        initdb(mem.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
+        assert!(matches!(
+            Standby::start(mem, Arc::new(SingleModeFlush::new(FENCE)), cfg(), 32),
+            Err(RecoveryError::NotStandby)
+        ));
+    }
+}
