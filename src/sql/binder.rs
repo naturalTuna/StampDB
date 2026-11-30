@@ -94,14 +94,17 @@ pub enum Utility {
     Show(String),
     /// RESET name, or RESET ALL (`None`).
     Reset(Option<String>),
-    /// `SELECT pg_switch_wal()`; `column` is the result column's name.
+    /// `SELECT pg_switch_wal()` or `SELECT ... FROM pg_switch_wal()`;
+    /// `columns` are the result columns' names (each has the LSN).
     SwitchWal {
-        column: String,
+        columns: Vec<String>,
     },
-    /// `SELECT mydb_base_backup('label')` or `SELECT * FROM
-    /// mydb_base_backup('label')` (DESIGN r16).
+    /// `SELECT mydb_base_backup('label')` or `SELECT ... FROM
+    /// mydb_base_backup('label')` (DESIGN r16). `columns`: (index in
+    /// [`BACKUP_COLUMNS`], output name).
     BaseBackup {
         label: String,
+        columns: Vec<(usize, String)>,
     },
 }
 
@@ -683,20 +686,24 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
         && sel.selection.is_none()
         && sel.having.is_none()
         && matches!(&sel.group_by, ast::GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
-        && sel.projection.len() == 1;
+        && !sel.projection.is_empty();
     if !plain {
         return Ok(None);
     }
-    let (name, args, alias) = match (sel.from.as_slice(), &sel.projection[0]) {
-        ([], ast::SelectItem::UnnamedExpr(ast::Expr::Function(f))) => {
+    // In the select list the call is the only item; in FROM the select
+    // list names the function's result columns.
+    let (name, args, select) = match (sel.from.as_slice(), sel.projection.as_slice()) {
+        ([], [ast::SelectItem::UnnamedExpr(ast::Expr::Function(f))]) => {
             (&f.name, function_args(&f.args), None)
         }
         (
             [],
-            ast::SelectItem::ExprWithAlias {
-                expr: ast::Expr::Function(f),
-                alias,
-            },
+            [
+                ast::SelectItem::ExprWithAlias {
+                    expr: ast::Expr::Function(f),
+                    alias,
+                },
+            ],
         ) => (&f.name, function_args(&f.args), Some(ident(alias))),
         (
             [
@@ -705,18 +712,20 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
                         ast::TableFactor::Table {
                             name,
                             args: Some(args),
+                            alias: None,
                             ..
                         },
                     joins,
                 },
             ],
-            ast::SelectItem::Wildcard(_),
+            _,
         ) if joins.is_empty() => (name, Some(args.args.as_slice()), None),
         _ => return Ok(None),
     };
     let Ok(name) = object_name(name) else {
         return Ok(None);
     };
+    let in_from = !sel.from.is_empty();
     let no_func = |n: &str| {
         err(
             code::UNDEFINED_FUNCTION,
@@ -725,14 +734,35 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
     };
     match name.as_str() {
         "pg_switch_wal" => match args {
-            Some([]) => Ok(Some(Utility::SwitchWal {
-                column: alias.unwrap_or(name),
-            })),
+            Some([]) => {
+                let columns = if in_from {
+                    from_columns(&sel.projection, &["pg_switch_wal"])?
+                        .into_iter()
+                        .map(|(_, n)| n)
+                        .collect()
+                } else {
+                    vec![select.unwrap_or(name)]
+                };
+                Ok(Some(Utility::SwitchWal { columns }))
+            }
             _ => Err(no_func("pg_switch_wal")),
         },
         "mydb_base_backup" => match args {
             Some([arg]) => match string_arg(arg) {
-                Some(label) => Ok(Some(Utility::BaseBackup { label })),
+                Some(label) => {
+                    let columns = if in_from {
+                        from_columns(&sel.projection, &BACKUP_COLUMNS)?
+                    } else {
+                        // PostgreSQL would return one record column; the
+                        // three columns are more useful here.
+                        BACKUP_COLUMNS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, n)| (i, (*n).to_owned()))
+                            .collect()
+                    };
+                    Ok(Some(Utility::BaseBackup { label, columns }))
+                }
                 None => Err(SqlError::unsupported(
                     "mydb_base_backup() takes a string literal label",
                 )),
@@ -741,6 +771,46 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
         },
         _ => Ok(None),
     }
+}
+
+/// Result columns of mydb_base_backup().
+pub const BACKUP_COLUMNS: [&str; 3] = ["label", "start_lsn", "end_lsn"];
+
+/// The columns a select list picks from a function's result columns
+/// `all`: `*`, or column names with optional aliases. Returns (index in
+/// `all`, output name).
+fn from_columns(items: &[ast::SelectItem], all: &[&str]) -> Result<Vec<(usize, String)>> {
+    let pick = |i: &ast::Ident, out: String| {
+        let n = ident(i);
+        all.iter()
+            .position(|c| *c == n)
+            .map(|p| (p, out))
+            .ok_or_else(|| {
+                err(
+                    code::UNDEFINED_COLUMN,
+                    format!("column \"{n}\" does not exist"),
+                )
+            })
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            ast::SelectItem::Wildcard(_) => {
+                out.extend(all.iter().enumerate().map(|(i, n)| (i, (*n).to_owned())));
+            }
+            ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(i)) => out.push(pick(i, ident(i))?),
+            ast::SelectItem::ExprWithAlias {
+                expr: ast::Expr::Identifier(i),
+                alias,
+            } => out.push(pick(i, ident(alias))?),
+            other => {
+                return Err(SqlError::unsupported(format!(
+                    "select list item {other} with a function in FROM"
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn function_args(a: &ast::FunctionArguments) -> Option<&[ast::FunctionArg]> {

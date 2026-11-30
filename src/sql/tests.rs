@@ -1567,4 +1567,23 @@ fn wal_functions() {
         .map(|c| c.name)
         .collect();
     assert_eq!(cols, ["label", "start_lsn", "end_lsn"]);
+    let stmt = &super::session::parse("SELECT end_lsn AS e, label FROM mydb_base_backup('b1')")
+        .unwrap()[0];
+    let cols: Vec<String> = s
+        .describe(stmt)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(cols, ["e", "label"]);
+    assert_eq!(
+        fails(&mut s, "SELECT nope FROM mydb_base_backup('b1')").code,
+        code::UNDEFINED_COLUMN
+    );
+    let r = s
+        .execute("SELECT *, pg_switch_wal AS x FROM pg_switch_wal()")
+        .unwrap();
+    assert_eq!(r[0].columns.len(), 2);
+    assert_eq!(r[0].rows[0][0], r[0].rows[0][1]);
 }

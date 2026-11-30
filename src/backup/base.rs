@@ -56,6 +56,15 @@ pub enum BackupError {
     #[error("backup directory \"{0}\" already exists")]
     Exists(PathBuf),
 
+    #[error("directory \"{0}\" exists and is not empty")]
+    NotEmpty(PathBuf),
+
+    #[error("\"{0}\" is not a complete base backup (no backup_label)")]
+    NotABackup(PathBuf),
+
+    #[error("WAL archive \"{0}\" is not a directory")]
+    NoArchive(PathBuf),
+
     #[error("could not {action} \"{path}\": {source}")]
     Io {
         action: &'static str,

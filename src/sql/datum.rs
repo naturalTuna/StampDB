@@ -215,7 +215,7 @@ fn parse_float8(s: &str) -> Result<f64> {
 }
 
 /// Parses `YYYY-MM-DD[( |T)HH:MM[:SS[.fraction]]]`.
-fn parse_timestamp(s: &str) -> Result<TimestampMicros> {
+pub fn parse_timestamp(s: &str) -> Result<TimestampMicros> {
     let bad = || invalid("timestamp", s);
     let range = || {
         SqlError::new(

@@ -1,0 +1,159 @@
+//! Restoring a base backup (DESIGN r16): `mydb restore` copies the backup
+//! into a new data directory and records the recovery request (archive,
+//! target) in its control file; the next [`Engine::start`] carries it out
+//! and clears it when it forks the new timeline.
+//!
+//! The request lives in the control file rather than in a signal file
+//! (PostgreSQL's recovery.signal), so finishing recovery and dropping the
+//! request is one control file write; an interrupted restore is resumed by
+//! `mydb server`.
+//!
+//! [`Engine::start`]: crate::wal::Engine::start
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::base::{BackupError, LABEL_FILE, Result};
+use crate::storage::backend::{FenceToken, FixedFence};
+use crate::storage::local::LocalDirBackend;
+use crate::storage::page::Lsn;
+use crate::txn::Xid;
+use crate::wal::ControlFile;
+use crate::wal::control::{RecoveryRequest, RecoveryTarget};
+
+/// The recovery target from at most one of `--target-lsn` (`X/Y`),
+/// `--target-xid` and `--target-time` (`YYYY-MM-DD HH:MM:SS[.ffffff]`,
+/// UTC); none means the end of the available WAL.
+pub fn parse_target(
+    lsn: Option<&str>,
+    xid: Option<&str>,
+    time: Option<&str>,
+) -> std::result::Result<RecoveryTarget, String> {
+    match (lsn, xid, time) {
+        (None, None, None) => Ok(RecoveryTarget::End),
+        (Some(l), None, None) => Lsn::parse(l)
+            .filter(|l| *l != Lsn::INVALID)
+            .map(RecoveryTarget::Lsn)
+            .ok_or_else(|| format!("invalid target LSN \"{l}\" (expected X/Y)")),
+        (None, Some(x), None) => x
+            .parse::<u64>()
+            .ok()
+            .filter(|&x| x >= Xid::FIRST.0)
+            .map(|x| RecoveryTarget::Xid(Xid(x)))
+            .ok_or_else(|| format!("invalid target transaction id \"{x}\"")),
+        (None, None, Some(t)) => crate::sql::datum::parse_timestamp(t)
+            .map(RecoveryTarget::Time)
+            .map_err(|e| format!("invalid target time \"{t}\": {e}")),
+        _ => Err("give at most one recovery target".to_owned()),
+    }
+}
+
+/// Copies the base backup `backup` into `dest` (absent or empty) and
+/// records the recovery request in the copy's control file. `archive` is
+/// made absolute, since the server may later run from another directory.
+pub fn prepare(
+    backup: &Path,
+    dest: &Path,
+    archive: Option<&Path>,
+    target: RecoveryTarget,
+) -> Result<()> {
+    if !backup.join(LABEL_FILE).is_file() {
+        return Err(BackupError::NotABackup(backup.to_path_buf()));
+    }
+    let archive = match archive {
+        Some(a) => {
+            let abs = std::path::absolute(a).map_err(io_err("resolve", a))?;
+            if !abs.is_dir() {
+                return Err(BackupError::NoArchive(abs));
+            }
+            Some(abs.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+    match fs::read_dir(dest) {
+        Ok(mut d) => {
+            if d.next().is_some() {
+                return Err(BackupError::NotEmpty(dest.to_path_buf()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err("open", dest)(e)),
+    }
+    copy_tree(backup, dest)?;
+
+    let fence = Arc::new(FixedFence(FenceToken::new(1)));
+    let backend = Arc::new(LocalDirBackend::open(dest)?);
+    let (mut cf, mut data) = ControlFile::open(backend, fence)?;
+    data.recovery = Some(RecoveryRequest { target, archive });
+    cf.write(&data);
+    Ok(())
+}
+
+fn io_err(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> BackupError {
+    let path = path.to_path_buf();
+    move |source| BackupError::Io {
+        action,
+        path,
+        source,
+    }
+}
+
+/// Copies a directory tree durably (files synced, then directories).
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst).map_err(io_err("create directory", dst))?;
+    let entries: Vec<PathBuf> = fs::read_dir(src)
+        .map_err(io_err("read directory", src))?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()
+        .map_err(io_err("read directory", src))?;
+    for from in entries {
+        let Some(name) = from.file_name() else {
+            continue;
+        };
+        let to = dst.join(name);
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(io_err("copy", &from))?;
+            fs::File::open(&to)
+                .and_then(|f| f.sync_all())
+                .map_err(io_err("sync", &to))?;
+        }
+    }
+    fs::File::open(dst)
+        .and_then(|f| f.sync_all())
+        .map_err(io_err("sync", dst))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets() {
+        assert_eq!(parse_target(None, None, None), Ok(RecoveryTarget::End));
+        assert_eq!(
+            parse_target(Some("1/A0"), None, None),
+            Ok(RecoveryTarget::Lsn(Lsn((1 << 32) | 0xA0)))
+        );
+        assert_eq!(
+            parse_target(None, Some("42"), None),
+            Ok(RecoveryTarget::Xid(Xid(42)))
+        );
+        assert_eq!(
+            parse_target(None, None, Some("2000-01-01 00:00:01.5")),
+            Ok(RecoveryTarget::Time(1_500_000))
+        );
+        for (l, x, t) in [
+            (Some("zz"), None, None),
+            (Some("0/0"), None, None),
+            (None, Some("-1"), None),
+            (None, Some("1"), None),
+            (None, None, Some("yesterday")),
+            (Some("0/10"), Some("5"), None),
+        ] {
+            assert!(parse_target(l, x, t).is_err(), "{l:?} {x:?} {t:?}");
+        }
+    }
+}

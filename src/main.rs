@@ -3,6 +3,8 @@
 //! ```text
 //! mydb initdb -D <dir>
 //! mydb server -D <dir> [-c name=value]...
+//! mydb restore -B <backup> -D <dir> [--archive <dir>]
+//!              [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS']
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -28,6 +30,10 @@ const USAGE: &str = "\
 usage:
   mydb initdb -D <dir>                      create a database cluster
   mydb server -D <dir> [-c name=value]...   run the server
+  mydb restore -B <backup> -D <dir> [--archive <dir>]
+       [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS[.ffffff]']
+                                            restore a base backup into a new directory
+                                            (point-in-time recovery; times are UTC)
   mydb --version";
 
 /// Set by SIGINT / SIGTERM.
@@ -43,6 +49,7 @@ fn main() -> ExitCode {
     let r = match args.first().map(String::as_str) {
         Some("initdb") => parse_args(&args[1..]).and_then(|(dir, _)| initdb(&dir)),
         Some("server") => parse_args(&args[1..]).and_then(|(dir, opts)| server(&dir, &opts)),
+        Some("restore") => restore(&args[1..]),
         Some("--version" | "-V") => {
             println!("mydb {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -74,6 +81,72 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
         dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?,
         opts,
     ))
+}
+
+/// `mydb restore`: copies the backup, records the recovery request, runs
+/// the recovery, and shuts down cleanly (DESIGN r16).
+fn restore(args: &[String]) -> Result<(), String> {
+    let mut backup = None;
+    let mut dir = None;
+    let mut archive = None;
+    let (mut lsn, mut xid, mut time) = (None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let slot = match a.as_str() {
+            "-B" => &mut backup,
+            "-D" => &mut dir,
+            "--archive" => &mut archive,
+            "--target-lsn" => &mut lsn,
+            "--target-xid" => &mut xid,
+            "--target-time" => &mut time,
+            other => return Err(format!("unexpected argument \"{other}\"\n{USAGE}")),
+        };
+        *slot = Some(
+            it.next()
+                .ok_or_else(|| format!("{a} needs a value"))?
+                .clone(),
+        );
+    }
+    let backup = backup.ok_or_else(|| format!("no backup directory (-B)\n{USAGE}"))?;
+    let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
+    let target =
+        mydb::backup::restore::parse_target(lsn.as_deref(), xid.as_deref(), time.as_deref())?;
+    mydb::backup::restore::prepare(
+        Path::new(&backup),
+        &dir,
+        archive.as_deref().map(Path::new),
+        target,
+    )
+    .map_err(|e| e.to_string())?;
+    log(
+        "LOG",
+        None,
+        &format!("backup copied into {}, starting recovery", dir.display()),
+    );
+    let cfg = load_config(&dir, &[])?;
+    let backend = Arc::new(LocalDirBackend::open(&dir).map_err(|e| e.to_string())?);
+    let engine = Engine::start(
+        backend,
+        Arc::new(SingleModeFlush::new(FENCE)),
+        WalConfig::default(),
+        cfg.shared_buffers,
+    )
+    .map_err(|e| {
+        format!(
+            "recovery failed: {e}\n(the request stays in the control file: fix the cause and run \
+             mydb server -D {}, or restore again into a new directory)",
+            dir.display()
+        )
+    })?;
+    engine.shutdown().map_err(|e| e.to_string())?;
+    match engine.recovery_info() {
+        Some(info) => println!(
+            "restore complete: recovery stopped at {}, the cluster continues on timeline {}",
+            info.stop, info.timeline
+        ),
+        None => println!("restore complete"),
+    }
+    Ok(())
 }
 
 fn initdb(dir: &Path) -> Result<(), String> {

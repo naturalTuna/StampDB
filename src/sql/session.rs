@@ -184,12 +184,11 @@ impl Database {
     }
 }
 
-/// Result columns of mydb_base_backup().
-fn backup_columns() -> Vec<OutCol> {
-    ["label", "start_lsn", "end_lsn"]
+fn text_columns(names: impl IntoIterator<Item = String>) -> Vec<OutCol> {
+    names
         .into_iter()
-        .map(|n| OutCol {
-            name: n.to_owned(),
+        .map(|name| OutCol {
+            name,
             ty: crate::types::DataType::Text,
         })
         .collect()
@@ -199,7 +198,8 @@ fn backup_error(e: BackupError) -> SqlError {
     let code = match &e {
         BackupError::BadLabel(_) => code::INVALID_PARAMETER_VALUE,
         BackupError::InProgress => code::OBJECT_NOT_IN_PREREQUISITE_STATE,
-        BackupError::Exists(_) => code::DUPLICATE_FILE,
+        BackupError::Exists(_) | BackupError::NotEmpty(_) => code::DUPLICATE_FILE,
+        BackupError::NotABackup(_) | BackupError::NoArchive(_) => code::INVALID_PARAMETER_VALUE,
         BackupError::Io { .. } | BackupError::Storage(_) => code::IO_ERROR,
         BackupError::Wal(_) | BackupError::Recovery(_) => code::INTERNAL_ERROR,
     };
@@ -499,13 +499,12 @@ impl Session {
                     ty: crate::types::DataType::Text,
                 }]));
             }
-            Kind::Utility(Utility::SwitchWal { column }) => {
-                return Ok(Some(vec![OutCol {
-                    name: column,
-                    ty: crate::types::DataType::Text,
-                }]));
+            Kind::Utility(Utility::SwitchWal { columns }) => {
+                return Ok(Some(text_columns(columns)));
             }
-            Kind::Utility(Utility::BaseBackup { .. }) => return Ok(Some(backup_columns())),
+            Kind::Utility(Utility::BaseBackup { columns, .. }) => {
+                return Ok(Some(text_columns(columns.into_iter().map(|(_, n)| n))));
+            }
             Kind::Plannable(stmt @ ast::Statement::Query(_)) => stmt,
             _ => return Ok(None),
         };
@@ -646,11 +645,11 @@ impl Session {
             (State::Idle, Kind::Utility(Utility::Vacuum { table })) => {
                 self.vacuum(table.as_deref())
             }
-            (state, Kind::Utility(Utility::SwitchWal { column })) => {
+            (state, Kind::Utility(Utility::SwitchWal { columns })) => {
                 // Not transactional: allowed in a block, which it leaves
                 // as it is (as in PostgreSQL).
                 self.state = state;
-                let r = self.switch_wal(column);
+                let r = self.switch_wal(columns);
                 if r.is_err() {
                     self.fail()?;
                 }
@@ -664,7 +663,9 @@ impl Session {
                     "mydb_base_backup() cannot run inside a transaction block",
                 ))
             }
-            (State::Idle, Kind::Utility(Utility::BaseBackup { label })) => self.base_backup(&label),
+            (State::Idle, Kind::Utility(Utility::BaseBackup { label, columns })) => {
+                self.base_backup(&label, columns)
+            }
             (State::Block(mut t), kind) => {
                 let r = self.run_in(&mut t, &kind);
                 t.next_command();
@@ -727,25 +728,23 @@ impl Session {
     /// pg_switch_wal(): ends the current WAL segment so it can be
     /// archived. Returns the end of the switch record, or the current
     /// position if the segment was empty.
-    fn switch_wal(&self, column: String) -> Result<QueryResult> {
+    fn switch_wal(&self, columns: Vec<String>) -> Result<QueryResult> {
         let wal = self.db.engine().wal();
         let lsn = match wal.switch_segment() {
             Ok(Some(end)) => end,
             Ok(None) => wal.insert_lsn(),
             Err(e) => return Err(SqlError::new(code::IO_ERROR, e.to_string())),
         };
+        let row = vec![Value::Text(lsn.to_string()); columns.len()];
         Ok(QueryResult {
-            columns: vec![OutCol {
-                name: column,
-                ty: crate::types::DataType::Text,
-            }],
-            rows: vec![vec![Value::Text(lsn.to_string())]],
+            columns: text_columns(columns),
+            rows: vec![row],
             ..QueryResult::tag("SELECT 1")
         })
     }
 
     /// mydb_base_backup(label) (DESIGN r16).
-    fn base_backup(&self, label: &str) -> Result<QueryResult> {
+    fn base_backup(&self, label: &str, columns: Vec<(usize, String)>) -> Result<QueryResult> {
         let Some(root) = &self.db.backup_directory else {
             return Err(SqlError::new(
                 code::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -762,13 +761,18 @@ impl Session {
                 self.db.config_file.as_deref(),
             )
             .map_err(backup_error)?;
+        let all = [
+            info.label,
+            info.wal.start.to_string(),
+            info.wal.end.to_string(),
+        ];
+        let row = columns
+            .iter()
+            .map(|(i, _)| Value::Text(all[*i].clone()))
+            .collect();
         Ok(QueryResult {
-            columns: backup_columns(),
-            rows: vec![vec![
-                Value::Text(info.label),
-                Value::Text(info.wal.start.to_string()),
-                Value::Text(info.wal.end.to_string()),
-            ]],
+            columns: text_columns(columns.into_iter().map(|(_, n)| n)),
+            rows: vec![row],
             ..QueryResult::tag("SELECT 1")
         })
     }

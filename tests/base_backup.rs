@@ -141,3 +141,54 @@ fn sql_base_backup_restores_rows() {
     assert_eq!(r[0].rows.len(), 1);
     s.execute("INSERT INTO t SELECT 2, 'c'").unwrap();
 }
+
+#[test]
+fn restore_prepare_checks_and_requests_recovery() {
+    use mydb::backup::restore::{parse_target, prepare};
+
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = t.path().join("data");
+    fs::create_dir(&data).unwrap();
+    initdb(
+        Arc::new(LocalDirBackend::open(&data).unwrap()),
+        Arc::new(FixedFence(FENCE)),
+        cfg(),
+    )
+    .unwrap();
+    let e = start(&data);
+    let info = BaseBackups::new()
+        .run(&e, &t.path().join("bk"), "b1", None)
+        .unwrap();
+    e.shutdown().unwrap();
+    let end = parse_target(None, None, None).unwrap();
+
+    assert!(matches!(
+        prepare(&data, &t.path().join("x"), None, end),
+        Err(BackupError::NotABackup(_))
+    ));
+    assert!(matches!(
+        prepare(
+            &info.path,
+            &t.path().join("x"),
+            Some(&t.path().join("none")),
+            end
+        ),
+        Err(BackupError::NoArchive(_))
+    ));
+    assert!(matches!(
+        prepare(&info.path, &data, None, end),
+        Err(BackupError::NotEmpty(_))
+    ));
+
+    // An empty existing directory is fine; the request is carried out at
+    // the next start and then cleared.
+    let dest = t.path().join("r");
+    fs::create_dir(&dest).unwrap();
+    prepare(&info.path, &dest, Some(&t.path().join("bk")), end).unwrap();
+    let r = start(&dest);
+    assert_eq!(r.recovery_info().unwrap().timeline, 2);
+    assert_eq!(r.control_data().recovery, None);
+    r.shutdown().unwrap();
+    drop(r);
+    assert_eq!(start(&dest).recovery_info(), None);
+}
