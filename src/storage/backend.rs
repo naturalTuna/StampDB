@@ -69,7 +69,9 @@ impl fmt::Display for FileKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FileKey::Relation(r) => write!(f, "relation {}", r.0),
-            FileKey::Wal { timeline, segno } => write!(f, "WAL segment {timeline:08X}{segno:016X}"),
+            FileKey::Wal { timeline, segno } => {
+                write!(f, "WAL segment {}", FileKey::wal_name(*timeline, *segno))
+            }
             FileKey::Control => f.write_str("control file"),
         }
     }
@@ -102,6 +104,28 @@ pub trait StorageBackend: Send + Sync + fmt::Debug {
 
     /// Makes previous writes and length changes durable (fdatasync).
     fn sync(&self, file: FileKey) -> Result<()>;
+
+    /// Every file present, in key order (for backups and cleanup).
+    fn list(&self) -> Result<Vec<FileKey>>;
+}
+
+impl FileKey {
+    /// The WAL segment file name `TTTTTTTTSSSSSSSSSSSSSSSS` (timeline,
+    /// segment number, upper-case hex), as used in the archive too.
+    pub fn wal_name(timeline: u32, segno: u64) -> String {
+        format!("{timeline:08X}{segno:016X}")
+    }
+
+    /// Parses a WAL segment file name.
+    pub fn parse_wal_name(name: &str) -> Option<(u32, u64)> {
+        if name.len() != 24 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some((
+            u32::from_str_radix(&name[..8], 16).ok()?,
+            u64::from_str_radix(&name[8..], 16).ok()?,
+        ))
+    }
 }
 
 /// Checks Direct I/O alignment of an offset/buffer pair.
@@ -158,6 +182,15 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn wal_names() {
+        let n = FileKey::wal_name(2, 0x1F);
+        assert_eq!(n, "00000002000000000000001F");
+        assert_eq!(FileKey::parse_wal_name(&n), Some((2, 0x1F)));
+        assert_eq!(FileKey::parse_wal_name("0000000200000000000001F"), None);
+        assert_eq!(FileKey::parse_wal_name("00000002000000000000001G"), None);
     }
 
     #[test]

@@ -143,4 +143,10 @@ impl StorageBackend for MemBackend {
             Err(not_found(file))
         }
     }
+
+    fn list(&self) -> Result<Vec<FileKey>> {
+        let mut keys: Vec<FileKey> = self.files.lock().keys().copied().collect();
+        keys.sort();
+        Ok(keys)
+    }
 }

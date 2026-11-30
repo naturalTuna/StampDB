@@ -134,3 +134,22 @@ fn open_requires_directory() {
     std::fs::write(&file, b"x").unwrap();
     assert!(LocalDirBackend::open(&file).is_err());
 }
+
+#[test]
+fn list_returns_known_files_only() {
+    let dir = tempdir();
+    let be = LocalDirBackend::open(dir.path()).unwrap();
+    let wal = FileKey::Wal {
+        timeline: 3,
+        segno: 0x2A,
+    };
+    be.create(REL, FENCE).unwrap();
+    be.create(wal, FENCE).unwrap();
+    be.create(FileKey::Control, FENCE).unwrap();
+    std::fs::write(dir.path().join("rel").join("16384.tmp"), b"x").unwrap();
+    std::fs::write(dir.path().join("wal").join("junk"), b"x").unwrap();
+    std::fs::write(dir.path().join("mydb.conf"), b"").unwrap();
+    assert_eq!(be.list().unwrap(), vec![REL, wal, FileKey::Control]);
+    be.remove(REL, FENCE).unwrap();
+    assert_eq!(be.list().unwrap(), vec![wal, FileKey::Control]);
+}

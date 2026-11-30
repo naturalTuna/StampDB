@@ -82,7 +82,7 @@ impl LocalDirBackend {
         match file {
             FileKey::Relation(r) => self.rel_dir.join(r.0.to_string()),
             FileKey::Wal { timeline, segno } => {
-                self.wal_dir.join(format!("{timeline:08X}{segno:016X}"))
+                self.wal_dir.join(FileKey::wal_name(timeline, segno))
             }
             FileKey::Control => self.root.join(CONTROL_FILE),
         }
@@ -179,6 +179,36 @@ impl StorageBackend for LocalDirBackend {
         let f = self.handle(file)?;
         f.sync_data()
             .map_err(|e| io_err("fdatasync", &self.path(file), e))
+    }
+
+    /// Files whose names the layout knows; anything else (temporary or
+    /// foreign files) is ignored.
+    fn list(&self) -> Result<Vec<FileKey>> {
+        let mut keys = Vec::new();
+        for (dir, is_wal) in [(&self.rel_dir, false), (&self.wal_dir, true)] {
+            let entries = fs::read_dir(dir).map_err(|e| io_err("readdir", dir, e))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| io_err("readdir", dir, e))?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let key = if is_wal {
+                    FileKey::parse_wal_name(&name)
+                        .map(|(timeline, segno)| FileKey::Wal { timeline, segno })
+                } else {
+                    name.parse::<u32>()
+                        .ok()
+                        .filter(|n| n.to_string() == name)
+                        .map(|n| FileKey::Relation(super::backend::RelFileId(n)))
+                };
+                keys.extend(key);
+            }
+        }
+        if self.root.join(CONTROL_FILE).exists() {
+            keys.push(FileKey::Control);
+        }
+        keys.sort();
+        Ok(keys)
     }
 }
 
