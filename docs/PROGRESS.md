@@ -53,7 +53,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 341개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 343개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 진행 중: 2단계 14번 (WAL 아카이브 + 백업 + PITR, DESIGN r16)
 
@@ -69,9 +69,10 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - `backup::base`: `BaseBackups::run(engine, root, label, conf)`(한 번에 하나, 실패 시 디렉토리 삭제), `copy_cluster`(WAL hold → 체크포인트 → 관계 파일 복사 → 끝 LSN → 세그먼트 → control), `Wal::set_hold`(archiver floor와 독립), `Engine::checkpoint_control`
 - 서버: 설정 archive_mode/archive_dir/archive_timeout/backup_directory(상대 경로는 데이터 디렉토리 기준, archive_mode=on이면 archive_dir 필수), main의 `start_with(keep_wal)`·Archiver 기동/정지(세션 종료 후, 체크포인트 전), SQL `pg_current_wal_lsn()`(바인드 시 flush 위치, text), `pg_switch_wal()`(블록 안에서도 실행), `mydb_base_backup(label)`(블록 안 25001, 미설정 55000, 중복 58P02). 두 함수는 FROM 형태에서 컬럼 이름·별칭 목록도 받는다
 - `mydb restore`(`backup::restore`): backup_label 확인, 대상은 없거나 빈 디렉토리, 아카이브 경로는 절대 경로로 바꿔 존재 확인, 복사 후 control에 요청 기록 → `Engine::start` → shutdown, 결과 출력. 실패하면 요청이 남아 `mydb server`가 이어서 한다. `sql::datum::parse_timestamp` 공개
+- archiver(DESIGN r17): 아카이브에 같은 이름의 세그먼트가 있으면 내용 비교, 다르면 덮어쓰지 않고 WARNING(같은 오류는 한 번)과 로컬 보존. 비교는 이번 실행에서 처음 보는 세그먼트만
+- 통합 테스트 `tests/pitr.rs`(바이너리): archive on 서버 → 백업 → 변경 → LSN 기록 → DROP → 종료 → LSN 목표 복원(200행, 갱신 반영, timeline 2) → 끝까지 복원(DROP 재생, timeline 3) → 백업만으로 복원(100행, 같은 아카이브의 timeline 2 충돌 검출과 로컬 보존) → 도달 못 하는 목표 후 서버 기동 거부, 비어 있지 않은 대상, 백업 아닌 디렉토리
 
 남은 작업 단위 (이 순서로):
-4. 통합 테스트(바이너리): archive on 서버 → 백업 → 변경 → LSN 기록 → DROP → 종료 → restore(LSN 목표) → 기동해서 확인, 백업만으로 복원, 실패 후 재시도 오류.
 5. 문서: PROGRESS 완료 처리, SETUP.md 백업/복원 사용법.
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
