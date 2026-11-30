@@ -4,6 +4,13 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r16 (2026-11-30)
+  - [이동] open_questions "복제/witness 채널의 인증" → decisions (답변: 추천 B). 공유 비밀 HMAC 챌린지-응답 + IP 목록. 구현은 그 채널이 생기는 15단계.
+  - [추가] WAL 세그먼트 전환(SWITCH 레코드)과 pg_switch_wal(), pg_current_wal_lsn().
+  - [추가] WAL 아카이브: 내장 archiver 스레드가 다 쓴 세그먼트를 archive_dir로 복사 (archive_command 없음), 아카이브 전 세그먼트는 체크포인트가 지우지 않음, archive_timeout, 종료 시 세그먼트 전환 후 아카이브.
+  - [추가] 베이스 백업: 서버 쪽 함수 mydb_base_backup(label)이 backup_directory/label에 데이터 파일 + 필요한 WAL + control 파일을 쓴다 (자체 완결, 복원만으로 일관됨).
+  - [추가] 복원과 PITR: `mydb restore` 서브커맨드, 복구 요청과 백업 끝 LSN을 control 파일에 기록, 목표(LSN/xid/시각/끝), 끝나면 새 timeline.
+  - [수정] 커밋/abort WAL 레코드에 커밋 시각(2000-01-01 기준 마이크로초, UTC)을 넣는다. control 파일 버전 2 (이전 클러스터는 기동 거부).
 - r15 (2026-11-29)
   - [추가] 서버 실행: 단일 바이너리 `mydb`의 `initdb`/`server` 서브커맨드, 데이터 디렉토리의 `mydb.conf`(PG `키 = 값` 형식)와 `-c` 덮어쓰기, 설정 목록과 기본값, shared_buffers와 max_connections의 기동 시 검사.
   - [추가] 프로토콜 범위: v3.0(상위 minor는 NegotiateProtocolVersion), SSL/GSS 거절, trust, simple query, extended query(텍스트·바이너리 형식, 파라미터는 바인딩 시 리터럴로 치환, max_rows 지원), Sync까지 오류 후 건너뜀, CancelRequest는 받되 효과 없음.
@@ -162,6 +169,9 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   listen_addresses가 loopback이 아닌데 allowed_clients가 비어 있으면 기동 시 경고한다 (모든 외부 접속이 거부된다).
 - max_connections(기본 100)를 넘는 접속은 FATAL 53300 "sorry, too many clients already".
 - 데이터베이스 이름은 하나의 클러스터에 하나뿐이라 startup의 database 값은 검사하지 않는다 (current_database()가 그 값을 돌려준다). user도 검사하지 않는다 (trust).
+- 복제·witness 채널의 인증(r16): 노드 간 연결(WAL 스트림, 승격 명령, witness 통신)은 공유 비밀 기반 HMAC-SHA256 챌린지-응답 + IP 목록으로 인증한다. 클라이언트 접속(trust)과는 별개다.
+  근거: 승격 명령이 위조되면 split-brain으로 이어지므로 IP 목록만으로는 부족하다. mTLS는 TLS 의존성과 인증서 관리가 학습 범위에 비해 무겁다. 인증 단계를 연결 수립 직후의 독립된 단계로 두어 이후 TLS를 얹을 수 있게 한다.
+  한계: 전송 내용은 암호화되지 않는다 (신뢰할 수 있는 네트워크 전제). 비밀값 배포·교체는 운영자가 한다. 구현은 첫 노드 간 채널이 생기는 15단계.
 
 [서버 실행] (r15)
 - 바이너리 `mydb`: `mydb initdb -D <dir>`(클러스터 생성 + 기본 mydb.conf), `mydb server -D <dir> [-c 키=값]...`. 인자 해석은 직접 구현한다 (의존성 없음).
@@ -466,6 +476,33 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 복제본은 백업이 아니다. 논리적 오류(DROP TABLE 등) 대응을 위해 백업 + WAL 아카이브 기반 PITR을 제공한다.
 - 백업은 복원 테스트로 검증한다.
 
+[WAL 아카이브] (r16)
+- 내장 archiver 스레드가 다 쓴 세그먼트(flush 위치가 세그먼트 끝을 지난 것)를 archive_dir에 같은 이름으로 복사한다: 임시 파일에 쓰고 fsync → rename → 디렉토리 fsync. 이미 같은 크기의 파일이 있으면 건너뛴다.
+  근거: PG의 archive_command(셸 명령)는 학습용 범위에서 실패 처리와 보안 문제를 늘린다. 아카이브 형식은 세그먼트 파일 그대로라 이후 다른 저장소로 바꾸기 쉽다.
+- 설정: archive_mode(off), archive_dir(''), archive_timeout(0 = 끔). archive_mode=on이면 archive_dir이 필수다.
+- archive_mode=on이면 아카이브되지 않은 세그먼트는 체크포인트가 지우지 않는다 (기동 직후부터, archiver가 따라잡을 때까지). 아카이브 진행 위치는 저장하지 않고 기동 시 로컬 세그먼트를 다시 훑는다.
+- 세그먼트 전환: SWITCH 레코드를 쓰고 다음 기록 위치를 다음 세그먼트 시작으로 옮긴다 (남은 부분은 생성 시 채운 0). 읽는 쪽은 SWITCH 다음을 다음 세그먼트 시작으로 본다.
+  pg_switch_wal()로 직접, archive_timeout이 지났고 현재 세그먼트에 기록이 있으면 archiver가, archive_mode=on인 서버의 종료 시에도 한다.
+- 지금은 운영 노드에서 아카이브한다. 대기 사본 쪽 아카이브(ha_and_backup_design)는 15단계 이후 같은 archiver를 대기 사본에서 돌리는 방식으로 한다.
+
+[베이스 백업] (r16)
+- SQL 함수 mydb_base_backup(label)이 서버 쪽에서 backup_directory/label(새 디렉토리)에 백업을 쓴다. backup_directory가 비어 있으면 55000. label은 [A-Za-z0-9_.-]만. 트랜잭션 블록 안에서는 25001. 한 번에 하나.
+  근거: 네트워크 백업(PG의 BASE_BACKUP 복제 명령)은 15단계의 노드 간 채널과 인증이 필요하다. trust 접속이 임의 경로에 쓰지 못하도록 설정된 디렉토리 아래로 한정한다 (PG의 --target=server, pg_write_server_files에 대응).
+- 절차: 현재 위치 이후 세그먼트 삭제를 막음 → 체크포인트(redo = 백업 시작점) → 관계 파일을 페이지 단위로 복사(실행 중 쓰기와 겹쳐 찢어진 페이지는 redo 이후 첫 변경의 FPI로 복구) → WAL flush, 그 위치가 백업 끝 → 시작점~끝의 세그먼트 복사 → 시작 체크포인트를 가리키고 백업 끝 LSN을 담은 control 파일 → backup_label(사람이 읽는 정보) → mydb.conf 복사.
+  백업은 자체 완결이다: 필요한 WAL을 포함하므로 아카이브 없이 복원할 수 있다 (pg_basebackup -X fetch와 같음).
+- 반환: label, start_lsn, end_lsn (LSN은 PG 형식 'X/Y').
+
+[복원과 PITR] (r16)
+- `mydb restore -B <백업> -D <새 디렉토리> [--archive <dir>] [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS[.ffffff]'(UTC)]`: 백업을 복사하고 복구 요청(아카이브 경로, 목표)을 control 파일에 기록한 뒤 복구를 실행하고 정상 종료한다.
+  복구 요청이 control 파일에 남아 있으면(복원 중 중단) `mydb server`가 기동 시 이어서 한다.
+  근거: 요청을 control 파일에 두면 "복구 완료 + 새 timeline 체크포인트 + 요청 삭제"가 control 파일 한 번의 쓰기로 원자적이다. PG의 recovery.signal은 파일 삭제와 control 갱신 사이의 창을 별도로 처리해야 한다.
+- 아카이브 복구 중에는 각 세그먼트를 아카이브에 있으면 아카이브에서(로컬에 덮어써서), 없으면 로컬에서 읽는다 (PG도 restore_command를 먼저 쓴다).
+- 목표: lsn은 그 위치 이전에 시작한 레코드까지, xid는 그 트랜잭션의 커밋/abort 레코드까지, 시각은 커밋 시각이 목표를 넘는 첫 커밋/abort 레코드 직전까지, 목표 없음은 읽을 수 있는 WAL 끝까지 재생한다 (PG recovery_target_inclusive=on). 목표에 닿지 못하고 WAL이 끝나면 오류(승격하지 않음).
+- 백업 끝 LSN 전에 멈추면 일관된 상태가 아니므로 오류. 백업 끝은 control 파일에 있어 아카이브 없이 백업 디렉토리로 바로 기동해도 확인한다.
+- 백업에서의 복구가 끝나면 항상 새 timeline으로 갈라진다: max(현재, 아카이브에 있는 최대 timeline) + 1. 멈춘 위치가 든 세그먼트는 멈춘 위치까지 복사해 새 timeline 세그먼트를 만들고 이어 쓴다. 이전 timeline의 로컬 세그먼트는 지운다.
+  근거: 원본 서버와 복원본이 같은 아카이브에 같은 이름의 세그먼트를 쓰지 않게 한다.
+- 한계: timeline history 파일이 없어 복구는 백업의 timeline만 따라간다 (timeline이 바뀐 뒤의 시점으로 가려면 그 뒤에 뜬 백업이 필요). history는 16단계(전환 + timeline)에서 추가한다.
+
 [향후 연구 과제 - 지금 구현하지 않음]
 - Oracle RAC 방식 Active-Active. 다만 이를 막지 않도록 1단계부터 다음을 지킨다:
   - 트랜잭션 ID 발급, 스냅샷 생성, 커밋 상태 조회는 trait으로 추상화 (지금은 로컬 구현 하나만).
@@ -488,9 +525,9 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   통계 뷰(pg_stat_activity, pg_stat_user_tables, pg_locks)는 12단계 통계 수집 시 함께 노출.
   (r14: pg_stat_user_tables는 12단계에서 decisions로 반영, pg_stat_activity와 pg_locks는 13단계)
   (r15: pg_stat_activity·pg_locks와 자체 stderr 로거는 13단계 decisions로 반영. tracing 크레이트 도입 여부는 미결로 남긴다)
+- 복제/witness 채널의 인증. (답변: 추천 B) r16에서 decisions [인증과 접속]으로 이동.
 
 [미결]
-- 복제/witness 채널의 인증: 노드 간 WAL 스트림, 승격 명령, witness 통신을 trust + IP 목록으로 둘지, 별도 인증(공유 비밀, mTLS 등)을 둘지. 14단계 전 결정.
 - 목표 RPO/RTO (기본 복제 모드와 lease 시간 결정에 사용): 추후. 17단계 전 결정.
 - 다중 서버 공유 스토리지 방식 (OCFS2, GFS2, 블록 디바이스 직접 관리 등)과 스토리지 레벨 fencing 방식: 추후. 18단계 전 결정.
 </open_questions>
