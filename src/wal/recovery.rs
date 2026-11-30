@@ -133,6 +133,15 @@ pub fn initdb(
     Ok(())
 }
 
+/// Options of [`Engine::start_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StartOptions {
+    /// Keep every WAL segment (no removal at checkpoints) until
+    /// [`Wal::set_floor`] says otherwise: archive_mode=on, whose archiver
+    /// sets the floor once segments are archived.
+    pub keep_wal: bool,
+}
+
 /// What the startup recovery of a base backup or a requested recovery
 /// did (DESIGN r16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +158,7 @@ pub struct RecoveryInfo {
 /// like a crash; the next [`Engine::start`] recovers.
 #[derive(Debug)]
 pub struct Engine {
+    backend: Arc<dyn StorageBackend>,
     disk: Arc<DiskManager>,
     pool: Arc<BufferPool>,
     wal: Arc<Wal>,
@@ -175,6 +185,17 @@ impl Engine {
         flush: Arc<dyn FlushControl>,
         cfg: WalConfig,
         nframes: usize,
+    ) -> Result<Self> {
+        Self::start_with(backend, flush, cfg, nframes, StartOptions::default())
+    }
+
+    /// [`Engine::start`] with options.
+    pub fn start_with(
+        backend: Arc<dyn StorageBackend>,
+        flush: Arc<dyn FlushControl>,
+        cfg: WalConfig,
+        nframes: usize,
+        opts: StartOptions,
     ) -> Result<Self> {
         let fence: Arc<dyn FenceSource> = flush.clone();
         let (mut cf, mut data) = ControlFile::open(backend.clone(), fence.clone())?;
@@ -319,9 +340,14 @@ impl Engine {
             last,
             redo,
         )?);
+        if opts.keep_wal {
+            // Until the archiver has looked at them.
+            wal.set_floor(0);
+        }
         let pool = Arc::new(BufferPool::new(nframes, disk.clone(), flush)?.with_wal(wal.clone()));
         let txn = Arc::new(LocalTxnManager::new(pool.clone(), next_xid)?);
         let engine = Self {
+            backend: backend.clone(),
             disk,
             pool,
             wal,
@@ -349,6 +375,11 @@ impl Engine {
             }
         }
         Ok(engine)
+    }
+
+    /// The storage of the data directory.
+    pub fn backend(&self) -> &Arc<dyn StorageBackend> {
+        &self.backend
     }
 
     /// What the startup recovery did, if it was an archive recovery.

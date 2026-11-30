@@ -13,7 +13,7 @@ pub use archive::ArchiveDir;
 pub use background::{Background, BackgroundConfig};
 pub use control::{ControlData, ControlFile, DbState};
 pub use log::{Wal, WalConfig, WalReader};
-pub use recovery::{Engine, RecoveryError, initdb};
+pub use recovery::{Engine, RecoveryError, RecoveryInfo, StartOptions, initdb};
 
 /// Errors from WAL operations that are not fatal.
 #[derive(Debug, thiserror::Error)]

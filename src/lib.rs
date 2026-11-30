@@ -1,6 +1,7 @@
 //! mydb: an educational OLTP database with PostgreSQL wire compatibility.
 
 pub mod access;
+pub mod backup;
 pub mod buffer;
 pub mod catalog;
 pub mod lock;
