@@ -4,6 +4,9 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r22 (2026-11-30)
+  - [추가] 수동 전환과 timeline(16단계): timeline history 파일, history를 따라 세그먼트를 고르는 읽기, 복구 목표 timeline(기본 latest), `tidemark promote`(promote 파일, 프로세스 안에서 운영 노드로 전환), 새 timeline을 따라가는 대기 사본(History 메시지, 분기점 검사), `tidemark make-standby`. ha_and_backup_design [전환과 timeline] 참고. (답변: 추천)
+  - [수정] 백업에서의 복구가 분기할 때 이전 timeline의 로컬 세그먼트는 분기 세그먼트부터만 지운다 (그 앞은 체크포인트가 지움). history 부재 한계 삭제.
 - r21 (2026-11-30)
   - [추가] pg_stat_replication(운영 노드): 연결된 대기 사본마다 한 행, 조회 시 sender 상태로 계산하는 가상 relation. ha_and_backup_design [WAL 스트리밍 복제] 참고.
   - [추가] 뒤처진 대기 사본: 실행 중에는 아카이브로 WAL 출처를 바꾸지 않고, 재시작하면 기동 재생이 아카이브에서 따라잡는다. 대기 사본 쪽 아카이브는 r20대로 이후로 미룬다. (docs/notes.md 제안, 답변: 추천)
@@ -496,7 +499,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 메시지: Hello/Auth/AuthOk(인증), Start{timeline, lsn, name}(대기 사본 → 운영), Wal{start, 바이트}, Keepalive{flushed}(운영 → 대기 사본, 유휴 시), Feedback{flushed, replayed}(대기 사본 → 운영), Error(어느 쪽이든, 이후 연결 종료).
 - 대기 사본의 WAL은 운영 노드 WAL의 바이트 복사본이다: sender는 flush된 WAL을 저장된 그대로(세그먼트를 넘지 않는 덩어리로) 보내고, 대기 사본은 자기 WAL 끝에 이어 붙인다. 레코드 경계와 무관하다 (PG와 같음).
 - sender: 접속마다 스레드 하나(전송)와 피드백 읽기 스레드 하나. 주소 검사(loopback은 항상, 그 밖은 allowed_standbys) → max_wal_senders 검사 → 인증 → Start 검사(timeline이 운영 노드와 같아야 함, 시작 LSN ≤ flush 위치, 시작 세그먼트가 남아 있어야 함; 아니면 Error와 PG 문구).
-  timeline이 다른 대기 사본은 16단계(timeline history)에서 다룬다.
+  timeline이 다른 대기 사본은 [전환과 timeline](r22)을 따른다.
 - 세그먼트 보존: 연결된 동안만 대기 사본이 마지막으로 보고한 flush 위치의 세그먼트부터 지우지 않는다 (sender별 hold). 연결이 끊기면 해제한다.
   근거: PG의 복제 슬롯처럼 끊긴 대기 사본을 위해 보존하면 그 대기 사본이 돌아오지 않을 때 운영 노드 디스크가 찬다. 뒤처진 대기 사본은 아카이브에서 따라잡거나 새 베이스 백업으로 다시 만든다 (PG의 슬롯 없는 스트리밍과 같음).
 - 유휴 시 keepalive를 보내고 대기 사본은 매번 피드백으로 답한다. wal_sender_timeout 동안 피드백이 없으면 연결을 끊는다 (0이면 끄기).
@@ -520,6 +523,24 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   LSN 컬럼은 pg_lsn이 없어 text(`X/Y`, pg_current_wal_lsn()과 같은 형식)이고 'startup'에서는 NULL이다. write_lsn은 flush_lsn과 같다 (수신기가 append와 flush를 함께 보고). sender는 pg_stat_activity에 보이지 않는다(PG는 보임). sender가 없는 서버(대기 사본 포함)에서는 빈 뷰.
 - 뒤처진 대기 사본(r21): 실행 중인 대기 사본은 운영 노드가 "already been removed"로 거절해도 아카이브로 출처를 바꾸지 않고 wal_retrieve_retry_interval마다 재접속한다(로그는 오류가 바뀔 때 한 번). 아카이브 경로가 있으면 대기 사본을 재시작해 기동 재생이 아카이브에서 따라잡게 한다. 없으면 새 베이스 백업으로 다시 만든다. 대기 사본 쪽 아카이브는 이후 단계로 미룬다(r20).
   근거: PG startup 프로세스는 스트리밍과 restore_command를 번갈아 시도하지만, 수신기가 이어 붙이는 로컬 WAL 끝과 아카이브에서 복원한 세그먼트를 맞추는 상태 기계가 필요하다. 15단계 범위에서는 재시작으로 같은 결과를 얻는다.
+
+[전환과 timeline] (r22, 16단계)
+- timeline history 파일: PG와 같은 `TTTTTTTT.history` 텍스트. 한 줄에 `부모 timeline<TAB>분기 LSN(X/Y)<TAB>이유`, 조상 전체를 오래된 순으로 담는다. timeline 1에는 없다.
+  새 timeline이 생길 때마다(승격, 백업에서의 복구 분기) 데이터 디렉토리(FileKey::History)에 만들고, 그 뒤에 control 파일에 새 timeline을 기록한다.
+  archiver는 history 파일을 세그먼트보다 먼저 아카이브한다 (이미 있으면 r17처럼 내용 비교). 베이스 백업은 현재 timeline의 history 파일을 포함한다.
+- 새 timeline 번호: max(현재, 아카이브의 최대 timeline(세그먼트와 history), 로컬 history의 최대) + 1.
+- history를 따라 읽기: 세그먼트 번호마다 history에서 그 세그먼트 시작 이전에 시작한(분기 세그먼트를 포함하는) 가장 새로운 timeline의 파일을 읽는다 (PG XLogFileReadAnyTLI). 복구 reader, sender의 WAL 읽기, 체크포인트의 세그먼트 삭제가 같은 규칙을 쓴다.
+  분기 세그먼트는 새 timeline 쪽 파일이 분기 LSN까지 옛 내용을 복사해 갖고 있다.
+- 복구 목표 timeline: `tidemark restore --target-timeline N|latest`(기본 latest, PG 12+와 같음). latest는 아카이브(와 로컬)의 history 중 백업의 timeline을 조상으로 갖고 그 timeline을 떠난 분기점이 백업의 체크포인트 뒤인 가장 새로운 timeline이다. 지정한 timeline이 그렇지 않으면 오류. 대기 사본도 기동 시 latest를 따른다.
+- 승격: `tidemark promote -D <dir>`가 데이터 디렉토리에 `promote` 파일을 만들고, control 파일이 대기 사본이 아니게 될 때까지 최대 60초 기다린 뒤 새 timeline을 출력한다 (pg_ctl promote -w). 대기 사본은 100ms마다 그 파일을 확인한다.
+  근거: pid 파일이 없어 신호를 보낼 대상이 없다. 파일은 PG의 promote 신호 파일과 같은 역할이다. 원격 승격 명령은 18단계(witness, r16 인증)에서.
+- 승격 절차(같은 프로세스): 수신기 정지 → 로컬에 flush된 WAL 끝까지 재생 → restartpoint → control 파일의 복구 요청을 Standby에서 End(아카이브 경로 유지)로 한 번에 바꿈 → promote 파일 삭제 → 대기 사본 리스너 닫기 → 일반 기동 경로(아카이브 복구가 새 timeline, history, 종료 체크포인트로 요청 삭제) → 클라이언트 포트, sender, archiver(설정대로).
+  근거: 기존 아카이브 복구를 그대로 써서 새 코드가 적고, 중간에 크래시해도 재기동이 End 요청으로 승격을 마친다. 대기 사본에서 무시하던 archive_mode, max_wal_senders는 승격 뒤 적용된다.
+- 새 timeline을 따라가는 대기 사본: sender는 Start의 timeline이 자기 history에 있고 시작 LSN이 그 timeline을 떠난 분기점 이하이면 받아들이고, WAL 전에 History{timeline, 내용} 메시지를 보낸다. 아니면 Error("requested starting point X on timeline N is not in this server's history" 등 PG 문구).
+  대기 사본은 History를 받으면 수신기와 재생을 멈추고, history 파일을 쓰고, 로컬 WAL 끝까지를 새 timeline 세그먼트로 복사하고, control 파일의 timeline을 바꾼 뒤 같은 프로세스에서 대기 사본을 다시 기동한다.
+  근거: 실행 중인 Wal의 timeline을 바꾸는 것보다 단순하다. 분기점을 넘은(갈라진) 대기 사본은 pg_rewind가 없으므로 새 베이스 백업으로 다시 만든다.
+- 옛 운영 노드를 대기 사본으로: `tidemark make-standby -D <dir> [--archive <dir>]`는 정상 종료된 클러스터에만 복구 요청 Standby를 기록한다 (PG에서 standby.signal을 만드는 것). 계획된 전환(운영 노드 정상 종료 → 대기 사본 승격)에서는 sender가 종료 시 대기 사본의 flush를 기다리므로 옛 운영 노드의 WAL 끝이 분기점과 같아 위 규칙으로 따라붙는다.
+- 범위 밖: 실행 중 primary_address 변경(재시작), pg_rewind, 자동 전환과 fencing(18단계).
 
 [WAL 아카이브] (r16)
 - 내장 archiver 스레드가 다 쓴 세그먼트(flush 위치가 세그먼트 끝을 지난 것)를 archive_dir에 같은 이름으로 복사한다: 임시 파일에 쓰고 fsync → rename → 디렉토리 fsync. 이미 같은 이름의 파일이 있으면 내용을 비교해 같으면 건너뛰고, 다르면 덮어쓰지 않고 오류(WARNING 로그, 같은 오류는 한 번만)로 남긴다. 그 세그먼트부터는 아카이브되지 않은 것으로 보아 로컬에 보존한다 (r17).
@@ -546,9 +567,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 목표: lsn은 그 위치 이전에 시작한 레코드까지, xid는 그 트랜잭션의 커밋/abort 레코드까지, 시각은 커밋 시각이 목표를 넘는 첫 커밋/abort 레코드 직전까지, 목표 없음은 읽을 수 있는 WAL 끝까지 재생한다 (PG recovery_target_inclusive=on). 목표에 닿지 못하고 WAL이 끝나면 오류(승격하지 않음).
 - 백업 끝 LSN 전에 멈추면 일관된 상태가 아니므로 오류. 백업 끝은 control 파일에 있어 아카이브 없이 백업 디렉토리로 바로 기동해도 확인한다.
 - 이 값은 PG의 minRecoveryPoint 역할도 한다: 아카이브 복구 중 페이지를 디스크에 쓰거나 파일을 지우기 직전에 재생 위치까지 올려 control 파일에 기록한다. 목표 미도달 등으로 실패한 복구 뒤 더 이른 목표로 재시도하면 오류가 난다 (데이터 파일이 이미 앞서 있으므로). 목표 검사는 재생한 페이지를 모두 쓰기 전에 한다.
-- 백업에서의 복구가 끝나면 항상 새 timeline으로 갈라진다: max(현재, 아카이브에 있는 최대 timeline) + 1. 멈춘 위치가 든 세그먼트는 멈춘 위치까지 복사해 새 timeline 세그먼트를 만들고 이어 쓴다. 이전 timeline의 로컬 세그먼트는 지운다.
+- 백업에서의 복구가 끝나면 항상 새 timeline으로 갈라진다: max(현재, 아카이브에 있는 최대 timeline) + 1. 멈춘 위치가 든 세그먼트는 멈춘 위치까지 복사해 새 timeline 세그먼트를 만들고 이어 쓴다. 이전 timeline의 로컬 세그먼트는 분기 세그먼트부터 지운다(r22; 그 앞은 체크포인트가 지운다). 새 timeline의 history 파일을 만든다(r22).
   근거: 원본 서버와 복원본이 같은 아카이브에 같은 이름의 세그먼트를 쓰지 않게 한다.
-- 한계: timeline history 파일이 없어 복구는 백업의 timeline만 따라간다 (timeline이 바뀐 뒤의 시점으로 가려면 그 뒤에 뜬 백업이 필요). history는 16단계(전환 + timeline)에서 추가한다.
 
 [향후 연구 과제 - 지금 구현하지 않음]
 - Oracle RAC 방식 Active-Active. 다만 이를 막지 않도록 1단계부터 다음을 지킨다:
