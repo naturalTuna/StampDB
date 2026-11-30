@@ -257,6 +257,12 @@ pub fn copy_cluster(engine: &Engine, target: Arc<dyn StorageBackend>) -> Result<
         target.sync(key)?;
     }
 
+    // The timeline's history, so that recovery can follow it (DESIGN r22).
+    let history = crate::wal::timeline::read(source.as_ref(), cfg.timeline)?;
+    if !history.ancestors().is_empty() {
+        crate::wal::timeline::write(target.as_ref(), &FixedFence(fence), &history)?;
+    }
+
     control.backup_end = end;
     control.recovery = None;
     ControlFile::create(target.clone(), Arc::new(FixedFence(fence)), &control)?;
@@ -421,6 +427,11 @@ mod tests {
         let ri = r.recovery_info().unwrap();
         assert!(ri.stop >= info.end);
         assert_eq!(ri.timeline, 2);
+        // A backup of the restored cluster carries its timeline's history.
+        let again = Arc::new(MemBackend::default());
+        copy_cluster(&r, again.clone()).unwrap();
+        let h = crate::wal::timeline::read(again.as_ref(), 2).unwrap();
+        assert_eq!(h.switch_point(1), Some(ri.stop));
         // The restored cluster keeps working after a restart.
         insert(&r, -1);
         r.shutdown().unwrap();

@@ -324,8 +324,25 @@ impl Engine {
                 })?,
                 None => None,
             };
-            let timeline = data.timeline.max(archived.unwrap_or(0)) + 1;
+            let local = super::timeline::max_local_timeline(backend.as_ref())?;
+            let timeline = data
+                .timeline
+                .max(archived.unwrap_or(0))
+                .max(local.unwrap_or(0))
+                + 1;
+            let parent = super::timeline::load(
+                backend.as_ref(),
+                fence.as_ref(),
+                archive.as_ref(),
+                data.timeline,
+            )?;
             fork_timeline(backend.as_ref(), fence.as_ref(), cfg, timeline, end)?;
+            // Before the control file names the new timeline.
+            super::timeline::write(
+                backend.as_ref(),
+                fence.as_ref(),
+                &parent.child(timeline, end, &switch_reason(target)),
+            )?;
             cfg.timeline = timeline;
             data.timeline = timeline;
             data.backup_end = Lsn::INVALID;
@@ -642,6 +659,21 @@ fn stops_before(target: Option<RecoveryTarget>, start: Lsn, rec: &Record) -> boo
             crate::txn::clog::outcome_time(rec).is_some_and(|time| time > t)
         }
         _ => false,
+    }
+}
+
+/// The reason recorded in the history file for a recovery that stopped
+/// at `target` (PostgreSQL's wording where it has one).
+fn switch_reason(target: Option<RecoveryTarget>) -> String {
+    match target {
+        None | Some(RecoveryTarget::End | RecoveryTarget::Standby) => {
+            "no recovery target specified".to_owned()
+        }
+        Some(RecoveryTarget::Lsn(l)) => format!("before {l}"),
+        Some(RecoveryTarget::Xid(x)) => format!("after transaction {}", x.0),
+        Some(RecoveryTarget::Time(t)) => {
+            format!("before {}", crate::sql::datum::format_timestamp(t))
+        }
     }
 }
 
@@ -1180,6 +1212,11 @@ mod tests {
                 .iter()
                 .all(|k| !matches!(k, FileKey::Wal { timeline: 1, .. })),
             "old timeline removed"
+        );
+        let h = crate::wal::timeline::read(mem.as_ref(), 2).unwrap();
+        assert_eq!(
+            h,
+            crate::wal::TimelineHistory::root(1).child(2, mid, &format!("before {mid}"))
         );
         // The new timeline continues the history after a crash.
         load(&e, 500..520);

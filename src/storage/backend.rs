@@ -61,6 +61,8 @@ pub enum FileKey {
         timeline: u32,
         segno: u64,
     },
+    /// The history file of a timeline (DESIGN r22), next to the WAL.
+    History(u32),
     /// The control file.
     Control,
 }
@@ -72,6 +74,7 @@ impl fmt::Display for FileKey {
             FileKey::Wal { timeline, segno } => {
                 write!(f, "WAL segment {}", FileKey::wal_name(*timeline, *segno))
             }
+            FileKey::History(tl) => write!(f, "history file {}", FileKey::history_name(*tl)),
             FileKey::Control => f.write_str("control file"),
         }
     }
@@ -114,6 +117,21 @@ impl FileKey {
     /// segment number, upper-case hex), as used in the archive too.
     pub fn wal_name(timeline: u32, segno: u64) -> String {
         format!("{timeline:08X}{segno:016X}")
+    }
+
+    /// The timeline history file name `TTTTTTTT.history`, as in the
+    /// archive and PostgreSQL.
+    pub fn history_name(timeline: u32) -> String {
+        format!("{timeline:08X}.history")
+    }
+
+    /// Parses a timeline history file name.
+    pub fn parse_history_name(name: &str) -> Option<u32> {
+        let tl = name.strip_suffix(".history")?;
+        if tl.len() != 8 || !tl.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(tl, 16).ok()
     }
 
     /// Parses a WAL segment file name.
@@ -191,6 +209,11 @@ mod tests {
         assert_eq!(FileKey::parse_wal_name(&n), Some((2, 0x1F)));
         assert_eq!(FileKey::parse_wal_name("0000000200000000000001F"), None);
         assert_eq!(FileKey::parse_wal_name("00000002000000000000001G"), None);
+        let h = FileKey::history_name(0x1A);
+        assert_eq!(h, "0000001A.history");
+        assert_eq!(FileKey::parse_history_name(&h), Some(0x1A));
+        assert_eq!(FileKey::parse_history_name("0000001A.histor"), None);
+        assert_eq!(FileKey::parse_history_name("1A.history"), None);
     }
 
     #[test]

@@ -10,6 +10,9 @@
 //! at the first segment not yet archived, so a failing segment and the
 //! ones after it stay local.
 //!
+//! Timeline history files (DESIGN r22) are archived before any segment,
+//! with the same comparison.
+//!
 //! PostgreSQL runs archive_command for each segment marked `.ready`; here
 //! the copy is built in (no shell command).
 
@@ -90,6 +93,7 @@ impl Drop for Archiver {
 fn run(engine: &Engine, archive: &ArchiveDir, signal: &Signal, timeout: Duration) {
     let mut since = Instant::now();
     let mut done = 0;
+    let mut histories_done = false;
     let mut last_error = None;
     loop {
         let stopping = {
@@ -113,7 +117,15 @@ fn run(engine: &Engine, archive: &ArchiveDir, signal: &Signal, timeout: Duration
                 &format!("archiver: segment switch failed: {e}"),
             );
         }
-        match archive_pass(engine, archive, done) {
+        let pass = if histories_done {
+            archive_pass(engine, archive, done)
+        } else {
+            archive_histories(engine, archive).and_then(|()| {
+                histories_done = true;
+                archive_pass(engine, archive, done)
+            })
+        };
+        match pass {
             Ok(upto) => {
                 if upto > done {
                     done = upto;
@@ -134,6 +146,34 @@ fn run(engine: &Engine, archive: &ArchiveDir, signal: &Signal, timeout: Duration
             return;
         }
     }
+}
+
+/// Archives the local timeline history files the archive lacks and
+/// checks that the ones it has are the same.
+pub fn archive_histories(engine: &Engine, archive: &ArchiveDir) -> io::Result<()> {
+    let backend = engine.backend();
+    for key in backend.list().map_err(io::Error::other)? {
+        let FileKey::History(tl) = key else {
+            continue;
+        };
+        let text = crate::wal::timeline::read(backend.as_ref(), tl)
+            .map_err(io::Error::other)?
+            .to_text();
+        match archive.get_history(tl)? {
+            None => archive.put_history(tl, &text)?,
+            Some(a) if a == text => {}
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "could not archive {}: the archive has a different file with this name",
+                        FileKey::history_name(tl)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Archives every complete local segment from `from` on that the archive
@@ -296,6 +336,23 @@ mod tests {
         .unwrap();
         archive.put(1, 1, &local).unwrap();
         assert_eq!(archive_pass(&e, &archive, 0).unwrap(), 3);
+    }
+
+    #[test]
+    fn history_files_are_archived_and_compared() {
+        use crate::wal::TimelineHistory;
+        let t = tempfile::tempdir().unwrap();
+        let archive = ArchiveDir::open(t.path()).unwrap();
+        let (mem, e) = engine();
+        let h = TimelineHistory::root(1).child(2, Lsn(0x100), "test");
+        crate::wal::timeline::write(mem.as_ref(), &FixedFence(FENCE), &h).unwrap();
+        archive_histories(&e, &archive).unwrap();
+        assert_eq!(archive.get_history(2).unwrap(), Some(h.to_text()));
+        // Again: the same file is fine.
+        archive_histories(&e, &archive).unwrap();
+        archive.put_history(2, "1\t0/200\tother\n").unwrap();
+        let err = archive_histories(&e, &archive).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
 
     #[test]

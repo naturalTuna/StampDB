@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-11-30 (2단계 15번 완료)
+마지막 갱신: 2026-11-30 (2단계 16번 진행 중)
 
 ## 진행률
 
@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 15개 (약 68%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 2개 (40%) |
-| 작업량 가중 추정 (전체) | 약 58% |
+| 작업량 가중 추정 (전체) | 약 59% (16번 약 15% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(전환·timeline, sync, fencing)와 3단계(공유 스토리지 다중 reader).
 
@@ -58,12 +58,21 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 368개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 372개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
-## 다음: 2단계 16번 (수동 전환 + timeline)
+## 진행 중: 2단계 16번 (수동 전환 + timeline) — 약 15%
 
-15번 결정은 DESIGN.md r19, r20, r21 (ha_and_backup_design [WAL 스트리밍 복제]). 대기 사본 구성은 docs/SETUP.md.
-16번에서 다룰 것으로 넘어온 항목: 승격(복구 요청 Standby 지우기와 새 timeline), timeline history 파일, timeline이 다른 대기 사본의 Start(r19), 복원 클러스터의 timeline 추적.
+결정은 DESIGN.md r22 (ha_and_backup_design [전환과 timeline]). 15번 결정은 r19~r21, 대기 사본 구성은 docs/SETUP.md.
+
+완료한 단위:
+- (이 커밋) wal: timeline history 파일(timeline.rs — PG 형식, FileKey::History, 읽기/쓰기/아카이브에서 가져오기, 세그먼트·LSN의 timeline 찾기), 백업에서의 복구 분기 시 history 작성(새 timeline 번호에 로컬 history 포함), archiver가 세그먼트보다 먼저 history 아카이브(내용 비교), 베이스 백업에 현재 timeline의 history 포함
+
+남은 단위:
+2. history를 따르는 읽기(복구 reader, sender의 read_flushed, 세그먼트 삭제), 분기 시 옛 timeline은 분기 세그먼트부터만 삭제, `restore --target-timeline N|latest`(기본 latest), 대기 사본도 latest
+3. `tidemark promote`(promote 파일, 프로세스 안에서 운영 노드로)
+4. sender/receiver의 timeline 전환(History 메시지, 분기점 검사, 대기 사본 재기동)
+5. `tidemark make-standby`
+6. 통합 테스트(계획 전환, kill -9 후 승격, timeline을 넘는 PITR)와 문서(SETUP.md, 이 문서)
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 

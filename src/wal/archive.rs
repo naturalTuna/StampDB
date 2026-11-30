@@ -1,5 +1,6 @@
 //! The WAL archive (DESIGN r16): a directory of complete segment files,
-//! named as in the data directory (`TTTTTTTTSSSSSSSSSSSSSSSS`).
+//! named as in the data directory (`TTTTTTTTSSSSSSSSSSSSSSSS`), and
+//! timeline history files (`TTTTTTTT.history`, r22).
 //!
 //! It is a plain directory accessed with buffered I/O, separate from the
 //! [`StorageBackend`](crate::storage::backend::StorageBackend) of the data
@@ -46,14 +47,31 @@ impl ArchiveDir {
 
     /// Stores a segment durably (replacing an existing file).
     pub fn put(&self, timeline: u32, segno: u64, data: &[u8]) -> io::Result<()> {
-        let name = FileKey::wal_name(timeline, segno);
+        self.put_file(&FileKey::wal_name(timeline, segno), data)
+    }
+
+    /// Stores the history file of `timeline` durably.
+    pub fn put_history(&self, timeline: u32, text: &str) -> io::Result<()> {
+        self.put_file(&FileKey::history_name(timeline), text.as_bytes())
+    }
+
+    /// The history file of `timeline`, if the archive has it.
+    pub fn get_history(&self, timeline: u32) -> io::Result<Option<String>> {
+        match fs::read_to_string(self.dir.join(FileKey::history_name(timeline))) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn put_file(&self, name: &str, data: &[u8]) -> io::Result<()> {
         let tmp = self.dir.join(format!(".{name}.tmp"));
         {
             let mut f = File::create(&tmp)?;
             f.write_all(data)?;
             f.sync_all()?;
         }
-        fs::rename(&tmp, self.dir.join(&name))?;
+        fs::rename(&tmp, self.dir.join(name))?;
         File::open(&self.dir)?.sync_all()
     }
 
@@ -67,14 +85,19 @@ impl ArchiveDir {
         Ok(true)
     }
 
-    /// The highest timeline of any segment in the archive.
+    /// The highest timeline of any segment or history file in the
+    /// archive.
     pub fn max_timeline(&self) -> io::Result<Option<u32>> {
         let mut max = None;
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
-            if let Some((tl, _)) = entry.file_name().to_str().and_then(FileKey::parse_wal_name) {
-                max = max.max(Some(tl));
-            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let tl = FileKey::parse_wal_name(&name)
+                .map(|(tl, _)| tl)
+                .or_else(|| FileKey::parse_history_name(&name));
+            max = max.max(tl);
         }
         Ok(max)
     }
@@ -100,7 +123,11 @@ mod tests {
         assert_eq!(buf, seg);
         assert!(!a.get(1, 5, &mut buf).unwrap());
         assert_eq!(a.max_timeline().unwrap(), Some(2));
+        assert_eq!(a.get_history(3).unwrap(), None);
+        a.put_history(3, "2\t0/10\tx\n").unwrap();
+        assert_eq!(a.get_history(3).unwrap().as_deref(), Some("2\t0/10\tx\n"));
+        assert_eq!(a.max_timeline().unwrap(), Some(3));
         // No temporary files are left behind.
-        assert_eq!(fs::read_dir(a.path()).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(a.path()).unwrap().count(), 3);
     }
 }

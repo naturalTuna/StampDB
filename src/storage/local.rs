@@ -84,6 +84,7 @@ impl LocalDirBackend {
             FileKey::Wal { timeline, segno } => {
                 self.wal_dir.join(FileKey::wal_name(timeline, segno))
             }
+            FileKey::History(tl) => self.wal_dir.join(FileKey::history_name(tl)),
             FileKey::Control => self.root.join(CONTROL_FILE),
         }
     }
@@ -91,7 +92,7 @@ impl LocalDirBackend {
     fn parent_dir(&self, file: FileKey) -> &Path {
         match file {
             FileKey::Relation(_) => &self.rel_dir,
-            FileKey::Wal { .. } => &self.wal_dir,
+            FileKey::Wal { .. } | FileKey::History(_) => &self.wal_dir,
             FileKey::Control => &self.root,
         }
     }
@@ -195,6 +196,7 @@ impl StorageBackend for LocalDirBackend {
                 let key = if is_wal {
                     FileKey::parse_wal_name(&name)
                         .map(|(timeline, segno)| FileKey::Wal { timeline, segno })
+                        .or_else(|| FileKey::parse_history_name(&name).map(FileKey::History))
                 } else {
                     name.parse::<u32>()
                         .ok()

@@ -7,6 +7,7 @@ pub mod log;
 pub mod record;
 pub mod recovery;
 pub mod standby;
+pub mod timeline;
 
 use crate::storage::StorageError;
 
@@ -16,6 +17,7 @@ pub use control::{ControlData, ControlFile, DbState};
 pub use log::{Wal, WalConfig, WalReader};
 pub use recovery::{Engine, RecoveryError, RecoveryInfo, StartOptions, initdb};
 pub use standby::Standby;
+pub use timeline::TimelineHistory;
 
 /// Errors from WAL operations that are not fatal.
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +33,9 @@ pub enum WalError {
 
     #[error("no valid control file block")]
     ControlCorrupt,
+
+    #[error("history file of timeline {timeline}: {reason}")]
+    BadHistory { timeline: u32, reason: String },
 
     #[error("received WAL at {got} does not continue the local WAL ending at {expected}")]
     NotContiguous {
