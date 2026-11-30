@@ -29,6 +29,12 @@ pub enum WalError {
 
     #[error("no valid control file block")]
     ControlCorrupt,
+
+    #[error("received WAL at {got} does not continue the local WAL ending at {expected}")]
+    NotContiguous {
+        expected: crate::storage::page::Lsn,
+        got: crate::storage::page::Lsn,
+    },
 }
 
 /// Result alias for this module.

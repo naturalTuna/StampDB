@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use super::record::{self, BlockRef, Decoded, HEADER_SIZE, Record, RmgrId};
 use super::{Result, WalError, fatal, is_not_found};
@@ -121,10 +121,13 @@ struct FlushState {
     /// Segments at or above this number are kept even if a checkpoint no
     /// longer needs them: not archived yet (set by the archiver).
     floor: u64,
-    /// Like `floor`, for a base backup copying segments (independent of
-    /// the archiver's floor).
-    hold: u64,
+    /// Like `floor`, per holder: a base backup copying segments
+    /// ([`BACKUP_HOLD`]) or a standby streaming them (its sender id).
+    holds: std::collections::BTreeMap<u64, u64>,
 }
+
+/// Holder id of a base backup in [`Wal::hold`]; WAL senders use others.
+pub const BACKUP_HOLD: u64 = 0;
 
 /// The write side of the WAL.
 #[derive(Debug)]
@@ -134,6 +137,8 @@ pub struct Wal {
     cfg: WalConfig,
     insert: Mutex<InsertState>,
     flush: Mutex<FlushState>,
+    /// Signalled whenever `flushed` advances (WAL senders wait on it).
+    flushed_cv: Condvar,
 }
 
 impl Wal {
@@ -196,6 +201,29 @@ impl Wal {
         ))
     }
 
+    /// A log with nothing in it yet, to be filled by [`Wal::append_raw`]
+    /// from the start (tests).
+    #[cfg(test)]
+    fn open_at_empty(
+        backend: Arc<dyn StorageBackend>,
+        fence: Arc<dyn FenceSource>,
+        cfg: WalConfig,
+    ) -> Self {
+        Self::with_state(
+            backend,
+            fence,
+            cfg,
+            InsertState {
+                next: Lsn(0),
+                prev: Lsn::INVALID,
+                redo: FIRST_LSN,
+                buf_start: 0,
+                buf: Vec::new(),
+            },
+            Lsn(0),
+        )
+    }
+
     fn with_state(
         backend: Arc<dyn StorageBackend>,
         fence: Arc<dyn FenceSource>,
@@ -213,8 +241,9 @@ impl Wal {
                 created_upto: 0,
                 removed_upto: 0,
                 floor: u64::MAX,
-                hold: u64::MAX,
+                holds: std::collections::BTreeMap::new(),
             }),
+            flushed_cv: Condvar::new(),
         }
     }
 
@@ -318,6 +347,7 @@ impl Wal {
         }
         self.write_durably(&mut f, start, &bytes);
         f.flushed = Lsn(end);
+        self.flushed_cv.notify_all();
 
         // Drop fully written blocks; the partial last block stays buffered.
         let keep_from = end - end % BLOCK;
@@ -361,6 +391,7 @@ impl Wal {
         g.next = boundary;
         g.buf_start = boundary.0;
         f.flushed = boundary;
+        self.flushed_cv.notify_all();
         Ok(Some(end))
     }
 
@@ -374,7 +405,8 @@ impl Wal {
     /// recorded in the control file). Returns how many files were removed.
     pub fn remove_segments_before(&self, redo: Lsn) -> Result<usize> {
         let mut f = self.flush.lock();
-        let keep_from = (redo.0 / self.cfg.segment_size).min(f.floor).min(f.hold);
+        let held = f.holds.values().copied().min().unwrap_or(u64::MAX);
+        let keep_from = (redo.0 / self.cfg.segment_size).min(f.floor).min(held);
         let mut removed = 0;
         while f.removed_upto < keep_from {
             let key = self.cfg.key(f.removed_upto);
@@ -397,7 +429,74 @@ impl Wal {
     /// Keeps segments `segno` and later for a base backup, on top of the
     /// floor (`u64::MAX`: release). Returns the previous hold.
     pub fn set_hold(&self, segno: u64) -> u64 {
-        std::mem::replace(&mut self.flush.lock().hold, segno)
+        let prev = self.hold(BACKUP_HOLD, (segno != u64::MAX).then_some(segno));
+        prev.unwrap_or(u64::MAX)
+    }
+
+    /// Keeps segments `segno` and later for `holder` (`None`: release).
+    /// Returns the holder's previous segment.
+    pub fn hold(&self, holder: u64, segno: Option<u64>) -> Option<u64> {
+        let mut f = self.flush.lock();
+        match segno {
+            Some(s) => f.holds.insert(holder, s),
+            None => f.holds.remove(&holder),
+        }
+    }
+
+    /// Waits until the flushed position passes `after` or `timeout`
+    /// elapses; returns the flushed position.
+    pub fn wait_flushed(&self, after: Lsn, timeout: std::time::Duration) -> Lsn {
+        let mut f = self.flush.lock();
+        if f.flushed <= after {
+            self.flushed_cv.wait_for(&mut f, timeout);
+        }
+        f.flushed
+    }
+
+    /// Up to `max` flushed bytes from `from`, not crossing a segment end
+    /// (empty if nothing is flushed past `from`). `None` if the segment
+    /// was removed. For WAL senders: the bytes are the WAL as stored.
+    pub fn read_flushed(&self, from: Lsn, max: usize) -> Result<Option<Vec<u8>>> {
+        let seg = self.cfg.segment_size;
+        let (flushed, removed_upto) = {
+            let f = self.flush.lock();
+            (f.flushed, f.removed_upto)
+        };
+        let segno = from.0 / seg;
+        if segno < removed_upto {
+            return Ok(None);
+        }
+        let upto = flushed.0.min(from.0 + max as u64).min((segno + 1) * seg);
+        if upto <= from.0 {
+            return Ok(Some(Vec::new()));
+        }
+        let off = from.0 % seg;
+        let first = off - off % BLOCK;
+        let last = (upto - segno * seg).next_multiple_of(BLOCK);
+        let mut buf = AlignedBuf::new((last - first) as usize)?;
+        match self.backend.read_at(self.cfg.key(segno), first, &mut buf) {
+            Ok(()) => {}
+            Err(e) if is_not_found(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let skip = (off - first) as usize;
+        Ok(Some(buf[skip..skip + (upto - from.0) as usize].to_vec()))
+    }
+
+    /// Appends WAL received from a primary (a standby's log is a byte copy
+    /// of the primary's). `start` must be where the local WAL ends; the
+    /// bytes become durable with [`Wal::flush_all`].
+    pub fn append_raw(&self, start: Lsn, bytes: &[u8]) -> Result<()> {
+        let mut g = self.insert.lock();
+        if start != g.next {
+            return Err(WalError::NotContiguous {
+                expected: g.next,
+                got: start,
+            });
+        }
+        g.buf.extend_from_slice(bytes);
+        g.next = Lsn(g.next.0 + bytes.len() as u64);
+        Ok(())
     }
 
     /// Flushes everything inserted so far.
@@ -551,6 +650,32 @@ impl WalReader {
     /// Start of the last record returned.
     pub fn last_start(&self) -> Lsn {
         self.prev
+    }
+
+    /// After `next_record` returned `None` on a log that is still growing
+    /// (a standby receiving WAL): re-reads the cached segment from the
+    /// block holding the next record up to `upto`, so the next call sees
+    /// the new bytes.
+    pub fn refresh(&mut self, upto: Lsn) -> Result<()> {
+        let seg = self.cfg.segment_size;
+        let segno = self.next.0 / seg;
+        let Some((cached, buf)) = &mut self.cache else {
+            return Ok(());
+        };
+        if *cached != segno {
+            self.cache = None;
+            return Ok(());
+        }
+        let off = self.next.0 % seg;
+        let first = (off - off % BLOCK) as usize;
+        let last = (upto.0.saturating_sub(segno * seg))
+            .min(seg)
+            .next_multiple_of(BLOCK) as usize;
+        if last > first {
+            self.backend
+                .read_at(self.cfg.key(segno), first as u64, &mut buf[first..last])?;
+        }
+        Ok(())
     }
 
     /// Archive recovery: copies segment `segno` from the archive into the
@@ -861,6 +986,74 @@ mod tests {
         wal2.insert(&rec(4, 10)).unwrap();
         wal2.flush_all();
         assert_eq!(read_all(&mem).0.len(), 6);
+    }
+
+    #[test]
+    fn raw_bytes_copy_a_log_and_a_reader_follows_it() {
+        // A primary's log, copied byte for byte into a standby's log in
+        // pieces that split records and blocks.
+        let pmem = Arc::new(MemBackend::default());
+        let primary = Wal::create(pmem.clone(), fence(), cfg()).unwrap();
+        let smem = Arc::new(MemBackend::default());
+        let standby = Wal::open_at_empty(smem.clone(), fence(), cfg());
+        let mut rd = WalReader::new(smem.clone(), cfg(), FIRST_LSN, Some(Lsn::INVALID)).unwrap();
+        let mut sent = Lsn(0);
+        let mut seen = Vec::new();
+        for round in 0..6u8 {
+            for i in 0..5u8 {
+                primary
+                    .insert(&rec(round * 10 + i, 700 + 300 * usize::from(i)))
+                    .unwrap();
+            }
+            if round == 3 {
+                primary.switch_segment().unwrap();
+            }
+            primary.flush_all();
+            let flushed = primary.wait_flushed(Lsn(0), std::time::Duration::ZERO);
+            while sent < flushed {
+                let chunk = primary.read_flushed(sent, 3000).unwrap().unwrap();
+                assert!(!chunk.is_empty());
+                standby.append_raw(sent, &chunk).unwrap();
+                standby.flush_all();
+                sent = Lsn(sent.0 + chunk.len() as u64);
+            }
+            rd.refresh(standby.flushed_lsn()).unwrap();
+            while let Some((_, _, d)) = rd.next_record().unwrap() {
+                seen.push(d.record.info);
+            }
+        }
+        let expected: Vec<u8> = read_all(&pmem).0.into_iter().map(|(_, r)| r.info).collect();
+        assert_eq!(seen, expected);
+        assert_eq!(seen.len(), 31, "30 records and the switch");
+        assert!(matches!(
+            standby.append_raw(Lsn(sent.0 + 1), &[0]),
+            Err(WalError::NotContiguous { .. })
+        ));
+        // Removed segments are reported as such.
+        primary.remove_segments_before(Lsn(2 * SEG)).unwrap();
+        assert!(
+            primary
+                .read_flushed(Lsn(FIRST_LSN.0), 10)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn holds_are_per_holder() {
+        let mem = Arc::new(MemBackend::default());
+        let wal = Wal::create(mem.clone(), fence(), cfg()).unwrap();
+        for i in 0..4u8 {
+            wal.insert(&rec(i, 100)).unwrap();
+            wal.switch_segment().unwrap();
+        }
+        wal.hold(7, Some(1));
+        wal.set_hold(2);
+        assert_eq!(wal.remove_segments_before(Lsn(3 * SEG)).unwrap(), 1);
+        assert_eq!(wal.hold(7, None), Some(1));
+        assert_eq!(wal.remove_segments_before(Lsn(3 * SEG)).unwrap(), 1);
+        wal.set_hold(u64::MAX);
+        assert_eq!(wal.remove_segments_before(Lsn(3 * SEG)).unwrap(), 1);
     }
 
     #[test]
