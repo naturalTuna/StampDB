@@ -118,6 +118,53 @@ SELECT pg_switch_wal();                          -- 현재 세그먼트를 끝�
 - 대상 디렉터리는 없거나 비어 있어야 한다. 목표에 닿지 못하거나 백업 끝보다 앞에서 멈추면 실패한다. 이때 복구 요청이 control 파일에 남아 `tidemark server`도 같은 오류로 기동을 거부한다. 다른 목표로 하려면 새 디렉터리에 다시 복원한다.
 - 한계: timeline history 파일이 없어 백업의 timeline만 따라간다 (16단계). 원본 서버와 같은 아카이브를 쓰려면 복원 시 `--archive`를 주어 timeline이 겹치지 않게 한다.
 
+## 대기 사본 (스트리밍 복제, async; DESIGN r19, r20, r21)
+
+공유 비밀 파일을 두 노드에 같은 내용으로 둔다 (16바이트 이상, 권한 0600; 그룹/기타 권한이 있으면 기동 거부).
+
+```sh
+head -c 32 /dev/urandom | base64 > /etc/tidemark/repl.secret && chmod 600 /etc/tidemark/repl.secret
+```
+
+운영 노드 `tidemark.conf`:
+
+```
+max_wal_senders = 2                         # 0이면 복제 끔 (기본)
+replication_port = 5433                     # 주소는 listen_addresses
+replication_secret_file = '/etc/tidemark/repl.secret'
+allowed_standbys = '10.0.0.12'              # loopback은 항상 허용, 그 밖은 IP/CIDR 목록
+wal_sender_timeout = 60s
+backup_directory = '/backup/base'
+```
+
+대기 사본 만들기 (운영 노드의 베이스 백업에서):
+
+```sh
+psql -h primary -c "SELECT * FROM tidemark_base_backup('sb1')"
+./target/release/tidemark restore -B /backup/base/sb1 -D ~/standby --standby [--archive /backup/arch]
+```
+
+대기 사본 `tidemark.conf` (백업에서 복사된 운영 노드 설정을 고친다):
+
+```
+primary_address = 'primary:5433'            # 운영 노드의 복제 포트
+replication_secret_file = '/etc/tidemark/repl.secret'
+cluster_name = 's1'                         # 운영 노드의 pg_stat_replication.application_name
+wal_receiver_timeout = 60s
+wal_retrieve_retry_interval = 5s
+checkpoint_timeout = 5min                   # restartpoint 간격
+```
+
+```sh
+./target/release/tidemark server -D ~/standby -c port=55434
+```
+
+- 기동 로그에 `consistent recovery state reached`가 나오면 백업 끝까지 재생한 것이다. 클라이언트 접속은 FATAL 57P03 "Hot standby mode is disabled."로 거절한다 (pg_isready는 rejecting).
+- 운영 노드에서 상태 확인: `SELECT application_name, state, sent_lsn, flush_lsn, replay_lsn, pg_current_wal_lsn() FROM pg_stat_replication;` (LSN은 text).
+- 재시작해도 대기 사본으로 돌아온다 (control 파일의 복구 요청 Standby). 운영 노드가 재시작하면 수신기가 wal_retrieve_retry_interval마다 재접속한다.
+- 운영 노드는 연결된 대기 사본에 필요한 세그먼트만 보존한다 (슬롯 없음). 대기 사본이 오래 끊겨 `requested WAL segment ... has already been removed`가 로그에 남으면, `--archive`로 만든 대기 사본은 재시작해 아카이브에서 따라잡게 하고, 아니면 새 베이스 백업으로 다시 만든다.
+- 대기 사본에서 archive_mode와 max_wal_senders는 무시된다 (로그만). 승격(전환)은 16단계.
+
 ## Claude Code로 이어서 작업하기
 
 1. 저장소 루트에서 Claude Code를 실행한다. `CLAUDE.md`가 자동으로 읽힌다.

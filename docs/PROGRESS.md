@@ -1,17 +1,17 @@
 # 진행 상황
 
-마지막 갱신: 2026-11-30 (2단계 15번 진행 중)
+마지막 갱신: 2026-11-30 (2단계 15번 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
-| 전체 로드맵 22개 항목 중 완료 | 14개 (약 64%) |
+| 전체 로드맵 22개 항목 중 완료 | 15개 (약 68%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
-| 2단계(복제와 백업, 14~18번) 5개 중 완료 | 1개 (20%) |
-| 작업량 가중 추정 (전체) | 약 57% (15번 약 92% 반영) |
+| 2단계(복제와 백업, 14~18번) 5개 중 완료 | 2개 (40%) |
+| 작업량 가중 추정 (전체) | 약 58% |
 
-남은 큰 덩어리: 2단계 나머지(복제·전환·fencing)와 3단계(공유 스토리지 다중 reader).
+남은 큰 덩어리: 2단계 나머지(전환·timeline, sync, fencing)와 3단계(공유 스토리지 다중 reader).
 
 ## 완료한 단계
 
@@ -21,6 +21,7 @@
 | 1-2 | 버퍼 풀: 파티션 매핑, PinGuard/PageRef/PageMut, clock-sweep(PG give-up 규칙), 복사 후 체크섬 flush, FlushControl, extend/flush/drop | `e561e5a`..`ad98a09` |
 | 1-3 | Heap + 튜플: 데이터 타입과 varlena, 35B 튜플 헤더(64비트 xid, cmin/cmax 분리), null bitmap, heap insert/fetch/delete/update/scan, 기회적 hint bit | `b65d811`..`48e6358` |
 | 1-4 | B+Tree: memcomparable 키 + TID 접미사, Lehman-Yao(right-link, high key), split/루트 split, 90:10, 범위 스캔, 삭제, 동시성 테스트 | `6fb5b00`..`9a805ec` |
+| 2-15 | WAL 전송 + 대기 사본 재생(async): 세그먼트 hold와 WAL 바이트 읽기/이어 붙이기, 복제 프레임과 HMAC 상호 인증, WAL sender(주소 검사, max_wal_senders, keepalive/피드백, 연결 중 hold, timeout, 종료 시 남은 WAL), 운영 노드 복제 설정, WAL 수신기(재접속), 대기 사본 모드(control 복구 요청 Standby, 재생 스레드), restartpoint(next_oid/next_xid 포함), `restore --standby`와 대기 사본 기동(57P03 거절), pg_stat_replication, 두 프로세스 통합 테스트 | `0ca92cd`..(이 커밋) |
 | 2-14 | WAL 아카이브 + 백업 + PITR: 세그먼트 전환(SWITCH, pg_switch_wal), 커밋 시각 기록, control v2(백업 끝, 복구 요청), 아카이브 디렉터리와 archiver 스레드(내용 비교로 충돌 검출, r17), 아카이브 복구(목표 LSN/xid/시각/끝, 일관 지점, 새 timeline 분기), 서버 쪽 베이스 백업(tidemark_base_backup), `tidemark restore`, 이름 변경(mydb → Tidemark, r18), 바이너리 PITR 통합 테스트 | `0fc3c57`..(이 커밋) |
 | 1-13 | 서버: 설정(tidemark.conf, -c, 단위, 검증), pgwire 코덱만 쓰는 동기 프로토콜 루프(세션당 스레드, startup/SSL 거절/3.0 협상/trust, simple query, extended query 텍스트·바이너리·max_rows, Sync까지 오류 복구), allowed_clients·max_connections, SET/SHOW/RESET, version()/current_user 등, pg_stat_activity·pg_locks, 파라미터 리터럴 치환과 Describe, `tidemark initdb/server` 바이너리, SIGTERM 종료(57P01 + 체크포인트), 자체 stderr 로그, 통합 테스트(자체 클라이언트, 바이너리, 실제 psql) | `b83878a`..(이 커밋) |
 | 1-12 | 테이블 통계 + autovacuum: stats 모듈(메모리 카운터, 트랜잭션 종료 시 pgstat 규칙으로 반영, 시스템 테이블 포함), prune의 live/recently dead 집계, SQL VACUUM [테이블](25001, 테이블별 트랜잭션), autovacuum 스레드(50 + 0.2 × live 임계식, lock 즉시 실패 시 건너뜀, 삭제된 테이블 통계 정리), pg_stat_user_tables 가상 뷰, 동시 DML + 크래시 통합 테스트 | `ee55ba0`..`4206b10` |
@@ -32,7 +33,7 @@
 | 1-6 | 트랜잭션 + MVCC + lock manager: TxnId/ProcArray/스냅샷/trait, CLOG(버퍼 풀 relation)와 커밋·abort WAL, 가시성 판단(스냅샷 우선), PG 8모드 lock manager, deadlock 검출, lock_timeout, Transaction(RC/SI), heap MVCC DML(TM_Result, xid 대기, SI 직렬화 오류, 갱신 체인), 가시 스캔과 hint 일괄 설정, 격리 수준 시나리오 테스트 | `0ecc010`..(이 커밋) |
 | 1-5 | WAL + 복구: 레코드 형식, 세그먼트/control 파일, FPW, hint FPI, WAL-before-data, heap/btree physiological 로깅과 redo, INCOMPLETE_SPLIT 마무리, 복구, 체크포인트, pending sync, 체크포인트 스레드, bgwriter, 세그먼트 삭제, kill -9 테스트 | `1f9ca23`..`a9432b5` |
 
-DESIGN.md 변경 이력: r3(블록 크기 sysfs, CRC32C, sync 토큰) / r4(hint bit 설정 방식, cmin/cmax, 패딩 없음, NUMERIC·타입 OID) / r5(B+Tree 키·TID·NULL·split) / r6(WAL 방식, abort 정책, control 파일, 세그먼트, kill -9 테스트) / r7(CLOG, lock 모드, 행 대기, xid 발급 시점, 동기 커밋, SAVEPOINT 제외) / r8(vacuum horizon, ShareUpdateExclusive, 메모리 FSM, B+Tree 페이지 삭제 범위) / r9(트랜잭션 DDL) / r10(카탈로그 이름·캐시 없음·relname unique·부트스트랩 xid·pending deletes·OID·CREATE INDEX lock) / r11(SQL 범위, 규칙 기반 플래너, 메모리 내 처리, 타입 규칙과 NUMERIC 전 처리, 출력 형식, 세션 규칙, sqllogictest용 PG) / r12(sys_constraint, CHECK·DEFAULT 텍스트 저장, PK 구성, 10단계 범위) / r13(키 잠금, FK 검사 방식, CASCADE/SET NULL/SET DEFAULT를 open_questions에서 이동) / r14(테이블 통계, VACUUM 명령, autovacuum, pg_stat_user_tables, 플래너 통계 제외) / r15(서버 실행·설정, 프로토콜 범위, 접속 제어, 세션 설정, 통계 뷰, 종료, 로그) / r16(채널 인증 결정, 세그먼트 전환, 아카이브, 베이스 백업, 복원과 PITR, 커밋 시각) / r17(아카이브 세그먼트 내용 비교) / r18(이름 Tidemark).
+DESIGN.md 변경 이력: r3(블록 크기 sysfs, CRC32C, sync 토큰) / r4(hint bit 설정 방식, cmin/cmax, 패딩 없음, NUMERIC·타입 OID) / r5(B+Tree 키·TID·NULL·split) / r6(WAL 방식, abort 정책, control 파일, 세그먼트, kill -9 테스트) / r7(CLOG, lock 모드, 행 대기, xid 발급 시점, 동기 커밋, SAVEPOINT 제외) / r8(vacuum horizon, ShareUpdateExclusive, 메모리 FSM, B+Tree 페이지 삭제 범위) / r9(트랜잭션 DDL) / r10(카탈로그 이름·캐시 없음·relname unique·부트스트랩 xid·pending deletes·OID·CREATE INDEX lock) / r11(SQL 범위, 규칙 기반 플래너, 메모리 내 처리, 타입 규칙과 NUMERIC 전 처리, 출력 형식, 세션 규칙, sqllogictest용 PG) / r12(sys_constraint, CHECK·DEFAULT 텍스트 저장, PK 구성, 10단계 범위) / r13(키 잠금, FK 검사 방식, CASCADE/SET NULL/SET DEFAULT를 open_questions에서 이동) / r14(테이블 통계, VACUUM 명령, autovacuum, pg_stat_user_tables, 플래너 통계 제외) / r15(서버 실행·설정, 프로토콜 범위, 접속 제어, 세션 설정, 통계 뷰, 종료, 로그) / r16(채널 인증 결정, 세그먼트 전환, 아카이브, 베이스 백업, 복원과 PITR, 커밋 시각) / r17(아카이브 세그먼트 내용 비교) / r18(이름 Tidemark) / r19(WAL 스트리밍 복제 채널·sender·대기 사본 모드·restartpoint) / r20(대기 사본 기동·클라이언트 거절·설정) / r21(pg_stat_replication, 뒤처진 대기 사본).
 
 ## 모듈 지도
 
@@ -51,35 +52,18 @@ src/sql       error(SQLSTATE), datum(텍스트 입출력), expr(식 평가), bin
               writer(행 쓰기: 제약, 인덱스, FK와 연쇄 동작), ri(FK 검사와 키 잠금), autovacuum(백그라운드 스레드), sysviews(pg_stat_*, pg_locks), settings(SET/SHOW), activity(세션 목록), params(프로토콜 파라미터)
 src/wal       record, log(WAL 쓰기/읽기), control, recovery(Engine, initdb, checkpoint, 아카이브 복구), archive(아카이브 디렉터리), background
 src/backup    archiver(아카이브 스레드), base(베이스 백업), restore(복원 준비와 목표 해석)
+src/replication protocol(복제 프레임), auth(HMAC 상호 인증, 비밀 파일), sender(WAL sender, pg_stat_replication 상태), receiver(WAL 수신기)
 tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 격리 수준 시나리오, vacuum, 카탈로그, SQL 크래시, 베이스 백업, PITR(바이너리),
               sqllogictest(tests/slt/*.slt, 기대값은 PostgreSQL 18 C locale이 생성; docs/SETUP.md)
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 368개 통과 (pg_stat_replication은 기존 테스트에 검사 추가) (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 368개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
-## 진행 중: 2단계 15번 (WAL 전송 + 대기 사본 재생, async) — 약 92%
+## 다음: 2단계 16번 (수동 전환 + timeline)
 
-결정은 DESIGN.md r19, r20 (ha_and_backup_design [WAL 스트리밍 복제]).
-
-완료한 단위:
-- `0ca92cd` wal: 보유자별 세그먼트 hold, flush 대기, 저장된 WAL 바이트 읽기/이어 붙이기, WalReader::refresh
-- `d588bbd` replication: 복제 프레임(protocol.rs)과 HMAC 상호 인증(auth.rs)
-- `d35e1ef` replication: WAL sender(sender.rs) — 주소 검사, max_wal_senders, Start 검사, 전송/keepalive, 피드백 스레드, 연결 중 hold, timeout, 종료 시 남은 WAL 전송
-- `bc630b4` server: 운영 노드 설정(max_wal_senders, replication_port, replication_secret_file, allowed_standbys, wal_sender_timeout), 비밀 파일 권한 검사, `tidemark server`에서 sender 시작(종료 체크포인트 뒤 정지)
-- `c046ca3` tests/replication.rs: 바이너리에서 최소 대기 사본으로 WAL 전송
-- `7fc8a07` replication: WAL 수신기(receiver.rs) — 접속·인증·Start(로컬 WAL 끝), append+flush+피드백, 재접속
-- `31b68e2` wal: 대기 사본 모드(standby.rs) — control 파일 복구 요청 종류 Standby, 일반 기동 거부, 로컬 WAL 재생 후 flush된 끝을 따라가는 재생 스레드, 재생 단계 공유(recovery::replay_record)
-- `d01e5be` wal: restartpoint — 체크포인트 레코드 재생 후 restartpoint_interval마다와 정지 시, 페이지 쓰기 → control checkpoint/redo 이동 → 오래된 세그먼트 삭제
-- `4780c20` server: `tidemark restore --standby`(복구 요청 Standby만 기록), `tidemark server`의 대기 사본 기동(Standby + WalReceiver + 재생 위치 피드백, 재생 실패 시 종료), 클라이언트는 FATAL 57P03 "Hot standby mode is disabled."로 거절(r20), 설정 primary_address·wal_receiver_timeout·wal_retrieve_retry_interval·cluster_name
-- `497ee99` wal: restartpoint가 control 파일의 next_xid도 재생한 레코드의 최대 xid 다음으로 올린다 (이전에는 next_oid만 올려, restartpoint 뒤 재생할 것 없이 기동한 사본이 백업 시점 next_xid로 시작해 이후 커밋된 행이 보이지 않았음; 통합 테스트가 찾음)
-- (이 커밋) tests/standby.rs: 운영 노드 + 대기 사본 두 프로세스 — restore --standby, 57P03 거절, 대기 사본 재시작, 운영 노드 재시작 후 재접속, 운영 노드 종료 체크포인트까지 restartpoint, 복구 요청을 지운 사본으로 내용(UPDATE/DELETE/새 테이블/unique 인덱스) 확인
-
-- (이 커밋) sql: pg_stat_replication(운영 노드; sender 상태를 조회 시 계산, LSN은 text). 뒤처진 대기 사본은 재시작해 기동 재생이 아카이브에서 따라잡고, 대기 사본 쪽 아카이브는 이후로 미룸 — 둘 다 docs/notes.md에 DESIGN r21 제안으로 기록(검토 후 DESIGN.md 반영).
-
-남은 단위:
-1. DESIGN r21 반영(docs/notes.md의 제안, 사용자 확인 필요).
-2. 단계 마무리: docs/SETUP.md(대기 사본 구성), 이 문서 갱신.
+15번 결정은 DESIGN.md r19, r20, r21 (ha_and_backup_design [WAL 스트리밍 복제]). 대기 사본 구성은 docs/SETUP.md.
+16번에서 다룰 것으로 넘어온 항목: 승격(복구 요청 Standby 지우기와 새 timeline), timeline history 파일, timeline이 다른 대기 사본의 Start(r19), 복원 클러스터의 timeline 추적.
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 
@@ -126,6 +110,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - 버퍼 풀 크기 검사는 세션당 16 pin 추정에 기댄다 (측정한 상한 아님; B+Tree insert는 레벨당 약 2개 pin).
 - ha 모드에서 모든 victim의 flush가 보류될 때의 동작: 미결 (`docs/notes.md`, 20단계 전 결정).
 - 관측성: 자체 stderr 로그(r15). tracing 도입 여부는 open_questions에 남아 있다.
+- 복제(r19~r21): async만 (sync는 17단계). 전송은 암호화하지 않는다. 슬롯 없음: 끊긴 대기 사본의 세그먼트는 보존하지 않고, 실행 중인 대기 사본은 아카이브로 출처를 바꾸지 않는다(재시작 필요). 대기 사본은 읽기 질의를 받지 않는다(hot standby는 3단계). 대기 사본 쪽 아카이브·연쇄 복제 없음. restartpoint 동안 재생이 멈춘다. pg_stat_replication의 LSN은 text이고 sender는 pg_stat_activity에 없다.
 - 서버(r15): trust만, SSL 없음(거절), 프로토콜 3.0만. CancelRequest는 효과 없음(실행 중 문장 중단 불가, statement_timeout은 0만). COPY 없음. pg_catalog 없음(psql `\d`, JDBC 메타데이터 조회 불가). extended query도 Execute마다 자동 커밋(PG는 Sync까지 묵시적 트랜잭션). Bind마다 다시 바인딩·계획(계획 캐시 없음). 파라미터 타입은 추론하지 않음(ParameterDescription은 지정 없으면 text). 완료된 포털 재실행은 EmptyQueryResponse. 남은 행이 정확히 max_rows면 PG와 달리 바로 CommandComplete.
 - `listen_addresses='*'`는 0.0.0.0만 받는다 (IPV6_V6ONLY를 설정할 수 없어 [::] bind가 실패, 로그만 남김). startup의 알 수 없는 파라미터는 FATAL 42704. database/user 이름은 검사하지 않음.
 - SET은 롤백되지 않음, SET LOCAL과 SHOW ALL 없음. pg_locks의 FK 키 잠금은 locktype 'key'(PG에 없음). pg_stat_activity에 backend_type 등 없음. 내장 세션(db.session())도 목록에 보인다.
