@@ -13,17 +13,19 @@
 //! file.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use super::control::{ControlData, ControlFile, DbState};
+use super::archive::ArchiveDir;
+use super::control::{ControlData, ControlFile, DbState, RecoveryTarget};
 use super::log::{Wal, WalConfig, WalReader, xlog_info};
 use super::record::{Record, RmgrId};
 use super::{WalError, fatal};
 use crate::access::{RedoError, redo_block};
 use crate::buffer::{BufferError, BufferPool, BufferTag, FlushControl};
 use crate::storage::StorageError;
-use crate::storage::backend::{FenceSource, RelFileId, StorageBackend};
+use crate::storage::backend::{FenceSource, FileKey, RelFileId, StorageBackend};
 use crate::storage::disk::DiskManager;
 use crate::storage::page::{Lsn, page_lsn, set_page_lsn};
 use crate::txn::{LocalTxnManager, TxnError, Xid};
@@ -75,6 +77,23 @@ pub enum RecoveryError {
 
     #[error("checkpoint could not write {0} pages (flush deferred)")]
     CheckpointDeferred(usize),
+
+    #[error("internal error: {0}")]
+    Internal(&'static str),
+
+    #[error("WAL archive {path}: {source}")]
+    Archive {
+        path: String,
+        source: std::io::Error,
+    },
+
+    #[error("recovery ended at {0} before the configured recovery target was reached")]
+    TargetNotReached(Lsn),
+
+    #[error(
+        "recovery stopped at {stop}, before the consistent point {consistent} (end of the base backup)"
+    )]
+    BeforeConsistent { stop: Lsn, consistent: Lsn },
 }
 
 /// Result alias for this module.
@@ -114,6 +133,16 @@ pub fn initdb(
     Ok(())
 }
 
+/// What the startup recovery of a base backup or a requested recovery
+/// did (DESIGN r16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryInfo {
+    /// Where replay stopped: the next record would have started here.
+    pub stop: Lsn,
+    /// The new timeline the cluster continues on.
+    pub timeline: u32,
+}
+
 /// A running storage engine: buffer pool with WAL, and the control file.
 ///
 /// Dropping it without [`Engine::shutdown`] flushes nothing, which behaves
@@ -128,11 +157,19 @@ pub struct Engine {
     control: Mutex<(ControlFile, ControlData)>,
     /// Serializes checkpoints.
     checkpoint_lock: Mutex<()>,
+    recovered: Option<RecoveryInfo>,
 }
 
 impl Engine {
     /// Starts the engine on an initialized cluster, replaying WAL from the
     /// latest checkpoint's redo point.
+    ///
+    /// The WAL timeline is the control file's (`cfg.timeline` is ignored).
+    /// If the control file carries a recovery request or a base backup's
+    /// end (DESIGN r16), this is an archive recovery: segments come from
+    /// the archive when it has them, replay stops at the target, must have
+    /// passed the backup's end, and the cluster continues on a new
+    /// timeline; the end-of-recovery checkpoint clears the request.
     pub fn start(
         backend: Arc<dyn StorageBackend>,
         flush: Arc<dyn FlushControl>,
@@ -141,13 +178,38 @@ impl Engine {
     ) -> Result<Self> {
         let fence: Arc<dyn FenceSource> = flush.clone();
         let (mut cf, mut data) = ControlFile::open(backend.clone(), fence.clone())?;
+        let mut cfg = WalConfig {
+            timeline: data.timeline,
+            ..cfg
+        };
+        let archive_recovery = data.recovery.is_some() || data.backup_end != Lsn::INVALID;
+        let target = data.recovery.as_ref().map(|r| r.target);
+        let archive = match data.recovery.as_ref().and_then(|r| r.archive.as_deref()) {
+            Some(path) => {
+                Some(
+                    ArchiveDir::open(path).map_err(|source| RecoveryError::Archive {
+                        path: path.to_owned(),
+                        source,
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let reader = |start: Lsn| -> Result<WalReader> {
+            let rd = WalReader::new(backend.clone(), cfg, start, None)?;
+            Ok(match &archive {
+                Some(a) => rd.with_restore(a.clone(), fence.clone()),
+                None => rd,
+            })
+        };
 
         // The checkpoint record names the redo point.
-        let mut rd = WalReader::new(backend.clone(), cfg, data.checkpoint, None)?;
-        let redo = match rd.next_record()? {
-            Some((_, _, d)) if is_checkpoint(&d.record) => {
-                checkpoint_redo(&d.record).ok_or(RecoveryError::BadCheckpoint(data.checkpoint))?
-            }
+        let mut rd = reader(data.checkpoint)?;
+        let (redo, checkpoint_end) = match rd.next_record()? {
+            Some((_, end, d)) if is_checkpoint(&d.record) => (
+                checkpoint_redo(&d.record).ok_or(RecoveryError::BadCheckpoint(data.checkpoint))?,
+                end,
+            ),
             _ => return Err(RecoveryError::BadCheckpoint(data.checkpoint)),
         };
 
@@ -158,11 +220,23 @@ impl Engine {
         // durable, so WAL-before-data holds trivially.
         let disk = Arc::new(DiskManager::new(backend.clone()));
         let mut max_oid = data.next_oid.max(FIRST_OID);
-        let (end, last, max_xid) = {
-            let pool = BufferPool::new(nframes, disk.clone(), flush.clone())?;
-            let mut rd = WalReader::new(backend.clone(), cfg, redo, None)?;
+        let replay = Arc::new(ReplayFlush {
+            inner: flush.clone(),
+            track: archive_recovery,
+            control: Mutex::new((cf, data)),
+            replayed: AtomicU64::new(redo.0),
+        });
+        let replayed = {
+            let pool = BufferPool::new(nframes, disk.clone(), replay.clone())?;
+            let mut rd = reader(redo)?;
             let mut max_xid = Xid::INVALID;
-            while let Some((start, end, d)) = rd.next_record()? {
+            let (mut end, mut last) = (redo, Lsn::INVALID);
+            let mut reached = false;
+            while let Some((start, rec_end, d)) = rd.next_record()? {
+                if stops_before(target, start, &d.record) {
+                    reached = true;
+                    break;
+                }
                 max_xid = max_xid.max(d.record.xid);
                 if d.record.rmgr == RmgrId::Xlog && d.record.info == xlog_info::NEXTOID {
                     let b: [u8; 4] = d
@@ -173,18 +247,78 @@ impl Engine {
                         .map_err(|_| RecoveryError::BadRecord(start))?;
                     max_oid = max_oid.max(u32::from_le_bytes(b));
                 }
-                apply(&disk, &pool, &d.record, start, end, fence.as_ref())?;
-                for rel in crate::txn::clog::dropped_rels(&d.record) {
+                apply(&disk, &pool, &d.record, start, rec_end, fence.as_ref())?;
+                let dropped = crate::txn::clog::dropped_rels(&d.record);
+                if !dropped.is_empty() {
+                    // Deleting files moves the data past this record.
+                    replay.reached(rec_end);
+                }
+                for rel in dropped {
                     pool.remove_relation(rel)?;
+                }
+                (end, last) = (rd.end_lsn(), rd.last_start());
+                replay.replayed.store(end.0, Ordering::SeqCst);
+                if stops_after(target, &d.record) {
+                    reached = true;
+                    break;
+                }
+            }
+            // WAL that ends exactly at an LSN target has reached it.
+            reached |= matches!(target, Some(RecoveryTarget::Lsn(t)) if end >= t);
+            if archive_recovery {
+                // Fail before writing the replayed pages, so that a retry
+                // with another target can still stop early.
+                if matches!(target, Some(t) if t != RecoveryTarget::End) && !reached {
+                    return Err(RecoveryError::TargetNotReached(end));
+                }
+                let consistent = replay.control.lock().1.backup_end.max(checkpoint_end);
+                if end < consistent {
+                    return Err(RecoveryError::BeforeConsistent {
+                        stop: end,
+                        consistent,
+                    });
                 }
             }
             pool.flush_all()?;
-            (rd.end_lsn(), rd.last_start(), max_xid)
+            (end, last, max_xid)
         };
+        let (end, last, max_xid) = replayed;
+        let Ok(replay) = Arc::try_unwrap(replay) else {
+            return Err(RecoveryError::Internal("replay pool still referenced"));
+        };
+        let (cf, mut data) = replay.control.into_inner();
         // Xids seen in WAL may be newer than the control file's value.
         let next_xid = data.next_xid.max(max_xid.next());
 
-        let wal = Arc::new(Wal::open_at(backend, fence, cfg, end, last, redo)?);
+        let mut recovered = None;
+        if archive_recovery {
+            let archived = match &archive {
+                Some(a) => a.max_timeline().map_err(|source| RecoveryError::Archive {
+                    path: a.path().display().to_string(),
+                    source,
+                })?,
+                None => None,
+            };
+            let timeline = data.timeline.max(archived.unwrap_or(0)) + 1;
+            fork_timeline(backend.as_ref(), fence.as_ref(), cfg, timeline, end)?;
+            cfg.timeline = timeline;
+            data.timeline = timeline;
+            data.backup_end = Lsn::INVALID;
+            data.recovery = None;
+            recovered = Some(RecoveryInfo {
+                stop: end,
+                timeline,
+            });
+        }
+
+        let wal = Arc::new(Wal::open_at(
+            backend.clone(),
+            fence.clone(),
+            cfg,
+            end,
+            last,
+            redo,
+        )?);
         let pool = Arc::new(BufferPool::new(nframes, disk.clone(), flush)?.with_wal(wal.clone()));
         let txn = Arc::new(LocalTxnManager::new(pool.clone(), next_xid)?);
         let engine = Self {
@@ -198,10 +332,28 @@ impl Engine {
             }),
             control: Mutex::new((cf, data)),
             checkpoint_lock: Mutex::new(()),
+            recovered,
         };
         // End-of-recovery checkpoint: every replayed page is on disk now.
+        // For an archive recovery this also records the new timeline and
+        // clears the request, in one control file write.
         engine.checkpoint()?;
+        if let Some(info) = recovered {
+            // Segments of earlier timelines are no longer needed.
+            for key in backend.list()? {
+                if let FileKey::Wal { timeline, .. } = key
+                    && timeline != info.timeline
+                {
+                    backend.remove(key, fence.fence_token())?;
+                }
+            }
+        }
         Ok(engine)
+    }
+
+    /// What the startup recovery did, if it was an archive recovery.
+    pub fn recovery_info(&self) -> Option<RecoveryInfo> {
+        self.recovered
     }
 
     pub fn pool(&self) -> &Arc<BufferPool> {
@@ -344,6 +496,105 @@ fn apply(
         set_page_lsn(&mut page, end);
         page.mark_dirty();
     }
+    Ok(())
+}
+
+/// The flush gate of the replay pool. In an archive recovery it keeps the
+/// control file's consistent point (`backup_end`, PostgreSQL's
+/// minRecoveryPoint) at or past every page written and file deleted, before
+/// the write: once the data files have moved past an LSN, no later recovery
+/// of them may stop before it.
+#[derive(Debug)]
+struct ReplayFlush {
+    inner: Arc<dyn FlushControl>,
+    track: bool,
+    control: Mutex<(ControlFile, ControlData)>,
+    /// End of the last record replayed.
+    replayed: AtomicU64,
+}
+
+impl ReplayFlush {
+    /// The data files are about to reflect WAL up to `lsn`.
+    fn reached(&self, lsn: Lsn) {
+        if !self.track {
+            return;
+        }
+        let mut c = self.control.lock();
+        if lsn > c.1.backup_end {
+            // Advance to the replay position, so that following writes of
+            // older pages need no control file update.
+            c.1.backup_end = lsn.max(Lsn(self.replayed.load(Ordering::SeqCst)));
+            let data = c.1.clone();
+            c.0.write(&data);
+        }
+    }
+}
+
+impl FenceSource for ReplayFlush {
+    fn fence_token(&self) -> crate::storage::backend::FenceToken {
+        self.inner.fence_token()
+    }
+}
+
+impl FlushControl for ReplayFlush {
+    fn may_flush(&self, tag: BufferTag, page_lsn: Lsn) -> bool {
+        if !self.inner.may_flush(tag, page_lsn) {
+            return false;
+        }
+        self.reached(page_lsn);
+        true
+    }
+}
+
+/// Whether replay stops before the record starting at `start`.
+fn stops_before(target: Option<RecoveryTarget>, start: Lsn, rec: &Record) -> bool {
+    match target {
+        Some(RecoveryTarget::Lsn(t)) => start >= t,
+        Some(RecoveryTarget::Time(t)) => {
+            crate::txn::clog::outcome_time(rec).is_some_and(|time| time > t)
+        }
+        _ => false,
+    }
+}
+
+/// Whether replay stops after applying `rec`.
+fn stops_after(target: Option<RecoveryTarget>, rec: &Record) -> bool {
+    matches!(target, Some(RecoveryTarget::Xid(x)) if rec.xid == x && crate::txn::clog::is_outcome(rec))
+}
+
+/// Starts timeline `timeline` at `end`: its segment holding `end` is the
+/// old timeline's segment up to `end`, zeros after (DESIGN r16).
+fn fork_timeline(
+    backend: &dyn StorageBackend,
+    fence: &dyn FenceSource,
+    old: WalConfig,
+    timeline: u32,
+    end: Lsn,
+) -> Result<()> {
+    let seg = old.segment_size;
+    let (segno, off) = (end.0 / seg, (end.0 % seg) as usize);
+    if off == 0 {
+        return Ok(());
+    }
+    let mut buf = crate::storage::AlignedBuf::new(seg as usize)?;
+    backend.read_at(
+        FileKey::Wal {
+            timeline: old.timeline,
+            segno,
+        },
+        0,
+        &mut buf,
+    )?;
+    buf[off..].fill(0);
+    let key = FileKey::Wal { timeline, segno };
+    match backend.create(key, fence.fence_token()) {
+        Ok(()) => {}
+        Err(StorageError::FileIo { source, .. })
+            if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    backend.write_at(key, 0, &buf, fence.fence_token())?;
+    backend.sync(key)?;
     Ok(())
 }
 
@@ -778,5 +1029,169 @@ mod tests {
         drop(e); // crash right after recovery
         let e = start(&mem, 16);
         assert_eq!(verify(&e), first);
+    }
+
+    fn request(mem: &Arc<MemBackend>, f: impl FnOnce(&mut ControlData)) {
+        let (mut cf, mut data) =
+            ControlFile::open(mem.clone(), Arc::new(FixedFence(FENCE))).unwrap();
+        f(&mut data);
+        cf.write(&data);
+    }
+
+    fn try_start(mem: &Arc<MemBackend>) -> Result<Engine> {
+        Engine::start(
+            mem.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            256,
+        )
+    }
+
+    /// A crashed cluster whose data files are as of its last checkpoint
+    /// (no evictions), like a base backup: rows 0..100 before the
+    /// checkpoint, 100..200 before `mid`, 200..300 after.
+    fn history() -> (Arc<MemBackend>, Lsn) {
+        let mem = fresh();
+        let e = start(&mem, 256);
+        create_tables(&e);
+        load(&e, 0..100);
+        e.checkpoint().unwrap();
+        load(&e, 100..200);
+        let mid = e.wal().insert_lsn();
+        load(&e, 200..300);
+        e.wal().flush_all();
+        drop(e);
+        (mem, mid)
+    }
+
+    #[test]
+    fn recovery_to_an_lsn_forks_a_timeline() {
+        use crate::wal::control::{RecoveryRequest, RecoveryTarget};
+        let (mem, mid) = history();
+        request(&mem, |d| {
+            d.recovery = Some(RecoveryRequest {
+                target: RecoveryTarget::Lsn(mid),
+                archive: None,
+            });
+        });
+        let e = try_start(&mem).unwrap();
+        let info = e.recovery_info().unwrap();
+        assert_eq!(
+            info,
+            RecoveryInfo {
+                stop: mid,
+                timeline: 2
+            }
+        );
+        assert_eq!(verify(&e), (0..200).collect());
+        let data = e.control_data();
+        assert_eq!((data.timeline, data.recovery.clone()), (2, None));
+        assert!(
+            mem.list()
+                .unwrap()
+                .iter()
+                .all(|k| !matches!(k, FileKey::Wal { timeline: 1, .. })),
+            "old timeline removed"
+        );
+        // The new timeline continues the history after a crash.
+        load(&e, 500..520);
+        e.wal().flush_all();
+        drop(e);
+        let e = start(&mem, 256);
+        assert_eq!(e.recovery_info(), None);
+        assert_eq!(e.control_data().timeline, 2);
+        assert_eq!(verify(&e), (0..200).chain(500..520).collect());
+    }
+
+    #[test]
+    fn unreached_target_or_backup_end_is_an_error() {
+        use crate::wal::control::{RecoveryRequest, RecoveryTarget};
+        let (mem, _) = history();
+        let end = {
+            let (_, d) = ControlFile::open(mem.clone(), Arc::new(FixedFence(FENCE))).unwrap();
+            d.checkpoint
+        };
+        request(&mem, |d| {
+            d.recovery = Some(RecoveryRequest {
+                target: RecoveryTarget::Lsn(Lsn(u64::from(u32::MAX))),
+                archive: None,
+            });
+        });
+        assert!(matches!(
+            try_start(&mem),
+            Err(RecoveryError::TargetNotReached(_))
+        ));
+        // Stopping before the checkpoint the data files are from.
+        request(&mem, |d| {
+            d.recovery = Some(RecoveryRequest {
+                target: RecoveryTarget::Lsn(end),
+                archive: None,
+            });
+        });
+        assert!(matches!(
+            try_start(&mem),
+            Err(RecoveryError::BeforeConsistent { .. })
+        ));
+        // A base backup whose WAL ends early.
+        request(&mem, |d| {
+            d.recovery = None;
+            d.backup_end = Lsn(u64::from(u32::MAX));
+        });
+        assert!(matches!(
+            try_start(&mem),
+            Err(RecoveryError::BeforeConsistent { .. })
+        ));
+        // Recovery to the end of WAL works and keeps everything.
+        request(&mem, |d| d.backup_end = Lsn::INVALID);
+        request(&mem, |d| {
+            d.recovery = Some(RecoveryRequest {
+                target: RecoveryTarget::End,
+                archive: None,
+            });
+        });
+        let e = try_start(&mem).unwrap();
+        assert_eq!(e.recovery_info().unwrap().timeline, 2);
+        assert_eq!(verify(&e), (0..300).collect());
+    }
+
+    #[test]
+    fn pages_written_by_a_failed_recovery_raise_the_consistent_point() {
+        use crate::wal::control::{RecoveryRequest, RecoveryTarget};
+        let mem = fresh();
+        let e = start(&mem, 256);
+        create_tables(&e);
+        load(&e, 0..50);
+        e.checkpoint().unwrap();
+        let mid = e.wal().insert_lsn();
+        load(&e, 50..2000);
+        e.wal().flush_all();
+        drop(e);
+        let too_far = |d: &mut ControlData| {
+            d.recovery = Some(RecoveryRequest {
+                target: RecoveryTarget::Lsn(Lsn(u64::from(u32::MAX))),
+                archive: None,
+            });
+        };
+        request(&mem, too_far);
+        // A small pool evicts replayed pages before the target check.
+        let r = Engine::start(
+            mem.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            16,
+        );
+        assert!(matches!(r, Err(RecoveryError::TargetNotReached(_))));
+        let (_, d) = ControlFile::open(mem.clone(), Arc::new(FixedFence(FENCE))).unwrap();
+        assert!(d.backup_end > mid, "consistent point advanced");
+        request(&mem, |d| {
+            d.recovery = Some(RecoveryRequest {
+                target: RecoveryTarget::Lsn(mid),
+                archive: None,
+            });
+        });
+        assert!(matches!(
+            try_start(&mem),
+            Err(RecoveryError::BeforeConsistent { .. })
+        ));
     }
 }
