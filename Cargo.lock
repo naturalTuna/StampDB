@@ -268,21 +268,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "mydb"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "crc32c",
- "libc",
- "parking_lot",
- "pgwire",
- "proptest",
- "sqlparser",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -692,6 +677,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tidemark"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crc32c",
+ "libc",
+ "parking_lot",
+ "pgwire",
+ "proptest",
+ "sqlparser",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

@@ -5,13 +5,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mydb::buffer::SingleModeFlush;
-use mydb::lock::WaitPolicy;
-use mydb::sql::Database;
-use mydb::sql::datum::format_value;
-use mydb::storage::backend::FenceToken;
-use mydb::storage::local::LocalDirBackend;
-use mydb::wal::{Engine, WalConfig};
+use tidemark::buffer::SingleModeFlush;
+use tidemark::lock::WaitPolicy;
+use tidemark::sql::Database;
+use tidemark::sql::datum::format_value;
+use tidemark::storage::backend::FenceToken;
+use tidemark::storage::local::LocalDirBackend;
+use tidemark::wal::{Engine, WalConfig};
 
 const FENCE: FenceToken = FenceToken::new(1);
 
@@ -58,7 +58,7 @@ fn rows(db: &Arc<Database>, sql: &str) -> Vec<String> {
 #[test]
 fn committed_sql_survives_a_crash() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    mydb::catalog::initdb(
+    tidemark::catalog::initdb(
         Arc::new(LocalDirBackend::open(dir.path()).unwrap()),
         Arc::new(SingleModeFlush::new(FENCE)),
         cfg(),
@@ -122,10 +122,10 @@ fn committed_sql_survives_a_crash() {
 /// accounts: no row is lost or duplicated, before and after a crash.
 #[test]
 fn autovacuum_alongside_concurrent_updates() {
-    use mydb::sql::{Autovacuum, AutovacuumConfig};
+    use tidemark::sql::{Autovacuum, AutovacuumConfig};
 
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    mydb::catalog::initdb(
+    tidemark::catalog::initdb(
         Arc::new(LocalDirBackend::open(dir.path()).unwrap()),
         Arc::new(SingleModeFlush::new(FENCE)),
         cfg(),

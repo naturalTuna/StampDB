@@ -1,4 +1,4 @@
-//! Restoring a base backup (DESIGN r16): `mydb restore` copies the backup
+//! Restoring a base backup (DESIGN r16): `tidemark restore` copies the backup
 //! into a new data directory and records the recovery request (archive,
 //! target) in its control file; the next [`Engine::start`] carries it out
 //! and clears it when it forks the new timeline.
@@ -6,7 +6,7 @@
 //! The request lives in the control file rather than in a signal file
 //! (PostgreSQL's recovery.signal), so finishing recovery and dropping the
 //! request is one control file write; an interrupted restore is resumed by
-//! `mydb server`.
+//! `tidemark server`.
 //!
 //! [`Engine::start`]: crate::wal::Engine::start
 

@@ -5,12 +5,12 @@
 use std::fs;
 use std::sync::Arc;
 
-use mydb::backup::base::{CONFIG_FILE, LABEL_FILE};
-use mydb::backup::{BackupError, BaseBackups};
-use mydb::buffer::SingleModeFlush;
-use mydb::storage::backend::{FenceToken, FixedFence, RelFileId};
-use mydb::storage::local::LocalDirBackend;
-use mydb::wal::{Engine, WalConfig, initdb};
+use tidemark::backup::base::{CONFIG_FILE, LABEL_FILE};
+use tidemark::backup::{BackupError, BaseBackups};
+use tidemark::buffer::SingleModeFlush;
+use tidemark::storage::backend::{FenceToken, FixedFence, RelFileId};
+use tidemark::storage::local::LocalDirBackend;
+use tidemark::wal::{Engine, WalConfig, initdb};
 
 const FENCE: FenceToken = FenceToken::new(1);
 
@@ -42,7 +42,7 @@ fn backup_directory_is_complete_and_starts() {
     let e = start(&data);
     let rel = RelFileId(16384);
     e.create_relation(rel).unwrap();
-    let conf = data.join("mydb.conf");
+    let conf = data.join("tidemark.conf");
     fs::write(&conf, "port = 5433\n").unwrap();
 
     let backups = BaseBackups::new();
@@ -80,7 +80,7 @@ fn backup_directory_is_complete_and_starts() {
     assert_eq!(ri.timeline, 2);
     assert!(
         r.backend()
-            .file_len(mydb::storage::backend::FileKey::Relation(rel))
+            .file_len(tidemark::storage::backend::FileKey::Relation(rel))
             .is_ok()
     );
     r.shutdown().unwrap();
@@ -88,15 +88,15 @@ fn backup_directory_is_complete_and_starts() {
 
 #[test]
 fn sql_base_backup_restores_rows() {
-    use mydb::lock::WaitPolicy;
-    use mydb::sql::{Database, DbOptions};
     use std::time::Duration;
+    use tidemark::lock::WaitPolicy;
+    use tidemark::sql::{Database, DbOptions};
 
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let data = t.path().join("data");
     fs::create_dir(&data).unwrap();
     let backend = || Arc::new(LocalDirBackend::open(&data).unwrap());
-    mydb::catalog::initdb(backend(), Arc::new(SingleModeFlush::new(FENCE)), cfg()).unwrap();
+    tidemark::catalog::initdb(backend(), Arc::new(SingleModeFlush::new(FENCE)), cfg()).unwrap();
     let open = |dir: &std::path::Path, backups: Option<std::path::PathBuf>| {
         let engine = Arc::new(start(dir));
         let db = Database::open(
@@ -121,11 +121,13 @@ fn sql_base_backup_restores_rows() {
         .unwrap();
     s.execute("INSERT INTO t SELECT 1, 'a'").unwrap();
     let r = s
-        .execute("SELECT * FROM mydb_base_backup('nightly')")
+        .execute("SELECT * FROM tidemark_base_backup('nightly')")
         .unwrap();
     let row = &r[0].rows[0];
-    assert_eq!(row[0], mydb::types::Value::Text("nightly".into()));
-    let err = s.execute("SELECT mydb_base_backup('nightly')").unwrap_err();
+    assert_eq!(row[0], tidemark::types::Value::Text("nightly".into()));
+    let err = s
+        .execute("SELECT tidemark_base_backup('nightly')")
+        .unwrap_err();
     assert_eq!(err.code, "58P02");
     s.execute("INSERT INTO t SELECT 2, 'b'").unwrap();
     drop(s);
@@ -144,7 +146,7 @@ fn sql_base_backup_restores_rows() {
 
 #[test]
 fn restore_prepare_checks_and_requests_recovery() {
-    use mydb::backup::restore::{parse_target, prepare};
+    use tidemark::backup::restore::{parse_target, prepare};
 
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let data = t.path().join("data");

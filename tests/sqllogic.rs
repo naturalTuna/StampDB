@@ -1,8 +1,8 @@
-//! sqllogictest files (tests/slt/*.slt) run against mydb on the O_DIRECT
+//! sqllogictest files (tests/slt/*.slt) run against tidemark on the O_DIRECT
 //! backend. Expected results come from a real PostgreSQL (DESIGN r11):
 //!
 //! ```text
-//! MYDB_PSQL=~/pg18/bin/psql PGHOST=/tmp PGPORT=54321 PGUSER=postgres \
+//! TIDEMARK_PSQL=~/pg18/bin/psql PGHOST=/tmp PGPORT=54321 PGUSER=postgres \
 //!     cargo test --test sqllogic -- --ignored complete_with_postgres
 //! ```
 //!
@@ -30,13 +30,13 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mydb::buffer::SingleModeFlush;
-use mydb::lock::WaitPolicy;
-use mydb::sql::Database;
-use mydb::sql::datum::format_value;
-use mydb::storage::backend::FenceToken;
-use mydb::storage::local::LocalDirBackend;
-use mydb::wal::{Engine, WalConfig};
+use tidemark::buffer::SingleModeFlush;
+use tidemark::lock::WaitPolicy;
+use tidemark::sql::Database;
+use tidemark::sql::datum::format_value;
+use tidemark::storage::backend::FenceToken;
+use tidemark::storage::local::LocalDirBackend;
+use tidemark::wal::{Engine, WalConfig};
 
 const FENCE: FenceToken = FenceToken::new(1);
 
@@ -156,7 +156,7 @@ fn database(dir: &Path) -> Arc<Database> {
         segment_size: 1 << 20,
     };
     let backend = || Arc::new(LocalDirBackend::open(dir).unwrap());
-    mydb::catalog::initdb(backend(), Arc::new(SingleModeFlush::new(FENCE)), cfg).unwrap();
+    tidemark::catalog::initdb(backend(), Arc::new(SingleModeFlush::new(FENCE)), cfg).unwrap();
     let engine = Engine::start(backend(), Arc::new(SingleModeFlush::new(FENCE)), cfg, 256).unwrap();
     Database::new(
         Arc::new(engine),
@@ -257,7 +257,7 @@ enum PgOutcome {
 /// Runs all records of a file in one psql session (in a fresh database),
 /// separating records with markers.
 fn run_postgres(psql: &str, records: &[Record]) -> Vec<PgOutcome> {
-    let db = format!("mydb_slt_{}", std::process::id());
+    let db = format!("tidemark_slt_{}", std::process::id());
     let admin = |sql: &str| {
         let st = Command::new(psql)
             .args(["-X", "-q", "-d", "postgres", "-c", sql])
@@ -366,7 +366,7 @@ fn run_postgres(psql: &str, records: &[Record]) -> Vec<PgOutcome> {
 #[test]
 #[ignore = "needs PostgreSQL; regenerates expected results"]
 fn complete_with_postgres() {
-    let psql = std::env::var("MYDB_PSQL").expect("set MYDB_PSQL to a psql binary");
+    let psql = std::env::var("TIDEMARK_PSQL").expect("set TIDEMARK_PSQL to a psql binary");
     let mut problems = Vec::new();
     for f in slt_files() {
         let name = f.file_name().unwrap().to_string_lossy().into_owned();

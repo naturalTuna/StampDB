@@ -1,6 +1,6 @@
 //! The server with a real psql (libpq), simple and extended protocol.
 //! Ignored by default: run with the path of a PostgreSQL 18 psql, e.g.
-//! `MYDB_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
+//! `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -17,12 +17,12 @@ SELECT current_user, current_database();
 ";
 
 #[test]
-#[ignore = "needs MYDB_PSQL"]
+#[ignore = "needs TIDEMARK_PSQL"]
 fn psql_session() {
-    let Ok(psql) = std::env::var("MYDB_PSQL") else {
-        panic!("set MYDB_PSQL to a psql binary");
+    let Ok(psql) = std::env::var("TIDEMARK_PSQL") else {
+        panic!("set TIDEMARK_PSQL to a psql binary");
     };
-    let bin = env!("CARGO_BIN_EXE_mydb");
+    let bin = env!("CARGO_BIN_EXE_tidemark");
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let data = dir.path().join("data");
     assert!(

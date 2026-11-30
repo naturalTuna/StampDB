@@ -14,7 +14,7 @@
 //! 6. write a control file that points at the checkpoint of step 2 and
 //!    carries the backup's end, so starting on the copy is an archive
 //!    recovery that must pass the end;
-//! 7. copy `mydb.conf` and write `backup_label` (for people; its presence
+//! 7. copy `tidemark.conf` and write `backup_label` (for people; its presence
 //!    also marks the backup as complete).
 //!
 //! PostgreSQL's `pg_backup_start`/`pg_backup_stop` add a backup-end WAL
@@ -38,7 +38,7 @@ use crate::wal::{ControlFile, Engine, RecoveryError, WalError};
 /// File written last into a backup, describing it.
 pub const LABEL_FILE: &str = "backup_label";
 /// The server configuration file copied into a backup.
-pub const CONFIG_FILE: &str = "mydb.conf";
+pub const CONFIG_FILE: &str = "tidemark.conf";
 
 /// Pages copied per read.
 const CHUNK_PAGES: usize = 32;

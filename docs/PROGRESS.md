@@ -20,7 +20,7 @@
 | 1-2 | 버퍼 풀: 파티션 매핑, PinGuard/PageRef/PageMut, clock-sweep(PG give-up 규칙), 복사 후 체크섬 flush, FlushControl, extend/flush/drop | `e561e5a`..`ad98a09` |
 | 1-3 | Heap + 튜플: 데이터 타입과 varlena, 35B 튜플 헤더(64비트 xid, cmin/cmax 분리), null bitmap, heap insert/fetch/delete/update/scan, 기회적 hint bit | `b65d811`..`48e6358` |
 | 1-4 | B+Tree: memcomparable 키 + TID 접미사, Lehman-Yao(right-link, high key), split/루트 split, 90:10, 범위 스캔, 삭제, 동시성 테스트 | `6fb5b00`..`9a805ec` |
-| 1-13 | 서버: 설정(mydb.conf, -c, 단위, 검증), pgwire 코덱만 쓰는 동기 프로토콜 루프(세션당 스레드, startup/SSL 거절/3.0 협상/trust, simple query, extended query 텍스트·바이너리·max_rows, Sync까지 오류 복구), allowed_clients·max_connections, SET/SHOW/RESET, version()/current_user 등, pg_stat_activity·pg_locks, 파라미터 리터럴 치환과 Describe, `mydb initdb/server` 바이너리, SIGTERM 종료(57P01 + 체크포인트), 자체 stderr 로그, 통합 테스트(자체 클라이언트, 바이너리, 실제 psql) | `b83878a`..(이 커밋) |
+| 1-13 | 서버: 설정(tidemark.conf, -c, 단위, 검증), pgwire 코덱만 쓰는 동기 프로토콜 루프(세션당 스레드, startup/SSL 거절/3.0 협상/trust, simple query, extended query 텍스트·바이너리·max_rows, Sync까지 오류 복구), allowed_clients·max_connections, SET/SHOW/RESET, version()/current_user 등, pg_stat_activity·pg_locks, 파라미터 리터럴 치환과 Describe, `tidemark initdb/server` 바이너리, SIGTERM 종료(57P01 + 체크포인트), 자체 stderr 로그, 통합 테스트(자체 클라이언트, 바이너리, 실제 psql) | `b83878a`..(이 커밋) |
 | 1-12 | 테이블 통계 + autovacuum: stats 모듈(메모리 카운터, 트랜잭션 종료 시 pgstat 규칙으로 반영, 시스템 테이블 포함), prune의 live/recently dead 집계, SQL VACUUM [테이블](25001, 테이블별 트랜잭션), autovacuum 스레드(50 + 0.2 × live 임계식, lock 즉시 실패 시 건너뜀, 삭제된 테이블 통계 정리), pg_stat_user_tables 가상 뷰, 동시 DML + 크래시 통합 테스트 | `ee55ba0`..`4206b10` |
 | 1-11 | 키 잠금 + FOREIGN KEY: lock manager의 Key 태그(상한, 53200), sys_constraint FK 컬럼, 참조 unique 인덱스 해석·컬럼 순서·타입 호환, 참조되는 테이블/인덱스 DROP 거부, Writer(제약·인덱스·FK 일원화), 자식 Share/부모 Exclusive 키 잠금과 검사(RC 최신 상태, SI 직렬화 오류), CASCADE/SET NULL/SET DEFAULT(재귀, 동시 갱신 추적), foreign_keys.slt | `e05041c`..`79b7d1b` |
 | 1-10 | 제약조건: sys_constraint, attdefault, CREATE TABLE의 컬럼/테이블 제약(PK=unique 인덱스+NOT NULL, UNIQUE, CHECK 텍스트 저장 후 재바인딩), PG 제약 이름 규칙, NOT NULL→CHECK(이름 순)→인덱스 순서의 검사(EPQ 재계산 행 포함), DEFAULT(키워드, DEFAULT VALUES), 제약 인덱스 DROP 거부, constraints.slt | `f5c0dfb`..(이 커밋) |
@@ -44,7 +44,7 @@ src/lock      lock manager (PG 8모드, FIFO, xid 대기, deadlock 검출, lock_
 src/stats     테이블 통계 (메모리 카운터, 트랜잭션별 집계 반영, vacuum 결과)
 src/vacuum    수동 VACUUM 진입점 (prune → 인덱스 bulk delete → UNUSED → 빈 leaf 삭제)
 src/catalog   시스템 카탈로그 (schema, initdb, 조회, CREATE/DROP TABLE/INDEX, 인덱스 유지)
-src/server    config(mydb.conf), conn(프로토콜 루프), log, 리스너와 종료 (mod.rs); src/main.rs는 mydb 바이너리
+src/server    config(tidemark.conf), conn(프로토콜 루프), log, 리스너와 종료 (mod.rs); src/main.rs는 tidemark 바이너리
 src/sql       error(SQLSTATE), datum(텍스트 입출력), expr(식 평가), binder, plan, planner, exec(Volcano), session(트랜잭션 블록, DML),
               writer(행 쓰기: 제약, 인덱스, FK와 연쇄 동작), ri(FK 검사와 키 잠금), autovacuum(백그라운드 스레드), sysviews(pg_stat_*, pg_locks), settings(SET/SHOW), activity(세션 목록), params(프로토콜 파라미터)
 src/wal       record, log(WAL 쓰기/읽기), control, recovery(Engine, initdb, checkpoint), background
@@ -67,8 +67,8 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - `Engine::start`의 아카이브 복구: 목표에서 멈춤, 일관 지점 검사(`ReplayFlush`가 minRecoveryPoint 기록), 새 timeline 분기(`fork_timeline`), 이전 timeline 세그먼트 삭제, `Engine::recovery_info`
 - `Engine::start_with(StartOptions{keep_wal})`, `Engine::backend`, `backup::Archiver`(완료 세그먼트 복사, archive_timeout, 종료 시 전환 후 아카이브)
 - `backup::base`: `BaseBackups::run(engine, root, label, conf)`(한 번에 하나, 실패 시 디렉토리 삭제), `copy_cluster`(WAL hold → 체크포인트 → 관계 파일 복사 → 끝 LSN → 세그먼트 → control), `Wal::set_hold`(archiver floor와 독립), `Engine::checkpoint_control`
-- 서버: 설정 archive_mode/archive_dir/archive_timeout/backup_directory(상대 경로는 데이터 디렉토리 기준, archive_mode=on이면 archive_dir 필수), main의 `start_with(keep_wal)`·Archiver 기동/정지(세션 종료 후, 체크포인트 전), SQL `pg_current_wal_lsn()`(바인드 시 flush 위치, text), `pg_switch_wal()`(블록 안에서도 실행), `mydb_base_backup(label)`(블록 안 25001, 미설정 55000, 중복 58P02). 두 함수는 FROM 형태에서 컬럼 이름·별칭 목록도 받는다
-- `mydb restore`(`backup::restore`): backup_label 확인, 대상은 없거나 빈 디렉토리, 아카이브 경로는 절대 경로로 바꿔 존재 확인, 복사 후 control에 요청 기록 → `Engine::start` → shutdown, 결과 출력. 실패하면 요청이 남아 `mydb server`가 이어서 한다. `sql::datum::parse_timestamp` 공개
+- 서버: 설정 archive_mode/archive_dir/archive_timeout/backup_directory(상대 경로는 데이터 디렉토리 기준, archive_mode=on이면 archive_dir 필수), main의 `start_with(keep_wal)`·Archiver 기동/정지(세션 종료 후, 체크포인트 전), SQL `pg_current_wal_lsn()`(바인드 시 flush 위치, text), `pg_switch_wal()`(블록 안에서도 실행), `tidemark_base_backup(label)`(블록 안 25001, 미설정 55000, 중복 58P02). 두 함수는 FROM 형태에서 컬럼 이름·별칭 목록도 받는다
+- `tidemark restore`(`backup::restore`): backup_label 확인, 대상은 없거나 빈 디렉토리, 아카이브 경로는 절대 경로로 바꿔 존재 확인, 복사 후 control에 요청 기록 → `Engine::start` → shutdown, 결과 출력. 실패하면 요청이 남아 `tidemark server`가 이어서 한다. `sql::datum::parse_timestamp` 공개
 - archiver(DESIGN r17): 아카이브에 같은 이름의 세그먼트가 있으면 내용 비교, 다르면 덮어쓰지 않고 WARNING(같은 오류는 한 번)과 로컬 보존. 비교는 이번 실행에서 처음 보는 세그먼트만
 - 통합 테스트 `tests/pitr.rs`(바이너리): archive on 서버 → 백업 → 변경 → LSN 기록 → DROP → 종료 → LSN 목표 복원(200행, 갱신 반영, timeline 2) → 끝까지 복원(DROP 재생, timeline 3) → 백업만으로 복원(100행, 같은 아카이브의 timeline 2 충돌 검출과 로컬 보존) → 도달 못 하는 목표 후 서버 기동 거부, 비어 있지 않은 대상, 백업 아닌 디렉토리
 
@@ -96,7 +96,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - 제약: ALTER TABLE ADD/DROP CONSTRAINT 없음 (r12). CHECK/DEFAULT는 문장마다 텍스트를 다시 파싱·바인딩한다 (캐시 없음). 이름 길이 63바이트 절단 없음. UNIQUE NULLS NOT DISTINCT 미지원.
 - 열 목록 없는 `INSERT INTO t SELECT * FROM 더 좁은 테이블`은 PG와 달리 오류 (VALUES와 명시적 select 목록은 PG처럼 앞 컬럼만 채움).
 - FK: NO ACTION도 행 단위 즉시 검사 (PG는 문장 끝 검사라 `UPDATE p SET id = id + 1`처럼 키를 밀어내는 문장이 PG에서는 되고 여기서는 실패할 수 있음, r13). 자식 쪽 검사도 행 단위라 한 INSERT 안에서 뒤 행을 참조하는 앞 행은 실패. MATCH FULL, DEFERRABLE, ALTER TABLE로 FK 추가 없음. 자식 인덱스가 없으면 부모 삭제마다 자식 전체 스캔.
-- (13단계에서 해소) 키 잠금 상한, lock_timeout, autovacuum 설정은 mydb.conf로 노출.
+- (13단계에서 해소) 키 잠금 상한, lock_timeout, autovacuum 설정은 tidemark.conf로 노출.
 - 통계(r14): 메모리에만 있어 재시작(정상 종료 포함)하면 초기화된다 (PG는 정상 종료 시 보존). vacuum이 덮어쓰는 동안 반영된 변경 일부가 사라질 수 있다(PG와 같은 경쟁). seq_scan/idx_scan 등 읽기 통계, n_mod_since_analyze, pg_stat_all_tables/sys 뷰 없음. 시각은 timestamp(UTC).
 - VACUUM은 테이블 하나 또는 전체만 (sqlparser가 `VACUUM a, b`와 `VACUUM (옵션)`을 파싱하지 못함). FULL 등 옵션 0A000. pg_stat_user_tables는 쓰기 시도 시 42P01(PG는 뷰 변경 오류).
 - autovacuum: 스레드 하나가 테이블을 순서대로 처리, 실행 중 충돌 lock 요청이 와도 스스로 취소하지 않음 (DDL이 기다림). 삽입 기반 autovacuum과 테이블별 설정 없음. 설정은 구조체로만 받음 (13단계에서 노출). 오류는 stderr.

@@ -61,7 +61,7 @@ pub struct DbOptions {
     /// Shown by SHOW max_connections (the server enforces it).
     pub max_connections: usize,
     pub max_key_locks: usize,
-    /// Where mydb_base_backup() writes (`None`: disabled, 55000).
+    /// Where tidemark_base_backup() writes (`None`: disabled, 55000).
     pub backup_directory: Option<PathBuf>,
     /// The server's configuration file, copied into base backups.
     pub config_file: Option<PathBuf>,
@@ -167,9 +167,9 @@ impl Database {
             db: self.clone(),
             state: State::Idle,
             settings: self.default_settings(),
-            user: "mydb".to_owned(),
-            database: "mydb".to_owned(),
-            pid: self.activity.register("mydb", "mydb"),
+            user: "tidemark".to_owned(),
+            database: "tidemark".to_owned(),
+            pid: self.activity.register("tidemark", "tidemark"),
         }
     }
 
@@ -660,7 +660,7 @@ impl Session {
                 self.fail()?;
                 Err(SqlError::new(
                     code::ACTIVE_SQL_TRANSACTION,
-                    "mydb_base_backup() cannot run inside a transaction block",
+                    "tidemark_base_backup() cannot run inside a transaction block",
                 ))
             }
             (State::Idle, Kind::Utility(Utility::BaseBackup { label, columns })) => {
@@ -743,7 +743,7 @@ impl Session {
         })
     }
 
-    /// mydb_base_backup(label) (DESIGN r16).
+    /// tidemark_base_backup(label) (DESIGN r16).
     fn base_backup(&self, label: &str, columns: Vec<(usize, String)>) -> Result<QueryResult> {
         let Some(root) = &self.db.backup_directory else {
             return Err(SqlError::new(

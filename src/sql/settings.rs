@@ -13,7 +13,7 @@ pub const SERVER_VERSION: &str = "18.0";
 /// `version()`.
 pub fn version_string() -> String {
     format!(
-        "PostgreSQL {SERVER_VERSION} (mydb {})",
+        "PostgreSQL {SERVER_VERSION} (tidemark {})",
         env!("CARGO_PKG_VERSION")
     )
 }

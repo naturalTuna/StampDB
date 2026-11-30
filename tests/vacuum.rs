@@ -6,19 +6,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mydb::access::btree::BTree;
-use mydb::access::btree::key::encode_key;
-use mydb::access::heap::{HeapFile, TmResult};
-use mydb::access::tuple::{Tid, TupleDesc, deform_tuple, form_tuple};
-use mydb::access::visibility::Me;
-use mydb::buffer::SingleModeFlush;
-use mydb::lock::{LockManager, WaitPolicy};
-use mydb::storage::backend::{FenceToken, FixedFence, RelFileId, StorageBackend};
-use mydb::storage::local::LocalDirBackend;
-use mydb::txn::{Isolation, Transaction, TransactionManager};
-use mydb::types::{DataType, Value};
-use mydb::vacuum::vacuum;
-use mydb::wal::{Engine, WalConfig, initdb};
+use tidemark::access::btree::BTree;
+use tidemark::access::btree::key::encode_key;
+use tidemark::access::heap::{HeapFile, TmResult};
+use tidemark::access::tuple::{Tid, TupleDesc, deform_tuple, form_tuple};
+use tidemark::access::visibility::Me;
+use tidemark::buffer::SingleModeFlush;
+use tidemark::lock::{LockManager, WaitPolicy};
+use tidemark::storage::backend::{FenceToken, FixedFence, RelFileId, StorageBackend};
+use tidemark::storage::local::LocalDirBackend;
+use tidemark::txn::{Isolation, Transaction, TransactionManager};
+use tidemark::types::{DataType, Value};
+use tidemark::vacuum::vacuum;
+use tidemark::wal::{Engine, WalConfig, initdb};
 
 const FENCE: FenceToken = FenceToken::new(1);
 const HEAP: RelFileId = RelFileId(16384);
@@ -163,7 +163,7 @@ impl Env {
         (ids, entries.len())
     }
 
-    fn vacuum(&self) -> mydb::vacuum::VacuumStats {
+    fn vacuum(&self) -> tidemark::vacuum::VacuumStats {
         let mut t = self.begin(Isolation::ReadCommitted);
         let s = vacuum(&self.heap, &[&self.idx], &mut t).unwrap();
         t.commit().unwrap();

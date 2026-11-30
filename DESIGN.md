@@ -4,6 +4,8 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r18 (2026-11-30)
+  - [수정] 프로젝트 이름을 mydb에서 Tidemark로 바꾼다: 크레이트·바이너리 `tidemark`, 설정 파일 `tidemark.conf`, SQL 함수 `tidemark_base_backup(label)`, version() 문자열, 내장 세션의 기본 사용자·DB 이름, 테스트 환경 변수(`TIDEMARK_*`). 이전 이력 항목의 이름은 당시 기록 그대로 둔다.
 - r17 (2026-11-30)
   - [수정] archiver: 아카이브에 같은 이름의 세그먼트가 이미 있으면 크기만 보고 건너뛰지 않고 내용을 비교한다. 같으면 건너뛰고, 다르면 덮어쓰지 않고 오류를 로그로 남기며 그 세그먼트부터는 로컬에 보존한다 (docs/notes.md의 아카이브 충돌 항목, 답변: 추천 (a)).
 - r16 (2026-11-30)
@@ -176,8 +178,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   한계: 전송 내용은 암호화되지 않는다 (신뢰할 수 있는 네트워크 전제). 비밀값 배포·교체는 운영자가 한다. 구현은 첫 노드 간 채널이 생기는 15단계.
 
 [서버 실행] (r15)
-- 바이너리 `mydb`: `mydb initdb -D <dir>`(클러스터 생성 + 기본 mydb.conf), `mydb server -D <dir> [-c 키=값]...`. 인자 해석은 직접 구현한다 (의존성 없음).
-- 설정 파일 `<dir>/mydb.conf`: PG 형식(`키 = 값`, `#` 주석, 작은따옴표 문자열, 단위 kB/MB/GB와 ms/s/min/h). 알 수 없는 키는 기동 오류. `-c`가 파일보다 우선한다.
+- 바이너리 `tidemark`: `tidemark initdb -D <dir>`(클러스터 생성 + 기본 tidemark.conf), `tidemark server -D <dir> [-c 키=값]...`. 인자 해석은 직접 구현한다 (의존성 없음).
+- 설정 파일 `<dir>/tidemark.conf`: PG 형식(`키 = 값`, `#` 주석, 작은따옴표 문자열, 단위 kB/MB/GB와 ms/s/min/h). 알 수 없는 키는 기동 오류. `-c`가 파일보다 우선한다.
 - 설정과 기본값: listen_addresses='localhost', port=5432, allowed_clients='', max_connections=100, shared_buffers=128MB(8kB 페이지 수로 환산, 단위 없으면 페이지 수),
   lock_timeout=0, deadlock_timeout=1s, max_key_locks=1000000, autovacuum=on, autovacuum_naptime=60s, autovacuum_vacuum_threshold=50, autovacuum_vacuum_scale_factor=0.2,
   checkpoint_timeout=5min, max_wal_size=256MB(체크포인트 유발 WAL 양), bgwriter_delay=200ms, bgwriter_lru_maxpages=100.
@@ -203,7 +205,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 [세션 설정] (r15)
 - SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(UTC만), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(0만), transaction_isolation(SHOW).
   알 수 없는 이름은 42704. SET은 트랜잭션과 무관하게 즉시 적용된다 (PG는 롤백되면 되돌림). SET LOCAL은 0A000.
-- version()은 'PostgreSQL 18.0 (mydb 0.1.0)', current_database(), current_user를 지원한다.
+- version()은 'PostgreSQL 18.0 (tidemark 0.1.0)', current_database(), current_user를 지원한다.
 - pg_stat_activity(pid, datname, usename, application_name, client_addr, backend_start, xact_start, state, query)와 pg_locks(locktype, relation, transactionid, mode, granted, pid)는 pg_stat_user_tables처럼 조회 시 계산하는 가상 relation이다.
 
 [데이터 타입]
@@ -489,15 +491,15 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 지금은 운영 노드에서 아카이브한다. 대기 사본 쪽 아카이브(ha_and_backup_design)는 15단계 이후 같은 archiver를 대기 사본에서 돌리는 방식으로 한다.
 
 [베이스 백업] (r16)
-- SQL 함수 mydb_base_backup(label)이 서버 쪽에서 backup_directory/label(새 디렉토리)에 백업을 쓴다. backup_directory가 비어 있으면 55000. label은 [A-Za-z0-9_.-]만. 트랜잭션 블록 안에서는 25001. 한 번에 하나.
+- SQL 함수 tidemark_base_backup(label)이 서버 쪽에서 backup_directory/label(새 디렉토리)에 백업을 쓴다. backup_directory가 비어 있으면 55000. label은 [A-Za-z0-9_.-]만. 트랜잭션 블록 안에서는 25001. 한 번에 하나.
   근거: 네트워크 백업(PG의 BASE_BACKUP 복제 명령)은 15단계의 노드 간 채널과 인증이 필요하다. trust 접속이 임의 경로에 쓰지 못하도록 설정된 디렉토리 아래로 한정한다 (PG의 --target=server, pg_write_server_files에 대응).
-- 절차: 현재 위치 이후 세그먼트 삭제를 막음 → 체크포인트(redo = 백업 시작점) → 관계 파일을 페이지 단위로 복사(실행 중 쓰기와 겹쳐 찢어진 페이지는 redo 이후 첫 변경의 FPI로 복구) → WAL flush, 그 위치가 백업 끝 → 시작점~끝의 세그먼트 복사 → 시작 체크포인트를 가리키고 백업 끝 LSN을 담은 control 파일 → backup_label(사람이 읽는 정보) → mydb.conf 복사.
+- 절차: 현재 위치 이후 세그먼트 삭제를 막음 → 체크포인트(redo = 백업 시작점) → 관계 파일을 페이지 단위로 복사(실행 중 쓰기와 겹쳐 찢어진 페이지는 redo 이후 첫 변경의 FPI로 복구) → WAL flush, 그 위치가 백업 끝 → 시작점~끝의 세그먼트 복사 → 시작 체크포인트를 가리키고 백업 끝 LSN을 담은 control 파일 → backup_label(사람이 읽는 정보) → tidemark.conf 복사.
   백업은 자체 완결이다: 필요한 WAL을 포함하므로 아카이브 없이 복원할 수 있다 (pg_basebackup -X fetch와 같음).
 - 반환: label, start_lsn, end_lsn (LSN은 PG 형식 'X/Y').
 
 [복원과 PITR] (r16)
-- `mydb restore -B <백업> -D <새 디렉토리> [--archive <dir>] [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS[.ffffff]'(UTC)]`: 백업을 복사하고 복구 요청(아카이브 경로, 목표)을 control 파일에 기록한 뒤 복구를 실행하고 정상 종료한다.
-  복구 요청이 control 파일에 남아 있으면(복원 중 중단) `mydb server`가 기동 시 이어서 한다.
+- `tidemark restore -B <백업> -D <새 디렉토리> [--archive <dir>] [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS[.ffffff]'(UTC)]`: 백업을 복사하고 복구 요청(아카이브 경로, 목표)을 control 파일에 기록한 뒤 복구를 실행하고 정상 종료한다.
+  복구 요청이 control 파일에 남아 있으면(복원 중 중단) `tidemark server`가 기동 시 이어서 한다.
   근거: 요청을 control 파일에 두면 "복구 완료 + 새 timeline 체크포인트 + 요청 삭제"가 control 파일 한 번의 쓰기로 원자적이다. PG의 recovery.signal은 파일 삭제와 control 갱신 사이의 창을 별도로 처리해야 한다.
 - 아카이브 복구 중에는 각 세그먼트를 아카이브에 있으면 아카이브에서(로컬에 덮어써서), 없으면 로컬에서 읽는다 (PG도 restore_command를 먼저 쓴다).
 - 목표: lsn은 그 위치 이전에 시작한 레코드까지, xid는 그 트랜잭션의 커밋/abort 레코드까지, 시각은 커밋 시각이 목표를 넘는 첫 커밋/abort 레코드 직전까지, 목표 없음은 읽을 수 있는 WAL 끝까지 재생한다 (PG recovery_target_inclusive=on). 목표에 닿지 못하고 WAL이 끝나면 오류(승격하지 않음).

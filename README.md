@@ -1,4 +1,4 @@
-# mydb
+# Tidemark
 
 Rust로 구현하는 학습용 OLTP 데이터베이스. PostgreSQL 와이어 프로토콜 호환을 목표로 하고, PG 방식 MVCC/WAL을 거쳐 공유 스토리지 기반 HA까지 확장한다.
 

@@ -1,4 +1,4 @@
-//! Server settings (DESIGN r15): `mydb.conf` in the data directory, in
+//! Server settings (DESIGN r15): `tidemark.conf` in the data directory, in
 //! PostgreSQL's format (`name = value`, `#` comments, single-quoted
 //! strings, memory and time units), overridden by `-c name=value`.
 
@@ -10,7 +10,7 @@ use crate::storage::page::PAGE_SIZE;
 use crate::wal::background::BackgroundConfig;
 
 /// Name of the settings file in the data directory.
-pub const CONFIG_FILE: &str = "mydb.conf";
+pub const CONFIG_FILE: &str = "tidemark.conf";
 
 /// Pins one session may hold at once (an estimate, used to size the
 /// buffer pool against max_connections).
@@ -126,7 +126,7 @@ pub struct Config {
     pub archive_dir: Option<String>,
     /// Force a segment switch after this long (zero: never).
     pub archive_timeout: Duration,
-    /// Where mydb_base_backup() writes (`None`: base backups disabled).
+    /// Where tidemark_base_backup() writes (`None`: base backups disabled).
     pub backup_directory: Option<String>,
 }
 
@@ -152,9 +152,9 @@ impl Default for Config {
     }
 }
 
-/// The text of a default `mydb.conf` (written by initdb).
+/// The text of a default `tidemark.conf` (written by initdb).
 pub const DEFAULT_FILE: &str = "\
-# mydb server settings (PostgreSQL format: name = value).
+# tidemark server settings (PostgreSQL format: name = value).
 # Clients on loopback addresses are always accepted (trust authentication).
 # Other clients need an entry in allowed_clients, e.g. '10.0.0.0/8, 192.168.1.7'.
 
@@ -176,7 +176,7 @@ pub const DEFAULT_FILE: &str = "\
 ";
 
 impl Config {
-    /// Applies the settings of a `mydb.conf` text.
+    /// Applies the settings of a `tidemark.conf` text.
     pub fn apply_file(&mut self, text: &str) -> Result<()> {
         for (n, line) in text.lines().enumerate() {
             if let Some((name, value)) = parse_line(line).map_err(|()| ConfigError::Syntax {

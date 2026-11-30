@@ -24,7 +24,7 @@ use crate::storage::page::Lsn;
 use crate::storage::{AlignedBuf, IO_ALIGN};
 use crate::txn::Xid;
 
-const MAGIC: u32 = 0x4D59_4442; // "MYDB"
+const MAGIC: u32 = 0x4D59_4442; // "TIDEMARK"
 const VERSION: u32 = 2;
 const CRC_OFF: usize = IO_ALIGN - 4;
 const PATH_OFF: usize = 76;
@@ -91,7 +91,7 @@ impl RecoveryTarget {
     }
 }
 
-/// A recovery to run at the next startup (`mydb restore`): it ends with a
+/// A recovery to run at the next startup (`tidemark restore`): it ends with a
 /// new timeline, which clears the request in the same control file write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryRequest {

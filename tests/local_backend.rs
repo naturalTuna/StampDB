@@ -3,9 +3,9 @@
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs
 //! (no O_DIRECT support on EL9 kernels).
 
-use mydb::storage::backend::{FenceToken, FileKey, RelFileId, StorageBackend};
-use mydb::storage::local::LocalDirBackend;
-use mydb::storage::{AlignedBuf, IO_ALIGN, StorageError};
+use tidemark::storage::backend::{FenceToken, FileKey, RelFileId, StorageBackend};
+use tidemark::storage::local::LocalDirBackend;
+use tidemark::storage::{AlignedBuf, IO_ALIGN, StorageError};
 
 const FENCE: FenceToken = FenceToken::new(1);
 const REL: FileKey = FileKey::Relation(RelFileId(16384));
@@ -148,7 +148,7 @@ fn list_returns_known_files_only() {
     be.create(FileKey::Control, FENCE).unwrap();
     std::fs::write(dir.path().join("rel").join("16384.tmp"), b"x").unwrap();
     std::fs::write(dir.path().join("wal").join("junk"), b"x").unwrap();
-    std::fs::write(dir.path().join("mydb.conf"), b"").unwrap();
+    std::fs::write(dir.path().join("tidemark.conf"), b"").unwrap();
     assert_eq!(be.list().unwrap(), vec![REL, wal, FileKey::Control]);
     be.remove(REL, FENCE).unwrap();
     assert_eq!(be.list().unwrap(), vec![wal, FileKey::Control]);

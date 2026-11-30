@@ -19,14 +19,14 @@ use pgwire::messages::{
     DecodeContext, PgWireBackendMessage as B, PgWireFrontendMessage as F, ProtocolVersion,
 };
 
-use mydb::buffer::SingleModeFlush;
-use mydb::lock::WaitPolicy;
-use mydb::server::Server;
-use mydb::server::config::Config;
-use mydb::sql::{Database, DbOptions};
-use mydb::storage::backend::FenceToken;
-use mydb::storage::local::LocalDirBackend;
-use mydb::wal::{Engine, WalConfig};
+use tidemark::buffer::SingleModeFlush;
+use tidemark::lock::WaitPolicy;
+use tidemark::server::Server;
+use tidemark::server::config::Config;
+use tidemark::sql::{Database, DbOptions};
+use tidemark::storage::backend::FenceToken;
+use tidemark::storage::local::LocalDirBackend;
+use tidemark::wal::{Engine, WalConfig};
 
 const FENCE: FenceToken = FenceToken::new(1);
 
@@ -53,7 +53,7 @@ fn start(tweak: impl FnOnce(&mut Config)) -> TestServer {
     };
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let backend = || Arc::new(LocalDirBackend::open(dir.path()).unwrap());
-    mydb::catalog::initdb(backend(), Arc::new(SingleModeFlush::new(FENCE)), wal).unwrap();
+    tidemark::catalog::initdb(backend(), Arc::new(SingleModeFlush::new(FENCE)), wal).unwrap();
     let engine = Arc::new(
         Engine::start(backend(), Arc::new(SingleModeFlush::new(FENCE)), wal, 256).unwrap(),
     );
@@ -520,12 +520,12 @@ fn shutdown_terminates_connections() {
     assert!(c.recv().is_none());
 }
 
-/// The `mydb` binary: initdb, server, SIGTERM, and a restart that keeps
+/// The `tidemark` binary: initdb, server, SIGTERM, and a restart that keeps
 /// the data.
 #[test]
 fn binary_initdb_server_and_sigterm() {
     use std::process::{Command, Stdio};
-    let bin = env!("CARGO_BIN_EXE_mydb");
+    let bin = env!("CARGO_BIN_EXE_tidemark");
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let data = dir.path().join("data");
     let st = Command::new(bin)
@@ -534,7 +534,7 @@ fn binary_initdb_server_and_sigterm() {
         .output()
         .unwrap();
     assert!(st.status.success(), "{st:?}");
-    assert!(data.join("mydb.conf").exists());
+    assert!(data.join("tidemark.conf").exists());
     let again = Command::new(bin)
         .args(["initdb", "-D"])
         .arg(&data)

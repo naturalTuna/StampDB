@@ -5,14 +5,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mydb::buffer::SingleModeFlush;
-use mydb::catalog::{Catalog, Column, initdb};
-use mydb::lock::{LockManager, WaitPolicy};
-use mydb::storage::backend::{FenceToken, StorageBackend};
-use mydb::storage::local::LocalDirBackend;
-use mydb::txn::{Isolation, Transaction, TransactionManager};
-use mydb::types::DataType;
-use mydb::wal::{Engine, WalConfig};
+use tidemark::buffer::SingleModeFlush;
+use tidemark::catalog::{Catalog, Column, initdb};
+use tidemark::lock::{LockManager, WaitPolicy};
+use tidemark::storage::backend::{FenceToken, StorageBackend};
+use tidemark::storage::local::LocalDirBackend;
+use tidemark::txn::{Isolation, Transaction, TransactionManager};
+use tidemark::types::DataType;
+use tidemark::wal::{Engine, WalConfig};
 
 const FENCE: FenceToken = FenceToken::new(1);
 

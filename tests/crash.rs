@@ -1,7 +1,7 @@
 //! kill -9 crash recovery test on the real O_DIRECT backend.
 //!
 //! `kill9_recovery` re-executes this test binary in worker mode
-//! (`kill9_worker` with `MYDB_CRASH_DIR` set). The worker inserts rows into
+//! (`kill9_worker` with `TIDEMARK_CRASH_DIR` set). The worker inserts rows into
 //! a heap and a B+Tree index with background checkpoints and writes
 //! running, flushes the WAL every few rows and reports `ACK n` (all ids
 //! below n are durable). The parent SIGKILLs it at a random moment,
@@ -16,16 +16,16 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mydb::access::btree::BTree;
-use mydb::access::btree::key::encode_key;
-use mydb::access::heap::HeapFile;
-use mydb::access::tuple::{Tid, TupleDesc, deform_tuple, form_tuple};
-use mydb::buffer::SingleModeFlush;
-use mydb::storage::backend::{FenceToken, FixedFence, RelFileId, StorageBackend};
-use mydb::storage::local::LocalDirBackend;
-use mydb::txn::{CommandId, Xid};
-use mydb::types::{DataType, Value};
-use mydb::wal::{Background, BackgroundConfig, Engine, WalConfig, initdb};
+use tidemark::access::btree::BTree;
+use tidemark::access::btree::key::encode_key;
+use tidemark::access::heap::HeapFile;
+use tidemark::access::tuple::{Tid, TupleDesc, deform_tuple, form_tuple};
+use tidemark::buffer::SingleModeFlush;
+use tidemark::storage::backend::{FenceToken, FixedFence, RelFileId, StorageBackend};
+use tidemark::storage::local::LocalDirBackend;
+use tidemark::txn::{CommandId, Xid};
+use tidemark::types::{DataType, Value};
+use tidemark::wal::{Background, BackgroundConfig, Engine, WalConfig, initdb};
 
 const HEAP: RelFileId = RelFileId(16384);
 const IDX: RelFileId = RelFileId(16385);
@@ -69,10 +69,10 @@ fn key(id: i64) -> Vec<u8> {
 /// Worker mode: insert forever, acknowledging durable prefixes.
 #[test]
 fn kill9_worker() {
-    let Ok(dir) = std::env::var("MYDB_CRASH_DIR") else {
+    let Ok(dir) = std::env::var("TIDEMARK_CRASH_DIR") else {
         return; // not in worker mode
     };
-    let mut next: i64 = std::env::var("MYDB_START_ID").unwrap().parse().unwrap();
+    let mut next: i64 = std::env::var("TIDEMARK_START_ID").unwrap().parse().unwrap();
     let engine = Arc::new(start(Path::new(&dir)));
     let _bg = Background::start(
         &engine,
@@ -160,7 +160,7 @@ fn random_below(n: u64) -> u64 {
 
 #[test]
 fn kill9_recovery() {
-    if std::env::var("MYDB_CRASH_DIR").is_ok() {
+    if std::env::var("TIDEMARK_CRASH_DIR").is_ok() {
         return; // the worker process runs only `kill9_worker`
     }
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -180,8 +180,8 @@ fn kill9_recovery() {
         let base = (round as i64 + 1) * ROUND_BASE;
         let mut child = Command::new(&exe)
             .args(["kill9_worker", "--exact", "--nocapture", "--test-threads=1"])
-            .env("MYDB_CRASH_DIR", dir)
-            .env("MYDB_START_ID", base.to_string())
+            .env("TIDEMARK_CRASH_DIR", dir)
+            .env("TIDEMARK_START_ID", base.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()

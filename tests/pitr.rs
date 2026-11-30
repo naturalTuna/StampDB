@@ -1,6 +1,6 @@
-//! Backup, WAL archive, and point-in-time recovery through the `mydb`
+//! Backup, WAL archive, and point-in-time recovery through the `tidemark`
 //! binary (DESIGN r16, r17): a server with archive_mode=on takes a base
-//! backup, changes and drops data, and `mydb restore` brings back the
+//! backup, changes and drops data, and `tidemark restore` brings back the
 //! state at an LSN, at the end of the archive, or of the backup alone.
 //!
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
@@ -19,9 +19,9 @@ use pgwire::messages::{
     DecodeContext, PgWireBackendMessage as B, PgWireFrontendMessage as F, ProtocolVersion,
 };
 
-const BIN: &str = env!("CARGO_BIN_EXE_mydb");
+const BIN: &str = env!("CARGO_BIN_EXE_tidemark");
 
-fn mydb(args: &[&str]) -> Output {
+fn tidemark(args: &[&str]) -> Output {
     Command::new(BIN).args(args).output().unwrap()
 }
 
@@ -29,7 +29,7 @@ fn p(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-/// A running `mydb server` with archiving into `arch` and base backups
+/// A running `tidemark server` with archiving into `arch` and base backups
 /// into `bk`; its stderr goes to `<data>.log`.
 struct Server {
     child: Child,
@@ -201,7 +201,7 @@ fn insert(c: &mut Client, ids: std::ops::Range<i32>) {
 fn restore(backup: &Path, dest: &Path, extra: &[&str]) -> Output {
     let mut args = vec!["restore", "-B", p(backup), "-D", p(dest)];
     args.extend_from_slice(extra);
-    mydb(&args)
+    tidemark(&args)
 }
 
 fn stdout(o: &Output) -> String {
@@ -217,7 +217,7 @@ fn backup_archive_and_point_in_time_recovery() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = |n: &str| t.path().join(n);
     let (data, arch, bk) = (dir("data"), dir("arch"), dir("bk"));
-    assert!(mydb(&["initdb", "-D", p(&data)]).status.success());
+    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
 
     // History: rows 0..100, base backup, 100..200 and an update, the
     // target LSN, then 200..300 and a DROP.
@@ -225,7 +225,7 @@ fn backup_archive_and_point_in_time_recovery() {
     let mut c = s.client();
     c.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
     insert(&mut c, 0..100);
-    let b = c.query("SELECT label, end_lsn FROM mydb_base_backup('b1')");
+    let b = c.query("SELECT label, end_lsn FROM tidemark_base_backup('b1')");
     assert_eq!(b[0][0], "b1");
     insert(&mut c, 100..200);
     c.query("UPDATE t SET v = 'changed' WHERE id = 5");
@@ -314,7 +314,7 @@ fn backup_archive_and_point_in_time_recovery() {
         "{}",
         stderr(&o)
     );
-    let o = mydb(&["server", "-D", p(&r4), "-c", "port=1"]);
+    let o = tidemark(&["server", "-D", p(&r4), "-c", "port=1"]);
     assert!(!o.status.success());
     assert!(stderr(&o).contains("recovery target"), "{}", stderr(&o));
     let o = restore(&backup, &r1, &[]);

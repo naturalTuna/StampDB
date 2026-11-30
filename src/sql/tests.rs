@@ -1353,7 +1353,7 @@ fn session_functions() {
         rows(&[&["alice", "alice", "shop", "public"]])
     );
     let v = q(&mut s, "SELECT version()");
-    assert!(v[0][0].starts_with("PostgreSQL 18.0 (mydb "), "{v:?}");
+    assert!(v[0][0].starts_with("PostgreSQL 18.0 (tidemark "), "{v:?}");
     assert_eq!(
         q(&mut s, "SELECT upper(current_user) || '!'"),
         rows(&[&["ALICE!"]])
@@ -1393,8 +1393,8 @@ fn pg_stat_activity_and_pg_locks() {
         act,
         vec![
             vec![pa.clone(), "alice".into(), "shop".into(), "app".into(), "idle in transaction".into(), "UPDATE t SET v = 1 WHERE id = 1".into(), "f".into()],
-            vec![pb.clone(), "mydb".into(), "mydb".into(), "".into(), "active".into(), "UPDATE t SET v = 2 WHERE id = 1".into(), "f".into()],
-            vec![pw, "mydb".into(), "mydb".into(), "".into(), "active".into(), "SELECT pid, usename, datname, application_name, state, query, xact_start IS NULL FROM pg_stat_activity ORDER BY pid".into(), "f".into()],
+            vec![pb.clone(), "tidemark".into(), "tidemark".into(), "".into(), "active".into(), "UPDATE t SET v = 2 WHERE id = 1".into(), "f".into()],
+            vec![pw, "tidemark".into(), "tidemark".into(), "".into(), "active".into(), "SELECT pid, usename, datname, application_name, state, query, xact_start IS NULL FROM pg_stat_activity ORDER BY pid".into(), "f".into()],
         ]
     );
     // a: RowExclusive on t and its index, its own xid; b: the same table
@@ -1544,8 +1544,8 @@ fn wal_functions() {
 
     // Base backups need backup_directory, and not in a block.
     for sql in [
-        "SELECT mydb_base_backup('b1')",
-        "SELECT * FROM mydb_base_backup('b1')",
+        "SELECT tidemark_base_backup('b1')",
+        "SELECT * FROM tidemark_base_backup('b1')",
     ] {
         assert_eq!(
             fails(&mut s, sql).code,
@@ -1554,11 +1554,11 @@ fn wal_functions() {
     }
     ok(&mut s, "BEGIN");
     assert_eq!(
-        fails(&mut s, "SELECT mydb_base_backup('b1')").code,
+        fails(&mut s, "SELECT tidemark_base_backup('b1')").code,
         code::ACTIVE_SQL_TRANSACTION
     );
     ok(&mut s, "ROLLBACK");
-    let stmt = &super::session::parse("SELECT * FROM mydb_base_backup('b1')").unwrap()[0];
+    let stmt = &super::session::parse("SELECT * FROM tidemark_base_backup('b1')").unwrap()[0];
     let cols: Vec<String> = s
         .describe(stmt)
         .unwrap()
@@ -1567,7 +1567,7 @@ fn wal_functions() {
         .map(|c| c.name)
         .collect();
     assert_eq!(cols, ["label", "start_lsn", "end_lsn"]);
-    let stmt = &super::session::parse("SELECT end_lsn AS e, label FROM mydb_base_backup('b1')")
+    let stmt = &super::session::parse("SELECT end_lsn AS e, label FROM tidemark_base_backup('b1')")
         .unwrap()[0];
     let cols: Vec<String> = s
         .describe(stmt)
@@ -1578,7 +1578,7 @@ fn wal_functions() {
         .collect();
     assert_eq!(cols, ["e", "label"]);
     assert_eq!(
-        fails(&mut s, "SELECT nope FROM mydb_base_backup('b1')").code,
+        fails(&mut s, "SELECT nope FROM tidemark_base_backup('b1')").code,
         code::UNDEFINED_COLUMN
     );
     let r = s

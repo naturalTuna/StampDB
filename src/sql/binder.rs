@@ -99,8 +99,8 @@ pub enum Utility {
     SwitchWal {
         columns: Vec<String>,
     },
-    /// `SELECT mydb_base_backup('label')` or `SELECT ... FROM
-    /// mydb_base_backup('label')` (DESIGN r16). `columns`: (index in
+    /// `SELECT tidemark_base_backup('label')` or `SELECT ... FROM
+    /// tidemark_base_backup('label')` (DESIGN r16). `columns`: (index in
     /// [`BACKUP_COLUMNS`], output name).
     BaseBackup {
         label: String,
@@ -747,7 +747,7 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
             }
             _ => Err(no_func("pg_switch_wal")),
         },
-        "mydb_base_backup" => match args {
+        "tidemark_base_backup" => match args {
             Some([arg]) => match string_arg(arg) {
                 Some(label) => {
                     let columns = if in_from {
@@ -764,16 +764,16 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
                     Ok(Some(Utility::BaseBackup { label, columns }))
                 }
                 None => Err(SqlError::unsupported(
-                    "mydb_base_backup() takes a string literal label",
+                    "tidemark_base_backup() takes a string literal label",
                 )),
             },
-            _ => Err(no_func("mydb_base_backup")),
+            _ => Err(no_func("tidemark_base_backup")),
         },
         _ => Ok(None),
     }
 }
 
-/// Result columns of mydb_base_backup().
+/// Result columns of tidemark_base_backup().
 pub const BACKUP_COLUMNS: [&str; 3] = ["label", "start_lsn", "end_lsn"];
 
 /// The columns a select list picks from a function's result columns
@@ -2618,11 +2618,11 @@ impl<'a> Binder<'a> {
             ast::FunctionArguments::List(l) => l.args.is_empty() && l.clauses.is_empty(),
             _ => false,
         };
-        let user = self.env.map_or("mydb", |e| e.user);
+        let user = self.env.map_or("tidemark", |e| e.user);
         let text = |s: &str| Some(Value::Text(s.to_owned()));
         match name {
             "version" if empty => Some(Value::Text(super::settings::version_string())),
-            "current_database" if empty => text(self.env.map_or("mydb", |e| e.database)),
+            "current_database" if empty => text(self.env.map_or("tidemark", |e| e.database)),
             "current_schema" if empty || no_parens => text("public"),
             "current_user" | "session_user" | "user" if no_parens => text(user),
             "pg_current_wal_lsn" if empty => Some(Value::Text(

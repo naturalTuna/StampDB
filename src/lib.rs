@@ -1,4 +1,4 @@
-//! mydb: an educational OLTP database with PostgreSQL wire compatibility.
+//! Tidemark: an educational OLTP database with PostgreSQL wire compatibility.
 
 pub mod access;
 pub mod backup;

@@ -1,9 +1,9 @@
-//! `mydb`: one binary with subcommands (DESIGN r15).
+//! `tidemark`: one binary with subcommands (DESIGN r15).
 //!
 //! ```text
-//! mydb initdb -D <dir>
-//! mydb server -D <dir> [-c name=value]...
-//! mydb restore -B <backup> -D <dir> [--archive <dir>]
+//! tidemark initdb -D <dir>
+//! tidemark server -D <dir> [-c name=value]...
+//! tidemark restore -B <backup> -D <dir> [--archive <dir>]
 //!              [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS']
 //! ```
 
@@ -12,29 +12,29 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mydb::backup::Archiver;
-use mydb::buffer::SingleModeFlush;
-use mydb::lock::WaitPolicy;
-use mydb::server::Server;
-use mydb::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
-use mydb::server::log::log;
-use mydb::sql::{Autovacuum, Database, DbOptions};
-use mydb::storage::backend::FenceToken;
-use mydb::storage::local::LocalDirBackend;
-use mydb::wal::{ArchiveDir, Background, Engine, StartOptions, WalConfig};
+use tidemark::backup::Archiver;
+use tidemark::buffer::SingleModeFlush;
+use tidemark::lock::WaitPolicy;
+use tidemark::server::Server;
+use tidemark::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
+use tidemark::server::log::log;
+use tidemark::sql::{Autovacuum, Database, DbOptions};
+use tidemark::storage::backend::FenceToken;
+use tidemark::storage::local::LocalDirBackend;
+use tidemark::wal::{ArchiveDir, Background, Engine, StartOptions, WalConfig};
 
 /// The fencing token of a single-mode server (DESIGN: ignored there).
 const FENCE: FenceToken = FenceToken::new(1);
 
 const USAGE: &str = "\
 usage:
-  mydb initdb -D <dir>                      create a database cluster
-  mydb server -D <dir> [-c name=value]...   run the server
-  mydb restore -B <backup> -D <dir> [--archive <dir>]
+  tidemark initdb -D <dir>                      create a database cluster
+  tidemark server -D <dir> [-c name=value]...   run the server
+  tidemark restore -B <backup> -D <dir> [--archive <dir>]
        [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS[.ffffff]']
                                             restore a base backup into a new directory
                                             (point-in-time recovery; times are UTC)
-  mydb --version";
+  tidemark --version";
 
 /// Set by SIGINT / SIGTERM.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
         Some("server") => parse_args(&args[1..]).and_then(|(dir, opts)| server(&dir, &opts)),
         Some("restore") => restore(&args[1..]),
         Some("--version" | "-V") => {
-            println!("mydb {}", env!("CARGO_PKG_VERSION"));
+            println!("tidemark {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         _ => Err(USAGE.to_owned()),
@@ -83,7 +83,7 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
     ))
 }
 
-/// `mydb restore`: copies the backup, records the recovery request, runs
+/// `tidemark restore`: copies the backup, records the recovery request, runs
 /// the recovery, and shuts down cleanly (DESIGN r16).
 fn restore(args: &[String]) -> Result<(), String> {
     let mut backup = None;
@@ -110,8 +110,8 @@ fn restore(args: &[String]) -> Result<(), String> {
     let backup = backup.ok_or_else(|| format!("no backup directory (-B)\n{USAGE}"))?;
     let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
     let target =
-        mydb::backup::restore::parse_target(lsn.as_deref(), xid.as_deref(), time.as_deref())?;
-    mydb::backup::restore::prepare(
+        tidemark::backup::restore::parse_target(lsn.as_deref(), xid.as_deref(), time.as_deref())?;
+    tidemark::backup::restore::prepare(
         Path::new(&backup),
         &dir,
         archive.as_deref().map(Path::new),
@@ -134,7 +134,7 @@ fn restore(args: &[String]) -> Result<(), String> {
     .map_err(|e| {
         format!(
             "recovery failed: {e}\n(the request stays in the control file: fix the cause and run \
-             mydb server -D {}, or restore again into a new directory)",
+             tidemark server -D {}, or restore again into a new directory)",
             dir.display()
         )
     })?;
@@ -162,7 +162,7 @@ fn initdb(dir: &Path) -> Result<(), String> {
         ));
     }
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
-    mydb::catalog::initdb(
+    tidemark::catalog::initdb(
         backend,
         Arc::new(SingleModeFlush::new(FENCE)),
         WalConfig::default(),
