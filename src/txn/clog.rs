@@ -41,10 +41,12 @@ const BITS_ABORTED: u8 = 0b10;
 /// transaction concerned.
 pub mod xact_info {
     /// Block 0: the CLOG page; redo marks the xid committed. Main data:
+    /// the commit time (i64 LE, microseconds since 2000-01-01 UTC), then
     /// relation files to delete (u32 each), the transaction's DROPs.
     pub const COMMIT: u8 = 0;
-    /// Block 0: the CLOG page; redo marks the xid aborted. Main data:
-    /// relation files to delete (u32 each), the transaction's CREATEs.
+    /// Block 0: the CLOG page; redo marks the xid aborted. Main data: the
+    /// abort time, then relation files to delete (u32 each), the
+    /// transaction's CREATEs.
     pub const ABORT: u8 = 1;
     /// Block 0 (will-init): a new, all-in-progress CLOG page.
     pub const ZERO_PAGE: u8 = 2;
@@ -160,7 +162,8 @@ impl Clog {
         page.mark_dirty();
         let mut rec = Record::new(RmgrId::Xact, info);
         rec.xid = xid;
-        rec.main = encode_rels(drop);
+        rec.main = crate::stats::now_micros().to_le_bytes().to_vec();
+        rec.main.extend(encode_rels(drop));
         rec.blocks.push(BlockRef::new(CLOG_REL, blk));
         log_and_stamp(self.pool.wal(), rec, &mut [&mut page[..]]);
         Ok(crate::storage::page::page_lsn(&page))
@@ -171,13 +174,28 @@ fn encode_rels(rels: &[RelFileId]) -> Vec<u8> {
     rels.iter().flat_map(|r| r.0.to_le_bytes()).collect()
 }
 
+/// Whether `rec` is a COMMIT or ABORT record.
+pub fn is_outcome(rec: &Record) -> bool {
+    rec.rmgr == RmgrId::Xact && (rec.info == xact_info::COMMIT || rec.info == xact_info::ABORT)
+}
+
+/// The time of a COMMIT or ABORT record (microseconds since 2000-01-01).
+pub fn outcome_time(rec: &Record) -> Option<i64> {
+    if !is_outcome(rec) {
+        return None;
+    }
+    let b: [u8; 8] = rec.main.get(..8)?.try_into().ok()?;
+    Some(i64::from_le_bytes(b))
+}
+
 /// Relation files a COMMIT or ABORT record deletes.
 pub fn dropped_rels(rec: &Record) -> Vec<RelFileId> {
-    if rec.rmgr != RmgrId::Xact || !(rec.info == xact_info::COMMIT || rec.info == xact_info::ABORT)
-    {
+    if !is_outcome(rec) {
         return Vec::new();
     }
     rec.main
+        .get(8..)
+        .unwrap_or_default()
         .as_chunks::<4>()
         .0
         .iter()
@@ -221,5 +239,17 @@ mod tests {
         assert_eq!(position(Xid(XIDS_PER_PAGE - 1)).0, PAGE_SIZE - 1);
         assert_eq!(page_of(Xid(XIDS_PER_PAGE)), BlockNumber(1));
         PageHeader::decode(&page).unwrap();
+    }
+
+    #[test]
+    fn outcome_record_carries_time_and_drops() {
+        let mut rec = Record::new(RmgrId::Xact, xact_info::COMMIT);
+        rec.main = 77i64.to_le_bytes().to_vec();
+        rec.main.extend(encode_rels(&[RelFileId(5), RelFileId(9)]));
+        assert_eq!(outcome_time(&rec), Some(77));
+        assert_eq!(dropped_rels(&rec), [RelFileId(5), RelFileId(9)]);
+        rec.info = xact_info::ZERO_PAGE;
+        assert_eq!(outcome_time(&rec), None);
+        assert!(dropped_rels(&rec).is_empty());
     }
 }

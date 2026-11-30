@@ -107,6 +107,8 @@ pub fn initdb(
             redo,
             next_xid: Xid::FIRST,
             next_oid: FIRST_OID,
+            backup_end: Lsn::INVALID,
+            recovery: None,
         },
     )?;
     Ok(())
@@ -217,7 +219,7 @@ impl Engine {
 
     /// Current control file contents.
     pub fn control_data(&self) -> ControlData {
-        self.control.lock().1
+        self.control.lock().1.clone()
     }
 
     /// Allocates a new OID (never reused, even after a crash, once anything
@@ -265,7 +267,7 @@ impl Engine {
         ctl.1.redo = redo;
         ctl.1.next_xid = self.txn.next_xid();
         ctl.1.next_oid = self.oids.lock().logged_upto;
-        let data = ctl.1;
+        let data = ctl.1.clone();
         ctl.0.write(&data);
         drop(ctl);
         // Segments before the redo point are no longer needed.
@@ -279,7 +281,7 @@ impl Engine {
         self.checkpoint()?;
         let mut ctl = self.control.lock();
         ctl.1.state = DbState::Shutdown;
-        let data = ctl.1;
+        let data = ctl.1.clone();
         ctl.0.write(&data);
         Ok(())
     }
