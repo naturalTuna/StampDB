@@ -141,6 +141,15 @@ pub struct Config {
     pub allowed_standbys: Vec<Cidr>,
     /// A standby silent for this long is disconnected (zero: never).
     pub wal_sender_timeout: Duration,
+    /// The primary's replication address `host:port` (standby side,
+    /// PostgreSQL's primary_conninfo reduced to an address).
+    pub primary_address: Option<String>,
+    /// A primary silent for this long is given up on (zero: never).
+    pub wal_receiver_timeout: Duration,
+    /// Pause before the WAL receiver connects again.
+    pub wal_retrieve_retry_interval: Duration,
+    /// Name of this server (sent by a standby's WAL receiver).
+    pub cluster_name: Option<String>,
 }
 
 impl Default for Config {
@@ -166,6 +175,10 @@ impl Default for Config {
             replication_secret_file: None,
             allowed_standbys: Vec::new(),
             wal_sender_timeout: Duration::from_secs(60),
+            primary_address: None,
+            wal_receiver_timeout: Duration::from_secs(60),
+            wal_retrieve_retry_interval: Duration::from_secs(5),
+            cluster_name: None,
         }
     }
 }
@@ -198,6 +211,12 @@ pub const DEFAULT_FILE: &str = "\
 #replication_secret_file = ''
 #allowed_standbys = ''
 #wal_sender_timeout = 60s
+# Standby side (a cluster made with tidemark restore --standby); the
+# secret is read from replication_secret_file.
+#primary_address = ''                 # host:port of the primary's replication port
+#wal_receiver_timeout = 60s
+#wal_retrieve_retry_interval = 5s
+#cluster_name = ''
 ";
 
 impl Config {
@@ -320,6 +339,28 @@ impl Config {
             "wal_sender_timeout" => {
                 self.wal_sender_timeout = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
             }
+            "primary_address" => {
+                self.primary_address = match v {
+                    "" => None,
+                    // host:port with a numeric port ([v6]:port included).
+                    a if a
+                        .rsplit_once(':')
+                        .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()) =>
+                    {
+                        Some(a.to_owned())
+                    }
+                    _ => return Err(bad()),
+                };
+            }
+            "wal_receiver_timeout" => {
+                self.wal_receiver_timeout = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
+            }
+            "wal_retrieve_retry_interval" => {
+                self.wal_retrieve_retry_interval = time(v, Duration::from_millis(1))
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(bad)?;
+            }
+            "cluster_name" => self.cluster_name = (!v.is_empty()).then(|| v.to_owned()),
             _ => return Err(ConfigError::UnknownParameter(name.to_owned())),
         }
         Ok(())
@@ -580,6 +621,32 @@ mod tests {
         assert!(c.wal_sender_timeout.is_zero());
         assert!(c.apply_option("allowed_standbys=nope").is_err());
         assert!(c.apply_option("max_wal_senders=-1").is_err());
+    }
+
+    #[test]
+    fn standby_settings() {
+        let mut c = Config::default();
+        assert_eq!(c.primary_address, None);
+        assert_eq!(c.wal_retrieve_retry_interval, Duration::from_secs(5));
+        c.apply_file(
+            "primary_address = 'db1.example:5433'\n\
+             wal_receiver_timeout = 0\n\
+             wal_retrieve_retry_interval = 200ms\n\
+             cluster_name = 'replica1'\n",
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.primary_address.as_deref(), Some("db1.example:5433"));
+        assert!(c.wal_receiver_timeout.is_zero());
+        assert_eq!(c.wal_retrieve_retry_interval, Duration::from_millis(200));
+        assert_eq!(c.cluster_name.as_deref(), Some("replica1"));
+        c.apply_option("primary_address=[::1]:6000").unwrap();
+        c.apply_option("primary_address=''").unwrap();
+        assert_eq!(c.primary_address, None);
+        for v in ["db1", "db1:x", ":5433", "db1:70000"] {
+            assert!(c.set("primary_address", v).is_err(), "{v}");
+        }
+        assert!(c.set("wal_retrieve_retry_interval", "0").is_err());
     }
 
     #[test]

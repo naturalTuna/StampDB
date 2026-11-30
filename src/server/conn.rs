@@ -78,7 +78,8 @@ struct Portal {
 }
 
 /// Serves one client until it disconnects.
-pub fn serve(db: &Arc<Database>, shared: &Shared, stream: TcpStream, peer: SocketAddr) {
+/// Without a database (a standby) every client is refused after startup.
+pub fn serve(db: Option<&Arc<Database>>, shared: &Shared, stream: TcpStream, peer: SocketAddr) {
     let mut c = Conn {
         stream,
         input: BytesMut::with_capacity(8192),
@@ -143,12 +144,20 @@ impl Conn {
     }
 
     fn fatal(&mut self, code: &str, msg: &str) -> Result<()> {
-        self.send(B::ErrorResponse(ErrorResponse::new(vec![
+        self.fatal_detail(code, msg, None)
+    }
+
+    fn fatal_detail(&mut self, code: &str, msg: &str, detail: Option<&str>) -> Result<()> {
+        let mut fields = vec![
             (b'S', "FATAL".to_owned()),
             (b'V', "FATAL".to_owned()),
             (b'C', code.to_owned()),
             (b'M', msg.to_owned()),
-        ])))?;
+        ];
+        if let Some(d) = detail {
+            fields.push((b'D', d.to_owned()));
+        }
+        self.send(B::ErrorResponse(ErrorResponse::new(fields)))?;
         self.flush()
     }
 
@@ -174,7 +183,7 @@ impl Conn {
     /// The startup handshake; `None` if the connection ends during it.
     fn startup(
         &mut self,
-        db: &Arc<Database>,
+        db: Option<&Arc<Database>>,
         shared: &Shared,
         peer: SocketAddr,
     ) -> Result<Option<Session>> {
@@ -232,6 +241,15 @@ impl Conn {
             self.fatal("57P03", "the database system is shutting down")?;
             return Ok(None);
         }
+        let Some(db) = db else {
+            // PostgreSQL's wording for a standby with hot_standby = off.
+            self.fatal_detail(
+                "57P03",
+                "the database system is not accepting connections",
+                Some("Hot standby mode is disabled."),
+            )?;
+            return Ok(None);
+        };
         if !shared.cfg.allows(peer.ip()) {
             let host = crate::server::config::canonical(peer.ip());
             self.fatal(

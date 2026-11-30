@@ -5,25 +5,34 @@
 //! tidemark server -D <dir> [-c name=value]...
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>]
 //!              [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS']
+//! tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
 //! ```
+//!
+//! `tidemark server` on a cluster made with `--standby` runs as a standby
+//! (DESIGN r19): it replays the WAL streamed from primary_address and
+//! refuses clients.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tidemark::backup::Archiver;
 use tidemark::buffer::SingleModeFlush;
 use tidemark::lock::WaitPolicy;
 use tidemark::replication::auth::read_secret_file;
+use tidemark::replication::receiver::{ReceiverConfig, WalReceiver};
 use tidemark::replication::sender::{SenderConfig, WalSenders};
 use tidemark::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
 use tidemark::server::log::log;
 use tidemark::server::{Server, socket_addrs};
 use tidemark::sql::{Autovacuum, Database, DbOptions};
-use tidemark::storage::backend::FenceToken;
+use tidemark::storage::backend::{FenceToken, FixedFence};
 use tidemark::storage::local::LocalDirBackend;
-use tidemark::wal::{ArchiveDir, Background, Engine, StartOptions, WalConfig};
+use tidemark::storage::page::Lsn;
+use tidemark::wal::control::RecoveryTarget;
+use tidemark::wal::{ArchiveDir, Background, Engine, Standby, StartOptions, WalConfig};
 
 /// The fencing token of a single-mode server (DESIGN: ignored there).
 const FENCE: FenceToken = FenceToken::new(1);
@@ -36,6 +45,9 @@ usage:
        [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS[.ffffff]']
                                             restore a base backup into a new directory
                                             (point-in-time recovery; times are UTC)
+  tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
+                                            make a standby from a base backup
+                                            (then set primary_address and run the server)
   tidemark --version";
 
 /// Set by SIGINT / SIGTERM.
@@ -92,9 +104,14 @@ fn restore(args: &[String]) -> Result<(), String> {
     let mut dir = None;
     let mut archive = None;
     let (mut lsn, mut xid, mut time) = (None, None, None);
+    let mut standby = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
+            "--standby" => {
+                standby = true;
+                continue;
+            }
             "-B" => &mut backup,
             "-D" => &mut dir,
             "--archive" => &mut archive,
@@ -111,8 +128,14 @@ fn restore(args: &[String]) -> Result<(), String> {
     }
     let backup = backup.ok_or_else(|| format!("no backup directory (-B)\n{USAGE}"))?;
     let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
-    let target =
-        tidemark::backup::restore::parse_target(lsn.as_deref(), xid.as_deref(), time.as_deref())?;
+    let target = if standby {
+        if lsn.is_some() || xid.is_some() || time.is_some() {
+            return Err("a standby has no recovery target".to_owned());
+        }
+        RecoveryTarget::Standby
+    } else {
+        tidemark::backup::restore::parse_target(lsn.as_deref(), xid.as_deref(), time.as_deref())?
+    };
     tidemark::backup::restore::prepare(
         Path::new(&backup),
         &dir,
@@ -120,6 +143,16 @@ fn restore(args: &[String]) -> Result<(), String> {
         target,
     )
     .map_err(|e| e.to_string())?;
+    if standby {
+        // Recovery is the standby's job: it starts with tidemark server.
+        println!(
+            "standby created in {}: set primary_address (and replication_secret_file) in its \
+             {CONFIG_FILE}, then run tidemark server -D {}",
+            dir.display(),
+            dir.display()
+        );
+        return Ok(());
+    }
     log(
         "LOG",
         None,
@@ -192,9 +225,28 @@ fn load_config(dir: &Path, opts: &[String]) -> Result<Config, String> {
     Ok(cfg)
 }
 
+fn install_signal_handlers() {
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: the handler only stores to an atomic, which is
+        // async-signal-safe; the function pointer has the signature
+        // signal(2) expects.
+        unsafe {
+            libc::signal(
+                sig,
+                on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+        }
+    }
+}
+
 fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(dir, opts)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
+    if Standby::requested(backend.clone(), Arc::new(FixedFence(FENCE)))
+        .map_err(|e| e.to_string())?
+    {
+        return standby(dir, backend, cfg);
+    }
     log("LOG", None, "starting (recovering from WAL if needed)");
     // Relative paths in the settings are under the data directory.
     let archive = match &cfg.archive_dir {
@@ -258,17 +310,7 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    for sig in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: the handler only stores to an atomic, which is
-        // async-signal-safe; the function pointer has the signature
-        // signal(2) expects.
-        unsafe {
-            libc::signal(
-                sig,
-                on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
-            );
-        }
-    }
+    install_signal_handlers();
     let senders = start_senders(dir, &engine, &cfg)?;
     let server = Server::bind(db, cfg).map_err(|e| e.to_string())?;
     log("LOG", None, "ready to accept connections");
@@ -287,6 +329,105 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
         // After the shutdown checkpoint, so that the standbys get it.
         s.stop();
     }
+    log("LOG", None, "database system is shut down");
+    Ok(())
+}
+
+/// A standby (DESIGN r19): replays the local WAL, streams the primary's
+/// WAL from primary_address, keeps replaying it, and refuses clients.
+/// Stops on SIGINT/SIGTERM with a restartpoint, or with an error when
+/// replay fails (like PostgreSQL's startup process failing).
+fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(), String> {
+    let primary = cfg
+        .primary_address
+        .clone()
+        .ok_or("a standby needs primary_address")?;
+    let file = cfg
+        .replication_secret_file
+        .as_ref()
+        .ok_or("a standby needs replication_secret_file")?;
+    let path = dir.join(file);
+    let secret = read_secret_file(&path)
+        .map_err(|e| format!("replication secret {}: {e}", path.display()))?;
+    if cfg.archive_mode {
+        log(
+            "LOG",
+            None,
+            "archive_mode is ignored on a standby (the primary archives)",
+        );
+    }
+    if cfg.max_wal_senders > 0 {
+        log(
+            "LOG",
+            None,
+            "max_wal_senders is ignored on a standby (no cascading replication)",
+        );
+    }
+    log("LOG", None, "entering standby mode");
+    let standby = Standby::start(
+        backend,
+        Arc::new(SingleModeFlush::new(FENCE)),
+        WalConfig::default(),
+        cfg.shared_buffers,
+        cfg.background.checkpoint_timeout,
+    )
+    .map_err(|e| e.to_string())?;
+    let receiver = WalReceiver::start(
+        standby.wal().clone(),
+        ReceiverConfig {
+            primary,
+            secret,
+            name: cfg
+                .cluster_name
+                .clone()
+                .unwrap_or_else(|| "walreceiver".to_owned()),
+            retry: cfg.wal_retrieve_retry_interval,
+            timeout: cfg.wal_receiver_timeout,
+        },
+        standby.replayed(),
+    )
+    .map_err(|e| format!("WAL receiver: {e}"))?;
+    install_signal_handlers();
+    let server = Server::bind_standby(cfg).map_err(|e| e.to_string())?;
+    let mut consistent = false;
+    let failure = std::thread::scope(|s| {
+        // Passes the replay position to the receiver's feedback and stops
+        // the listener when replay fails.
+        let watcher = s.spawn(|| {
+            while !STOP.load(Ordering::SeqCst) {
+                let at = standby.replayed();
+                receiver.set_replayed(at);
+                if !consistent && standby.consistent() {
+                    consistent = true;
+                    log(
+                        "LOG",
+                        None,
+                        &format!("consistent recovery state reached at {at}"),
+                    );
+                }
+                if let Some(e) = standby.error() {
+                    STOP.store(true, Ordering::SeqCst);
+                    return Some(e);
+                }
+                standby.wait_replayed(Lsn(at.0 + 1), Duration::from_millis(100));
+            }
+            None
+        });
+        let r = server.run(&STOP);
+        // The watcher ends once STOP is set (it may have set it).
+        STOP.store(true, Ordering::SeqCst);
+        let failure = watcher.join().ok().flatten();
+        r.map(|()| failure)
+    })
+    .map_err(|e| e.to_string())?;
+    log("LOG", None, "shutting down");
+    receiver.stop();
+    // A last restartpoint, so that a restart replays little.
+    let stopped = standby.stop();
+    if let Some(e) = failure {
+        return Err(format!("standby replay failed: {e}"));
+    }
+    stopped.map_err(|e| format!("standby: {e}"))?;
     log("LOG", None, "database system is shut down");
     Ok(())
 }
@@ -318,7 +459,7 @@ fn start_senders(
             // A standby answers every keepalive, so half the timeout
             // leaves room for one lost round (PostgreSQL does the same).
             keepalive: if timeout.is_zero() {
-                std::time::Duration::from_secs(10)
+                Duration::from_secs(10)
             } else {
                 timeout / 2
             },

@@ -174,6 +174,15 @@ impl Replayer {
 }
 
 impl Standby {
+    /// Whether the cluster's control file asks for standby mode.
+    pub fn requested(
+        backend: Arc<dyn StorageBackend>,
+        fence: Arc<dyn FenceSource>,
+    ) -> Result<bool> {
+        let (_, data) = ControlFile::open(backend, fence)?;
+        Ok(matches!(&data.recovery, Some(r) if r.target == RecoveryTarget::Standby))
+    }
+
     /// Starts a standby on a cluster made for it: replays the local WAL,
     /// then keeps replaying what is appended to [`Standby::wal`]. A
     /// restartpoint is made at most once per `restartpoint_interval`
@@ -456,6 +465,9 @@ mod tests {
         p.create_relation(HEAP).unwrap();
         insert(&p, 0, 100);
         let sm = make_standby(&p);
+        let fence = || -> Arc<dyn FenceSource> { Arc::new(FixedFence(FENCE)) };
+        assert!(Standby::requested(sm.clone(), fence()).unwrap());
+        assert!(!Standby::requested(pm.clone(), fence()).unwrap());
         // A normal start refuses a standby.
         assert!(matches!(engine(&sm), Err(RecoveryError::IsStandby)));
 

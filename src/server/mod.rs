@@ -44,7 +44,8 @@ pub struct Shared {
 
 /// A bound server.
 pub struct Server {
-    db: Arc<Database>,
+    /// `None` on a standby: clients are refused (no hot standby).
+    db: Option<Arc<Database>>,
     shared: Arc<Shared>,
     listeners: Vec<TcpListener>,
 }
@@ -52,6 +53,17 @@ pub struct Server {
 impl Server {
     /// Binds the sockets of `cfg.listen_addresses` (port 0: any port).
     pub fn bind(db: Arc<Database>, cfg: Config) -> io::Result<Self> {
+        Self::bind_with(Some(db), cfg)
+    }
+
+    /// Binds the client port of a standby, which refuses every client
+    /// after its startup packet (FATAL 57P03, like PostgreSQL with
+    /// hot_standby = off).
+    pub fn bind_standby(cfg: Config) -> io::Result<Self> {
+        Self::bind_with(None, cfg)
+    }
+
+    fn bind_with(db: Option<Arc<Database>>, cfg: Config) -> io::Result<Self> {
         let mut listeners = Vec::new();
         for addr in listen_socket_addrs(&cfg)? {
             match TcpListener::bind(addr) {
@@ -143,7 +155,7 @@ impl Server {
         let r = std::thread::Builder::new()
             .name(format!("conn-{id}"))
             .spawn(move || {
-                conn::serve(&db, &shared, stream, peer);
+                conn::serve(db.as_ref(), &shared, stream, peer);
                 shared.conns.lock().remove(&id);
             });
         if r.is_err() {
