@@ -1,14 +1,14 @@
 # 진행 상황
 
-마지막 갱신: 2026-11-29 (1단계 13번 완료 = 1단계 완료)
+마지막 갱신: 2026-11-30 (2단계 14번 진행 중, 약 절반)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
-| 전체 로드맵 22개 항목 중 완료 | 13개 (약 59%) |
+| 전체 로드맵 22개 항목 중 완료 | 13개 + 14번 절반 (약 61%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
-| 작업량 가중 추정 (전체) | 약 47% |
+| 작업량 가중 추정 (전체) | 약 49% |
 
 남은 큰 덩어리: 2단계(백업·복제·전환·fencing)와 3단계(공유 스토리지 다중 reader).
 
@@ -55,9 +55,25 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 테스트: 318개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
-## 다음 단계: 2단계 14번
+## 진행 중: 2단계 14번 (WAL 아카이브 + 백업 + PITR, DESIGN r16)
 
-WAL 아카이브 + 백업 + PITR. 시작 전에 open_questions의 "복제/witness 채널의 인증"(14단계 전 결정)을 사용자와 정해야 한다.
+복제/witness 채널 인증은 B(공유 비밀 HMAC + IP 목록)로 결정, 구현은 15단계.
+
+끝난 작업 단위 (`67703cf`..`7fb7d5f`):
+- `StorageBackend::list`, `FileKey::wal_name/parse_wal_name`
+- WAL SWITCH 레코드와 `Wal::switch_segment`, 읽기 쪽 건너뛰기, `Lsn` X/Y 표기·파싱
+- 커밋/abort 레코드에 시각(`clog::outcome_time`), control 파일 v2(`backup_end`, `RecoveryRequest{target, archive}`)
+- `wal::archive::ArchiveDir`, `Wal::set_floor`(세그먼트 삭제 하한), `WalReader::with_restore`(아카이브 우선 읽기)
+- `Engine::start`의 아카이브 복구: 목표에서 멈춤, 일관 지점 검사(`ReplayFlush`가 minRecoveryPoint 기록), 새 timeline 분기(`fork_timeline`), 이전 timeline 세그먼트 삭제, `Engine::recovery_info`
+- `Engine::start_with(StartOptions{keep_wal})`, `Engine::backend`, `backup::Archiver`(완료 세그먼트 복사, archive_timeout, 종료 시 전환 후 아카이브)
+
+남은 작업 단위 (이 순서로):
+1. `backup::base`: `base_backup(engine, dir, label, conf)` — floor로 WAL 보존 → 체크포인트 → 관계 파일 복사(LocalDirBackend로 대상 쓰기) → flush 후 끝 LSN → 세그먼트 복사 → control(backup_end, 시작 체크포인트) → backup_label → mydb.conf 복사 → floor 해제. 한 번에 하나(mutex).
+2. 서버: 설정 archive_mode/archive_dir/archive_timeout/backup_directory(검증), main에서 `start_with(keep_wal)`·Archiver 기동/정지 순서, SQL `pg_current_wal_lsn()`(바인드 시 값), `pg_switch_wal()`·`mydb_base_backup(label)`(classify에서 Utility로, 블록 안 25001, Describe 컬럼).
+3. `mydb restore -B -D [--archive] [--target-lsn|--target-xid|--target-time]`: 복사 → control에 요청 기록 → `Engine::start` → shutdown, 결과 출력. 시각 파싱은 `sql::datum::parse_timestamp` 공개.
+4. 통합 테스트(바이너리): archive on 서버 → 백업 → 변경 → LSN 기록 → DROP → 종료 → restore(LSN 목표) → 기동해서 확인, 백업만으로 복원, 실패 후 재시도 오류.
+5. 문서: PROGRESS 완료 처리, SETUP.md 백업/복원 사용법.
+
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 
 ## 이전 단계에서 넘어온 한계와 미결 사항
