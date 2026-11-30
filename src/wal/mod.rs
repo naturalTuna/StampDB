@@ -1,5 +1,6 @@
 //! Write-ahead log: record format, log files, control file, and recovery.
 
+pub mod archive;
 pub mod background;
 pub mod control;
 pub mod log;
@@ -8,6 +9,7 @@ pub mod recovery;
 
 use crate::storage::StorageError;
 
+pub use archive::ArchiveDir;
 pub use background::{Background, BackgroundConfig};
 pub use control::{ControlData, ControlFile, DbState};
 pub use log::{Wal, WalConfig, WalReader};

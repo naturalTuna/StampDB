@@ -118,6 +118,9 @@ struct FlushState {
     created_upto: u64,
     /// Segments below this number have been removed (or never existed).
     removed_upto: u64,
+    /// Segments at or above this number are kept even if a checkpoint no
+    /// longer needs them: not archived yet, or being copied by a backup.
+    floor: u64,
 }
 
 /// The write side of the WAL.
@@ -206,6 +209,7 @@ impl Wal {
                 flushed,
                 created_upto: 0,
                 removed_upto: 0,
+                floor: u64::MAX,
             }),
         }
     }
@@ -365,8 +369,8 @@ impl Wal {
     /// needed for recovery once a checkpoint with that redo point is
     /// recorded in the control file). Returns how many files were removed.
     pub fn remove_segments_before(&self, redo: Lsn) -> Result<usize> {
-        let keep_from = redo.0 / self.cfg.segment_size;
         let mut f = self.flush.lock();
+        let keep_from = (redo.0 / self.cfg.segment_size).min(f.floor);
         let mut removed = 0;
         while f.removed_upto < keep_from {
             let key = self.cfg.key(f.removed_upto);
@@ -378,6 +382,12 @@ impl Wal {
             f.removed_upto += 1;
         }
         Ok(removed)
+    }
+
+    /// Keeps segments `segno` and later from removal (`u64::MAX`: no
+    /// limit). Returns the previous floor.
+    pub fn set_floor(&self, segno: u64) -> u64 {
+        std::mem::replace(&mut self.flush.lock().floor, segno)
     }
 
     /// Flushes everything inserted so far.
@@ -461,6 +471,10 @@ pub struct WalReader {
     /// Whether to check the next record's `prev_lsn` against `prev`.
     check_prev: bool,
     cache: Option<(u64, AlignedBuf)>,
+    /// Archive recovery: segments the archive has are copied over the
+    /// local ones before reading (DESIGN r16).
+    restore: Option<super::ArchiveDir>,
+    fence: Option<Arc<dyn FenceSource>>,
 }
 
 impl WalReader {
@@ -480,7 +494,17 @@ impl WalReader {
             prev: prev.unwrap_or(Lsn::INVALID),
             check_prev: prev.is_some(),
             cache: None,
+            restore: None,
+            fence: None,
         })
+    }
+
+    /// Reads segments from `archive` when it has them, replacing the local
+    /// copies (written with `fence`).
+    pub fn with_restore(mut self, archive: super::ArchiveDir, fence: Arc<dyn FenceSource>) -> Self {
+        self.restore = Some(archive);
+        self.fence = Some(fence);
+        self
     }
 
     /// The next record as `(start, end, record)`, or `None` at the end of
@@ -519,6 +543,37 @@ impl WalReader {
         self.prev
     }
 
+    /// Archive recovery: copies segment `segno` from the archive into the
+    /// data directory and `buf`, if the archive has it.
+    fn restore_segment(&self, segno: u64, buf: &mut AlignedBuf) -> Result<bool> {
+        let (Some(archive), Some(fence)) = (&self.restore, &self.fence) else {
+            return Ok(false);
+        };
+        let tl = self.cfg.timeline;
+        match archive.get(tl, segno, buf) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => {
+                return Err(crate::storage::StorageError::FileIo {
+                    op: "restore from archive",
+                    path: archive.path().join(FileKey::wal_name(tl, segno)),
+                    source: e,
+                }
+                .into());
+            }
+        }
+        let key = self.cfg.key(segno);
+        match self.backend.create(key, fence.fence_token()) {
+            Ok(()) => {}
+            Err(crate::storage::StorageError::FileIo { source, .. })
+                if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.backend.write_at(key, 0, buf, fence.fence_token())?;
+        self.backend.sync(key)?;
+        Ok(true)
+    }
+
     /// Reads `len` bytes at `lsn`, or `None` if a segment is missing.
     fn read(&mut self, lsn: u64, len: usize) -> Result<Option<Vec<u8>>> {
         let seg = self.cfg.segment_size;
@@ -528,6 +583,10 @@ impl WalReader {
             let segno = pos / seg;
             if self.cache.as_ref().map(|c| c.0) != Some(segno) {
                 let mut buf = AlignedBuf::new(seg as usize)?;
+                if self.restore_segment(segno, &mut buf)? {
+                    self.cache = Some((segno, buf));
+                    continue;
+                }
                 match self.backend.read_at(self.cfg.key(segno), 0, &mut buf) {
                     Ok(()) => {}
                     Err(e) if is_not_found(&e) => return Ok(None),
@@ -792,6 +851,60 @@ mod tests {
         wal2.insert(&rec(4, 10)).unwrap();
         wal2.flush_all();
         assert_eq!(read_all(&mem).0.len(), 6);
+    }
+
+    #[test]
+    fn floor_keeps_segments() {
+        let mem = Arc::new(MemBackend::default());
+        let wal = Wal::create(mem.clone(), fence(), cfg()).unwrap();
+        for i in 0..4u8 {
+            wal.insert(&rec(i, 100)).unwrap();
+            wal.switch_segment().unwrap();
+        }
+        assert_eq!(wal.set_floor(1), u64::MAX);
+        assert_eq!(wal.remove_segments_before(Lsn(3 * SEG)).unwrap(), 1);
+        assert!(mem.file_len(cfg().key(1)).is_ok());
+        wal.set_floor(u64::MAX);
+        assert_eq!(wal.remove_segments_before(Lsn(3 * SEG)).unwrap(), 2);
+        assert!(mem.file_len(cfg().key(3)).is_ok());
+    }
+
+    #[test]
+    fn reader_prefers_archived_segments() {
+        let t = tempfile::tempdir().unwrap();
+        let archive = crate::wal::ArchiveDir::open(t.path()).unwrap();
+        // The archive has the complete history; the local copy of segment
+        // 0 stops early (as in a base backup taken mid-segment).
+        let full = Arc::new(MemBackend::default());
+        let wal = Wal::create(full.clone(), fence(), cfg()).unwrap();
+        for i in 0..6u8 {
+            wal.insert(&rec(i, 1000)).unwrap();
+        }
+        wal.switch_segment().unwrap();
+        wal.insert(&rec(6, 1000)).unwrap();
+        wal.switch_segment().unwrap();
+        for segno in 0..2 {
+            let mut buf = AlignedBuf::new(SEG as usize).unwrap();
+            full.read_at(cfg().key(segno), 0, &mut buf).unwrap();
+            archive.put(1, segno, &buf).unwrap();
+        }
+        let local = Arc::new(MemBackend::default());
+        let w2 = Wal::create(local.clone(), fence(), cfg()).unwrap();
+        for i in 0..3u8 {
+            w2.insert(&rec(i, 1000)).unwrap();
+        }
+        w2.flush_all();
+        assert_eq!(read_all(&local).0.len(), 3);
+        let mut rd = WalReader::new(local.clone(), cfg(), FIRST_LSN, None)
+            .unwrap()
+            .with_restore(archive, fence());
+        let mut n = 0;
+        while rd.next_record().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 9, "7 records and 2 switches");
+        // The restored segments are now local.
+        assert_eq!(read_all(&local).0.len(), 9);
     }
 
     #[test]
