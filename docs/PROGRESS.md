@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-11-30 (2단계 14번 완료)
+마지막 갱신: 2026-11-30 (2단계 15번 진행 중)
 
 ## 진행률
 
@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 14개 (약 64%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 1개 (20%) |
-| 작업량 가중 추정 (전체) | 약 51% |
+| 작업량 가중 추정 (전체) | 약 54% (15번 약 70% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(복제·전환·fencing)와 3단계(공유 스토리지 다중 reader).
 
@@ -58,10 +58,26 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 테스트: 343개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
-## 다음: 2단계 15번 (WAL 전송 + 대기 사본 재생, async)
+## 진행 중: 2단계 15번 (WAL 전송 + 대기 사본 재생, async) — 약 70%
 
-- 시작 전에 DESIGN.md의 15번 tasks, ha_and_backup_design의 복제 부분, 채널 인증 결정(r16: 공유 비밀 HMAC 챌린지-응답 + IP 목록)을 읽는다.
-- 14번에서 넘어온 것: 대기 사본 쪽 아카이브는 같은 archiver를 대기 사본에서 돌리는 방식(r16). 네트워크 베이스 백업(BASE_BACKUP 복제 명령)은 이 채널이 생긴 뒤.
+결정은 DESIGN.md r19 (ha_and_backup_design [WAL 스트리밍 복제]).
+
+완료한 단위:
+- `0ca92cd` wal: 보유자별 세그먼트 hold, flush 대기, 저장된 WAL 바이트 읽기/이어 붙이기, WalReader::refresh
+- `d588bbd` replication: 복제 프레임(protocol.rs)과 HMAC 상호 인증(auth.rs)
+- `d35e1ef` replication: WAL sender(sender.rs) — 주소 검사, max_wal_senders, Start 검사, 전송/keepalive, 피드백 스레드, 연결 중 hold, timeout, 종료 시 남은 WAL 전송
+- `bc630b4` server: 운영 노드 설정(max_wal_senders, replication_port, replication_secret_file, allowed_standbys, wal_sender_timeout), 비밀 파일 권한 검사, `tidemark server`에서 sender 시작(종료 체크포인트 뒤 정지)
+- `c046ca3` tests/replication.rs: 바이너리에서 최소 대기 사본으로 WAL 전송
+- `7fc8a07` replication: WAL 수신기(receiver.rs) — 접속·인증·Start(로컬 WAL 끝), append+flush+피드백, 재접속
+- `31b68e2` wal: 대기 사본 모드(standby.rs) — control 파일 복구 요청 종류 Standby, 일반 기동 거부, 로컬 WAL 재생 후 flush된 끝을 따라가는 재생 스레드, 재생 단계 공유(recovery::replay_record)
+- `d01e5be` wal: restartpoint — 체크포인트 레코드 재생 후 restartpoint_interval마다와 정지 시, 페이지 쓰기 → control checkpoint/redo 이동 → 오래된 세그먼트 삭제
+
+남은 단위:
+1. 바이너리 연결: `tidemark restore -B <백업> -D <dir> --standby`(복구 요청 Standby 기록, 복구 실행 없이), `tidemark server`가 Standby 요청이면 대기 사본으로 기동(Standby::start + WalReceiver, 클라이언트 접속은 받지 않거나 거절 — 결정 필요), 설정 primary_address·wal_receiver_timeout·wal_retrieve_retry_interval(대기 사본 쪽, r19에 추가), restartpoint 간격은 checkpoint_timeout.
+2. 통합 테스트: 운영 노드 + 대기 사본 두 프로세스, SQL로 넣은 데이터가 대기 사본에 재생되는지(대기 사본을 멈추고 복구 요청을 지운 사본으로 확인), 대기 사본 재시작·운영 노드 재시작.
+3. 관측: pg_stat_replication(운영 노드, WalSenders::status) — 필요하면.
+4. 대기 사본 쪽 아카이브(r16: 같은 archiver를 대기 사본에서), 뒤처진 대기 사본의 아카이브 복원(restore 경로는 control 파일 archive로 이미 지원) — 범위 확인 필요.
+5. 단계 마무리: docs/SETUP.md(대기 사본 구성), 이 문서 갱신.
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 
