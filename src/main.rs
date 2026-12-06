@@ -7,17 +7,19 @@
 //!              [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS']
 //!              [--target-timeline N|latest]
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
+//! tidemark promote -D <dir>
 //! ```
 //!
 //! `tidemark server` on a cluster made with `--standby` runs as a standby
 //! (DESIGN r19): it replays the WAL streamed from primary_address and
-//! refuses clients.
+//! refuses clients, until `tidemark promote` makes it a primary on a new
+//! timeline in the same process (DESIGN r22).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tidemark::backup::Archiver;
 use tidemark::buffer::SingleModeFlush;
@@ -33,7 +35,10 @@ use tidemark::storage::backend::{FenceToken, FixedFence};
 use tidemark::storage::local::LocalDirBackend;
 use tidemark::storage::page::Lsn;
 use tidemark::wal::control::RecoveryTarget;
-use tidemark::wal::{ArchiveDir, Background, Engine, Standby, StartOptions, WalConfig};
+use tidemark::wal::standby::PROMOTE_FILE;
+use tidemark::wal::{
+    ArchiveDir, Background, ControlData, ControlFile, Engine, Standby, StartOptions, WalConfig,
+};
 
 /// The fencing token of a single-mode server (DESIGN: ignored there).
 const FENCE: FenceToken = FenceToken::new(1);
@@ -51,6 +56,8 @@ usage:
   tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
                                             make a standby from a base backup
                                             (then set primary_address and run the server)
+  tidemark promote -D <dir>                     promote the running standby to a primary
+                                            (waits up to 60 seconds for it)
   tidemark --version";
 
 /// Set by SIGINT / SIGTERM.
@@ -67,6 +74,10 @@ fn main() -> ExitCode {
         Some("initdb") => parse_args(&args[1..]).and_then(|(dir, _)| initdb(&dir)),
         Some("server") => parse_args(&args[1..]).and_then(|(dir, opts)| server(&dir, &opts)),
         Some("restore") => restore(&args[1..]),
+        Some("promote") => parse_args(&args[1..]).and_then(|(dir, opts)| match opts.is_empty() {
+            true => promote(&dir),
+            false => Err(format!("promote takes no -c options\n{USAGE}")),
+        }),
         Some("--version" | "-V") => {
             println!("tidemark {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -246,14 +257,81 @@ fn install_signal_handlers() {
     }
 }
 
+/// `tidemark promote` (DESIGN r22, like pg_ctl promote -w): asks the
+/// standby running on `dir` to promote itself by creating the promote
+/// file, and waits until the control file shows the finished promotion.
+fn promote(dir: &Path) -> Result<(), String> {
+    const WAIT: Duration = Duration::from_secs(60);
+    let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
+    let control =
+        || ControlFile::open(backend.clone(), Arc::new(FixedFence(FENCE))).map(|(_, data)| data);
+    let is_standby =
+        |d: &ControlData| matches!(&d.recovery, Some(r) if r.target == RecoveryTarget::Standby);
+    if !is_standby(&control().map_err(|e| e.to_string())?) {
+        return Err(format!(
+            "cannot promote: the cluster in {} is not a standby",
+            dir.display()
+        ));
+    }
+    let file = dir.join(PROMOTE_FILE);
+    std::fs::write(&file, b"").map_err(|e| format!("could not create {}: {e}", file.display()))?;
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        // The server is writing the control file meanwhile: a read that
+        // fails is tried again.
+        if let Ok(d) = control()
+            && d.recovery.is_none()
+        {
+            println!(
+                "server promoted: the cluster continues on timeline {}",
+                d.timeline
+            );
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "the server did not promote within {} seconds (is a standby running on {}? \
+         a server start removes the promote file)",
+        WAIT.as_secs(),
+        dir.display()
+    ))
+}
+
 fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(dir, opts)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
-    if Standby::requested(backend.clone(), Arc::new(FixedFence(FENCE)))
-        .map_err(|e| e.to_string())?
-    {
-        return standby(dir, backend, cfg);
+    // A promote file from before this start is stale (PostgreSQL removes
+    // its promote signal file at startup as well).
+    remove_promote_file(dir)?;
+    let is_standby = Standby::requested(backend.clone(), Arc::new(FixedFence(FENCE)))
+        .map_err(|e| e.to_string())?;
+    if is_standby && !standby(dir, backend.clone(), &cfg)? {
+        return Ok(());
     }
+    // A promoted standby continues here: its control file now asks for a
+    // recovery to the end of the WAL, which the normal start runs (DESIGN
+    // r22).
+    primary(dir, backend, cfg)
+}
+
+fn remove_promote_file(dir: &Path) -> Result<(), String> {
+    let file = dir.join(PROMOTE_FILE);
+    match std::fs::remove_file(&file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not remove {}: {e}", file.display())),
+    }
+}
+
+/// How a standby's run ended.
+enum StandbyEnd {
+    Stop,
+    Promote,
+    Failed(String),
+}
+
+fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(), String> {
     log("LOG", None, "starting (recovering from WAL if needed)");
     // Relative paths in the settings are under the data directory.
     let archive = match &cfg.archive_dir {
@@ -347,7 +425,11 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
 /// WAL from primary_address, keeps replaying it, and refuses clients.
 /// Stops on SIGINT/SIGTERM with a restartpoint, or with an error when
 /// replay fails (like PostgreSQL's startup process failing).
-fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(), String> {
+///
+/// Returns true when it was promoted (the promote file appeared, DESIGN
+/// r22): standby mode has ended, the listener is closed, and the caller
+/// starts the cluster as a primary.
+fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: &Config) -> Result<bool, String> {
     let primary = cfg
         .primary_address
         .clone()
@@ -398,13 +480,22 @@ fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
     )
     .map_err(|e| format!("WAL receiver: {e}"))?;
     install_signal_handlers();
-    let server = Server::bind_standby(cfg).map_err(|e| e.to_string())?;
-    let mut consistent = false;
-    let failure = std::thread::scope(|s| {
-        // Passes the replay position to the receiver's feedback and stops
-        // the listener when replay fails.
+    let server = Server::bind_standby(cfg.clone()).map_err(|e| e.to_string())?;
+    let promote_file = dir.join(PROMOTE_FILE);
+    // Closes the listener: a signal, a promotion, or a replay failure.
+    let halt = AtomicBool::new(false);
+    let end = std::thread::scope(|s| {
+        // Passes the replay position to the receiver's feedback, and
+        // watches for the promote file (every 100ms at least).
         let watcher = s.spawn(|| {
-            while !STOP.load(Ordering::SeqCst) {
+            let mut consistent = false;
+            let end = loop {
+                if STOP.load(Ordering::SeqCst) || halt.load(Ordering::SeqCst) {
+                    break StandbyEnd::Stop;
+                }
+                if promote_file.exists() {
+                    break StandbyEnd::Promote;
+                }
                 let at = standby.replayed();
                 receiver.set_replayed(at);
                 if !consistent && standby.consistent() {
@@ -416,30 +507,45 @@ fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
                     );
                 }
                 if let Some(e) = standby.error() {
-                    STOP.store(true, Ordering::SeqCst);
-                    return Some(e);
+                    break StandbyEnd::Failed(e);
                 }
                 standby.wait_replayed(Lsn(at.0 + 1), Duration::from_millis(100));
-            }
-            None
+            };
+            halt.store(true, Ordering::SeqCst);
+            end
         });
-        let r = server.run(&STOP);
-        // The watcher ends once STOP is set (it may have set it).
-        STOP.store(true, Ordering::SeqCst);
-        let failure = watcher.join().ok().flatten();
-        r.map(|()| failure)
+        let r = server.run(&halt);
+        // The watcher ends once halt is set (it may have set it).
+        halt.store(true, Ordering::SeqCst);
+        let end = watcher.join().unwrap_or(StandbyEnd::Stop);
+        r.map(|()| end)
     })
     .map_err(|e| e.to_string())?;
+    if matches!(end, StandbyEnd::Promote) {
+        log("LOG", None, "received promote request");
+        receiver.stop();
+        let promoted = standby.promote();
+        // Also after a failure: the request is not kept for a restart.
+        remove_promote_file(dir)?;
+        let at = promoted.map_err(|e| format!("promotion failed: {e}"))?;
+        drop(server);
+        log(
+            "LOG",
+            None,
+            &format!("standby mode ended, WAL replayed up to {at}"),
+        );
+        return Ok(true);
+    }
     log("LOG", None, "shutting down");
     receiver.stop();
     // A last restartpoint, so that a restart replays little.
     let stopped = standby.stop();
-    if let Some(e) = failure {
+    if let StandbyEnd::Failed(e) = end {
         return Err(format!("standby replay failed: {e}"));
     }
     stopped.map_err(|e| format!("standby: {e}"))?;
     log("LOG", None, "database system is shut down");
-    Ok(())
+    Ok(false)
 }
 
 /// Starts the WAL senders when max_wal_senders > 0 (DESIGN r19).

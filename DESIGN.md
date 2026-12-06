@@ -4,6 +4,8 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r23 (2026-12-07)
+  - [수정] 승격(16단계) 세부: `tidemark promote`는 control 파일의 복구 요청이 사라질 때까지(승격 완료) 기다린다. 서버 기동 시 남아 있던 promote 파일은 지운다. 승격이 남기는 End 요청의 목표 timeline은 현재 timeline으로 고정한다. 일관 지점 전의 승격은 거절한다. (답변: 추천)
 - r22 (2026-11-30)
   - [추가] 수동 전환과 timeline(16단계): timeline history 파일, history를 따라 세그먼트를 고르는 읽기, 복구 목표 timeline(기본 latest), `tidemark promote`(promote 파일, 프로세스 안에서 운영 노드로 전환), 새 timeline을 따라가는 대기 사본(History 메시지, 분기점 검사), `tidemark make-standby`. ha_and_backup_design [전환과 timeline] 참고. (답변: 추천)
   - [수정] 백업에서의 복구가 분기할 때 이전 timeline의 로컬 세그먼트는 분기 세그먼트부터만 지운다 (그 앞은 체크포인트가 지움). history 부재 한계 삭제.
@@ -532,10 +534,14 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - history를 따라 읽기: 세그먼트 번호마다 history에서 그 세그먼트 시작 이전에 시작한(분기 세그먼트를 포함하는) 가장 새로운 timeline의 파일을 읽는다 (PG XLogFileReadAnyTLI). 복구 reader, sender의 WAL 읽기, 체크포인트의 세그먼트 삭제가 같은 규칙을 쓴다.
   분기 세그먼트는 새 timeline 쪽 파일이 분기 LSN까지 옛 내용을 복사해 갖고 있다.
 - 복구 목표 timeline: `tidemark restore --target-timeline N|latest`(기본 latest, PG 12+와 같음). latest는 아카이브(와 로컬)의 history 중 백업의 timeline을 조상으로 갖고 그 timeline을 떠난 분기점이 백업의 체크포인트 뒤인 가장 새로운 timeline이다. 지정한 timeline이 그렇지 않으면 오류. 대기 사본도 기동 시 latest를 따른다.
-- 승격: `tidemark promote -D <dir>`가 데이터 디렉토리에 `promote` 파일을 만들고, control 파일이 대기 사본이 아니게 될 때까지 최대 60초 기다린 뒤 새 timeline을 출력한다 (pg_ctl promote -w). 대기 사본은 100ms마다 그 파일을 확인한다.
+- 승격: `tidemark promote -D <dir>`가 데이터 디렉토리에 `promote` 파일을 만들고, control 파일의 복구 요청이 사라질 때까지(승격 완료, r23) 최대 60초 기다린 뒤 새 timeline을 출력한다 (pg_ctl promote -w). 대기 사본이 아닌 클러스터에는 오류. 대기 사본은 100ms마다 그 파일을 확인한다.
+  서버는 기동 시 남아 있던 promote 파일을 지운다 (PG와 같음, r23). 명령이 시간 초과로 끝나도 파일은 남기며 다음 기동이 지운다.
+  근거(r23): 요청이 Standby에서 End로 바뀐 시점에는 control 파일의 timeline이 아직 옛 값이라 새 timeline을 출력할 수 없다.
   근거: pid 파일이 없어 신호를 보낼 대상이 없다. 파일은 PG의 promote 신호 파일과 같은 역할이다. 원격 승격 명령은 18단계(witness, r16 인증)에서.
 - 승격 절차(같은 프로세스): 수신기 정지 → 로컬에 flush된 WAL 끝까지 재생 → restartpoint → control 파일의 복구 요청을 Standby에서 End(아카이브 경로 유지)로 한 번에 바꿈 → promote 파일 삭제 → 대기 사본 리스너 닫기 → 일반 기동 경로(아카이브 복구가 새 timeline, history, 종료 체크포인트로 요청 삭제) → 클라이언트 포트, sender, archiver(설정대로).
   근거: 기존 아카이브 복구를 그대로 써서 새 코드가 적고, 중간에 크래시해도 재기동이 End 요청으로 승격을 마친다. 대기 사본에서 무시하던 archive_mode, max_wal_senders는 승격 뒤 적용된다.
+  End 요청의 목표 timeline은 현재 timeline으로 고정한다 (r23): latest로 두면 아카이브에 다른 노드가 만든 더 새로운 timeline이 있을 때 그쪽을 따라간다.
+  재생 위치가 일관 지점(백업 끝) 전이면 승격을 거절한다 (r23): control 파일은 대기 사본 그대로 두고 프로세스는 오류로 종료하며, 재시작하면 대기 사본으로 이어진다. End로 바꾸면 이후 기동이 매번 일관 지점 오류로 실패한다.
 - 새 timeline을 따라가는 대기 사본: sender는 Start의 timeline이 자기 history에 있고 시작 LSN이 그 timeline을 떠난 분기점 이하이면 받아들이고, WAL 전에 History{timeline, 내용} 메시지를 보낸다. 아니면 Error("requested starting point X on timeline N is not in this server's history" 등 PG 문구).
   대기 사본은 History를 받으면 수신기와 재생을 멈추고, history 파일을 쓰고, 로컬 WAL 끝까지를 새 timeline 세그먼트로 복사하고, control 파일의 timeline을 바꾼 뒤 같은 프로세스에서 대기 사본을 다시 기동한다.
   근거: 실행 중인 Wal의 timeline을 바꾸는 것보다 단순하다. 분기점을 넘은(갈라진) 대기 사본은 pg_rewind가 없으므로 새 베이스 백업으로 다시 만든다.

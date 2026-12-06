@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 
 use super::archive::ArchiveDir;
-use super::control::{ControlFile, DbState, RecoveryTarget};
+use super::control::{ControlFile, DbState, RecoveryRequest, RecoveryTarget};
 use super::log::{Wal, WalConfig, WalReader};
 use super::recovery::{
     FIRST_OID, RecoveryError, ReplayFlush, Result, checkpoint_redo, is_checkpoint, replay_record,
@@ -41,6 +41,11 @@ use crate::storage::backend::{FenceSource, StorageBackend};
 use crate::storage::disk::DiskManager;
 use crate::storage::page::Lsn;
 use crate::txn::Xid;
+
+/// Name of the file in the data directory that asks a running standby to
+/// promote itself (`tidemark promote`, DESIGN r22; PostgreSQL's promote
+/// signal file).
+pub const PROMOTE_FILE: &str = "promote";
 
 /// How long the replay thread waits for new WAL before checking for stop.
 const POLL: Duration = Duration::from_millis(50);
@@ -56,6 +61,8 @@ struct Progress {
 #[derive(Debug, Default)]
 struct Shared {
     stop: AtomicBool,
+    /// Promotion: replay what is flushed, then end (DESIGN r22).
+    finish: AtomicBool,
     progress: Mutex<Progress>,
     cv: Condvar,
 }
@@ -63,6 +70,8 @@ struct Shared {
 /// A running standby: its WAL and the replay thread.
 #[derive(Debug)]
 pub struct Standby {
+    backend: Arc<dyn StorageBackend>,
+    fence: Arc<dyn FenceSource>,
     wal: Arc<Wal>,
     shared: Arc<Shared>,
     /// Replay has reached this point (the base backup's end), so the data
@@ -158,7 +167,7 @@ impl Replayer {
     /// was opened): bytes appended later make it reread.
     fn follow(mut self, wal: &Wal, shared: &Shared, mut seen: Lsn) -> Result<()> {
         let r = (|| {
-            while !shared.stop.load(Ordering::SeqCst) {
+            while !shared.stop.load(Ordering::SeqCst) && !shared.finish.load(Ordering::SeqCst) {
                 if self.pending.is_some() && self.last_restart.elapsed() >= self.interval {
                     self.restartpoint(wal)?;
                 }
@@ -170,6 +179,15 @@ impl Replayer {
                     self.rd.refresh(flushed)?;
                     seen = flushed;
                 }
+            }
+            if shared.finish.load(Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
+                // Promotion: nothing is appended any more (the receiver
+                // has stopped), so this is the whole local WAL.
+                let flushed = wal.flushed_lsn();
+                if flushed > seen {
+                    self.rd.refresh(flushed)?;
+                }
+                self.replay_available(shared)?;
             }
             Ok(())
         })();
@@ -296,8 +314,10 @@ impl Standby {
             cfg.segment_size,
             end,
         )?;
-        let wal =
-            Arc::new(Wal::open_at(backend, fence, cfg, end, last, redo)?.with_history(history));
+        let wal = Arc::new(
+            Wal::open_at(backend.clone(), fence.clone(), cfg, end, last, redo)?
+                .with_history(history),
+        );
         log(
             "LOG",
             None,
@@ -322,6 +342,8 @@ impl Standby {
                 .map_err(RecoveryError::Thread)?
         };
         Ok(Self {
+            backend,
+            fence,
             wal,
             shared,
             consistent,
@@ -369,8 +391,46 @@ impl Standby {
         self.halt()
     }
 
+    /// Ends standby mode for a promotion (DESIGN r22): replays the rest of
+    /// the local WAL, makes a last restartpoint, and replaces the standby
+    /// request in the control file by a recovery to the end of the WAL on
+    /// this timeline (keeping the archive), in one write. The next
+    /// [`super::Engine::start`] then finishes the promotion as an archive
+    /// recovery: new timeline, history file, checkpoint. A crash after the
+    /// control file write still ends promoted.
+    ///
+    /// The WAL receiver must have been stopped. Returns the replay
+    /// position. Fails, leaving the cluster a standby, when the data
+    /// files are not consistent yet.
+    pub fn promote(mut self) -> Result<Lsn> {
+        self.shared.finish.store(true, Ordering::SeqCst);
+        self.join()?;
+        let replayed = self.replayed();
+        if replayed < self.consistent {
+            // The control file still says standby: a restart continues.
+            return Err(RecoveryError::BeforeConsistent {
+                stop: replayed,
+                consistent: self.consistent,
+            });
+        }
+        let (mut cf, mut data) = ControlFile::open(self.backend.clone(), self.fence.clone())?;
+        let archive = data.recovery.take().and_then(|r| r.archive);
+        data.recovery = Some(RecoveryRequest {
+            target: RecoveryTarget::End,
+            archive,
+            // Not a newer timeline that some other node made meanwhile.
+            timeline: Some(data.timeline),
+        });
+        cf.write(&data);
+        Ok(replayed)
+    }
+
     fn halt(&mut self) -> Result<()> {
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<()> {
         match self.handle.take() {
             Some(h) => h
                 .join()
@@ -611,6 +671,56 @@ mod tests {
         data.backup_end = Lsn::INVALID;
         cf.write(&data);
         assert_eq!(count(&engine(&sm).unwrap()), 420);
+    }
+
+    /// Promotion replays what was received, and the next start continues
+    /// on a new timeline with a history file; the cluster is no standby
+    /// any more.
+    #[test]
+    fn promotion_ends_on_a_new_timeline() {
+        let pm = Arc::new(MemBackend::default());
+        initdb(pm.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
+        let p = engine(&pm).unwrap();
+        p.create_relation(HEAP).unwrap();
+        insert(&p, 0, 100);
+        let sm = make_standby(&p);
+        let s = standby(&sm);
+        // As a connected WAL sender would, keep the primary's segments.
+        p.wal().hold(99, Some(0));
+        insert(&p, 100, 200);
+        p.checkpoint().unwrap();
+        insert(&p, 300, 50);
+        ship(&p, &s);
+        // Not waiting for replay: promotion replays the rest itself.
+        let end = p.wal().flushed_lsn();
+        assert_eq!(s.promote().unwrap(), end);
+
+        let fence = || -> Arc<dyn FenceSource> { Arc::new(FixedFence(FENCE)) };
+        assert!(!Standby::requested(sm.clone(), fence()).unwrap());
+        let data = ControlFile::open(sm.clone(), fence()).unwrap().1;
+        assert_eq!(
+            data.recovery,
+            Some(RecoveryRequest {
+                target: RecoveryTarget::End,
+                archive: None,
+                timeline: Some(1),
+            })
+        );
+        assert_eq!(data.timeline, 1);
+
+        let e = engine(&sm).unwrap();
+        let info = e.recovery_info().unwrap();
+        assert_eq!((info.stop, info.timeline), (end, 2));
+        assert_eq!(count(&e), 350);
+        let data = e.control_data();
+        assert_eq!((data.timeline, data.recovery.clone()), (2, None));
+        let h = crate::wal::timeline::load(sm.as_ref(), fence().as_ref(), None, 2).unwrap();
+        assert_eq!(h.switch_point(1), Some(end));
+        // Writable on the new timeline, and still there after a restart.
+        insert(&e, 350, 50);
+        e.shutdown().unwrap();
+        drop(e);
+        assert_eq!(count(&engine(&sm).unwrap()), 400);
     }
 
     #[test]

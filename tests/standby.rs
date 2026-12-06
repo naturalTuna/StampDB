@@ -404,3 +404,98 @@ fn a_standby_replays_the_primary_across_restarts() {
     drop(c);
     s.stop();
 }
+
+/// `tidemark promote` turns the running standby into a primary on a new
+/// timeline, in the same process (DESIGN r22).
+#[test]
+fn promote_makes_the_standby_a_primary() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = |n: &str| t.path().join(n);
+    let (data, bk, sb) = (dir("primary"), dir("bk"), dir("standby"));
+    let secret = dir("repl.secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+
+    let (pport, rport, sport) = (free_port(), free_port(), free_port());
+    let primary_opts = vec![
+        "max_wal_senders=2".to_owned(),
+        format!("replication_port={rport}"),
+        format!("replication_secret_file={}", p(&secret)),
+        format!("backup_directory={}", p(&bk)),
+    ];
+    let standby_opts = vec![
+        format!("primary_address=127.0.0.1:{rport}"),
+        format!("replication_secret_file={}", p(&secret)),
+        "wal_retrieve_retry_interval=100ms".to_owned(),
+    ];
+    let primary = Server::spawn(&data, pport, &primary_opts);
+    let mut c = primary.client();
+    c.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    insert(&mut c, 0..100);
+    c.query("SELECT label FROM tidemark_base_backup('b1')");
+    let o = tidemark(&[
+        "restore",
+        "-B",
+        p(&bk.join("b1")),
+        "-D",
+        p(&sb),
+        "--standby",
+    ]);
+    assert!(o.status.success(), "{o:?}");
+
+    // Only a standby can be promoted.
+    let o = tidemark(&["promote", "-D", p(&data)]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("is not a standby"),
+        "{o:?}"
+    );
+    assert!(!data.join("promote").exists());
+
+    // A promote file left from before the start is ignored.
+    std::fs::write(sb.join("promote"), b"").unwrap();
+    let mut standby = Server::spawn(&sb, sport, &standby_opts);
+    standby.wait_log("consistent recovery state reached");
+    assert!(!sb.join("promote").exists());
+    insert(&mut c, 100..300);
+    c.query("UPDATE t SET v = 'changed' WHERE id = 5");
+    drop(c);
+    // A clean shutdown waits for the standby to have everything.
+    let plog = primary.stop();
+    assert!(!plog.contains("had not flushed"), "{plog}");
+    assert_eq!(Client::refused(sport).0, "57P03");
+
+    let o = tidemark(&["promote", "-D", p(&sb)]);
+    assert!(o.status.success(), "{o:?}\n{}", standby.log_text());
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("continues on timeline 2"),
+        "{o:?}"
+    );
+    let d = control(&sb).1;
+    assert_eq!((d.timeline, d.recovery), (2, None));
+    assert!(!sb.join("promote").exists());
+    standby.wait_log("ready to accept connections");
+    let log = standby.log_text();
+    assert!(log.contains("received promote request"), "{log}");
+    assert!(log.contains("new timeline 2"), "{log}");
+
+    // The same process now serves clients, with the old primary's rows.
+    let mut c = standby.client();
+    assert_eq!(c.one("SELECT count(*) FROM t"), "300");
+    assert_eq!(c.one("SELECT v FROM t WHERE id = 5"), "changed");
+    insert(&mut c, 300..400);
+    drop(c);
+    // It is not a standby any more.
+    let o = tidemark(&["promote", "-D", p(&sb)]);
+    assert!(!o.status.success());
+
+    // It restarts as a primary on the new timeline.
+    standby.stop();
+    let promoted = Server::spawn(&sb, sport, &standby_opts);
+    let mut c = promoted.client();
+    assert_eq!(c.one("SELECT count(*) FROM t"), "400");
+    assert_eq!(control(&sb).1.timeline, 2);
+    drop(c);
+    promoted.stop();
+}

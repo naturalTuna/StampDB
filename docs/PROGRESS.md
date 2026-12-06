@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-11-30 (2단계 16번 진행 중)
+마지막 갱신: 2026-12-07 (2단계 16번 진행 중)
 
 ## 진행률
 
@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 15개 (약 68%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 2개 (40%) |
-| 작업량 가중 추정 (전체) | 약 60% (16번 약 35% 반영) |
+| 작업량 가중 추정 (전체) | 약 61% (16번 약 50% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(전환·timeline, sync, fencing)와 3단계(공유 스토리지 다중 reader).
 
@@ -33,7 +33,7 @@
 | 1-6 | 트랜잭션 + MVCC + lock manager: TxnId/ProcArray/스냅샷/trait, CLOG(버퍼 풀 relation)와 커밋·abort WAL, 가시성 판단(스냅샷 우선), PG 8모드 lock manager, deadlock 검출, lock_timeout, Transaction(RC/SI), heap MVCC DML(TM_Result, xid 대기, SI 직렬화 오류, 갱신 체인), 가시 스캔과 hint 일괄 설정, 격리 수준 시나리오 테스트 | `0ecc010`..(이 커밋) |
 | 1-5 | WAL + 복구: 레코드 형식, 세그먼트/control 파일, FPW, hint FPI, WAL-before-data, heap/btree physiological 로깅과 redo, INCOMPLETE_SPLIT 마무리, 복구, 체크포인트, pending sync, 체크포인트 스레드, bgwriter, 세그먼트 삭제, kill -9 테스트 | `1f9ca23`..`a9432b5` |
 
-DESIGN.md 변경 이력: r3(블록 크기 sysfs, CRC32C, sync 토큰) / r4(hint bit 설정 방식, cmin/cmax, 패딩 없음, NUMERIC·타입 OID) / r5(B+Tree 키·TID·NULL·split) / r6(WAL 방식, abort 정책, control 파일, 세그먼트, kill -9 테스트) / r7(CLOG, lock 모드, 행 대기, xid 발급 시점, 동기 커밋, SAVEPOINT 제외) / r8(vacuum horizon, ShareUpdateExclusive, 메모리 FSM, B+Tree 페이지 삭제 범위) / r9(트랜잭션 DDL) / r10(카탈로그 이름·캐시 없음·relname unique·부트스트랩 xid·pending deletes·OID·CREATE INDEX lock) / r11(SQL 범위, 규칙 기반 플래너, 메모리 내 처리, 타입 규칙과 NUMERIC 전 처리, 출력 형식, 세션 규칙, sqllogictest용 PG) / r12(sys_constraint, CHECK·DEFAULT 텍스트 저장, PK 구성, 10단계 범위) / r13(키 잠금, FK 검사 방식, CASCADE/SET NULL/SET DEFAULT를 open_questions에서 이동) / r14(테이블 통계, VACUUM 명령, autovacuum, pg_stat_user_tables, 플래너 통계 제외) / r15(서버 실행·설정, 프로토콜 범위, 접속 제어, 세션 설정, 통계 뷰, 종료, 로그) / r16(채널 인증 결정, 세그먼트 전환, 아카이브, 베이스 백업, 복원과 PITR, 커밋 시각) / r17(아카이브 세그먼트 내용 비교) / r18(이름 Tidemark) / r19(WAL 스트리밍 복제 채널·sender·대기 사본 모드·restartpoint) / r20(대기 사본 기동·클라이언트 거절·설정) / r21(pg_stat_replication, 뒤처진 대기 사본).
+DESIGN.md 변경 이력: r3(블록 크기 sysfs, CRC32C, sync 토큰) / r4(hint bit 설정 방식, cmin/cmax, 패딩 없음, NUMERIC·타입 OID) / r5(B+Tree 키·TID·NULL·split) / r6(WAL 방식, abort 정책, control 파일, 세그먼트, kill -9 테스트) / r7(CLOG, lock 모드, 행 대기, xid 발급 시점, 동기 커밋, SAVEPOINT 제외) / r8(vacuum horizon, ShareUpdateExclusive, 메모리 FSM, B+Tree 페이지 삭제 범위) / r9(트랜잭션 DDL) / r10(카탈로그 이름·캐시 없음·relname unique·부트스트랩 xid·pending deletes·OID·CREATE INDEX lock) / r11(SQL 범위, 규칙 기반 플래너, 메모리 내 처리, 타입 규칙과 NUMERIC 전 처리, 출력 형식, 세션 규칙, sqllogictest용 PG) / r12(sys_constraint, CHECK·DEFAULT 텍스트 저장, PK 구성, 10단계 범위) / r13(키 잠금, FK 검사 방식, CASCADE/SET NULL/SET DEFAULT를 open_questions에서 이동) / r14(테이블 통계, VACUUM 명령, autovacuum, pg_stat_user_tables, 플래너 통계 제외) / r15(서버 실행·설정, 프로토콜 범위, 접속 제어, 세션 설정, 통계 뷰, 종료, 로그) / r16(채널 인증 결정, 세그먼트 전환, 아카이브, 베이스 백업, 복원과 PITR, 커밋 시각) / r17(아카이브 세그먼트 내용 비교) / r18(이름 Tidemark) / r19(WAL 스트리밍 복제 채널·sender·대기 사본 모드·restartpoint) / r20(대기 사본 기동·클라이언트 거절·설정) / r21(pg_stat_replication, 뒤처진 대기 사본) / r22(수동 전환과 timeline) / r23(승격 세부: 대기 조건, 남은 promote 파일, 목표 timeline 고정, 일관 지점 전 거절).
 
 ## 모듈 지도
 
@@ -58,19 +58,21 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 374개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 376개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
-## 진행 중: 2단계 16번 (수동 전환 + timeline) — 약 35%
+## 진행 중: 2단계 16번 (수동 전환 + timeline) — 약 50%
 
-결정은 DESIGN.md r22 (ha_and_backup_design [전환과 timeline]). 15번 결정은 r19~r21, 대기 사본 구성은 docs/SETUP.md.
+결정은 DESIGN.md r22, r23 (ha_and_backup_design [전환과 timeline]). 15번 결정은 r19~r21, 대기 사본 구성은 docs/SETUP.md.
 
 완료한 단위:
 - `8b12619` wal: timeline history 파일(timeline.rs — PG 형식, FileKey::History, 읽기/쓰기/아카이브에서 가져오기, 세그먼트·LSN의 timeline 찾기), 백업에서의 복구 분기 시 history 작성(새 timeline 번호에 로컬 history 포함), archiver가 세그먼트보다 먼저 history 아카이브(내용 비교), 베이스 백업에 현재 timeline의 history 포함
 
-- (이 커밋) wal: history를 따르는 읽기 — reader는 세그먼트마다 후보 timeline을 새 것부터(아카이브 → 로컬) 시도하고 옛 timeline 파일은 분기점 뒤를 버림, sender 읽기와 체크포인트 삭제도 history 기준, fork_segment(분기 세그먼트 만들기, 복구 분기와 대기 사본 공용), 분기 후 쓰지 않는 세그먼트만 삭제, control 파일 목표 timeline(0 = latest), `restore --target-timeline N|latest`, 대기 사본도 기동 시 latest를 따름(데이터 파일이 분기점을 넘었으면 따르지 않음). tests/pitr.rs: 기본 latest가 다른 복원본의 timeline을 따라가는 것과 `--target-timeline 1`, 실패 시 서버를 남기지 않도록 Drop 추가
+- `89284e4` wal: history를 따르는 읽기 — reader는 세그먼트마다 후보 timeline을 새 것부터(아카이브 → 로컬) 시도하고 옛 timeline 파일은 분기점 뒤를 버림, sender 읽기와 체크포인트 삭제도 history 기준, fork_segment(분기 세그먼트 만들기, 복구 분기와 대기 사본 공용), 분기 후 쓰지 않는 세그먼트만 삭제, control 파일 목표 timeline(0 = latest), `restore --target-timeline N|latest`, 대기 사본도 기동 시 latest를 따름(데이터 파일이 분기점을 넘었으면 따르지 않음). tests/pitr.rs: 기본 latest가 다른 복원본의 timeline을 따라가는 것과 `--target-timeline 1`, 실패 시 서버를 남기지 않도록 Drop 추가
+
+
+- (이 커밋) server: `tidemark promote -D <dir>`(대기 사본인지 확인 → `promote` 파일 생성 → control 파일의 복구 요청이 사라질 때까지 최대 60초 대기 → 새 timeline 출력), `Standby::promote`(flush된 로컬 WAL 끝까지 재생 → restartpoint → 복구 요청을 Standby에서 End로, 목표 timeline은 현재 timeline 고정), 대기 사본이 100ms마다 promote 파일 확인 → 수신기 정지 → 승격 → 리스너 닫기 → 같은 프로세스에서 일반 기동 경로(새 timeline, history, sender·archiver는 설정대로). 기동 시 남아 있던 promote 파일은 지운다(PG와 같음). 일관 지점 전의 승격은 거절하고 대기 사본으로 남는다(프로세스는 오류로 종료). tests/standby.rs: 두 프로세스 승격 테스트
 
 남은 단위:
-3. `tidemark promote`(promote 파일, 프로세스 안에서 운영 노드로)
 4. sender/receiver의 timeline 전환(History 메시지, 분기점 검사, 대기 사본 재기동)
 5. `tidemark make-standby`
 6. 통합 테스트(계획 전환, kill -9 후 승격, timeline을 넘는 PITR)와 문서(SETUP.md, 이 문서)
