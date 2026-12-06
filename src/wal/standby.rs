@@ -35,6 +35,7 @@ use super::log::{Wal, WalConfig, WalReader};
 use super::recovery::{
     FIRST_OID, RecoveryError, ReplayFlush, Result, checkpoint_redo, is_checkpoint, replay_record,
 };
+use super::timeline::TimelineHistory;
 use crate::buffer::{BufferPool, FlushControl};
 use crate::server::log::log;
 use crate::storage::backend::{FenceSource, StorageBackend};
@@ -306,7 +307,9 @@ impl Standby {
         replayer.replay_available(&shared)?;
         let (end, last) = (replayer.rd.end_lsn(), replayer.rd.last_start());
         // The current timeline's file of the last segment, if the local
-        // WAL ended on an older timeline.
+        // WAL ended on an older timeline in the segment where the current
+        // one began. A local WAL that ends in an earlier segment continues
+        // in the older timeline's file.
         super::log::fork_segment(
             backend.as_ref(),
             fence.as_ref(),
@@ -314,10 +317,15 @@ impl Standby {
             cfg.segment_size,
             end,
         )?;
-        let wal = Arc::new(
-            Wal::open_at(backend.clone(), fence.clone(), cfg, end, last, redo)?
-                .with_history(history),
-        );
+        let wal = Arc::new(Wal::open_on(
+            backend.clone(),
+            fence.clone(),
+            cfg,
+            history,
+            end,
+            last,
+            redo,
+        )?);
         log(
             "LOG",
             None,
@@ -423,6 +431,37 @@ impl Standby {
         });
         cf.write(&data);
         Ok(replayed)
+    }
+
+    /// Stops the standby to follow the primary onto `timeline`, whose
+    /// history file `text` the primary sent (DESIGN r22): checks that the
+    /// history contains the local timeline and left it no earlier than the
+    /// local WAL ends, makes a last restartpoint, and writes the history
+    /// file. The next [`Standby::start`] then follows it: it finds the
+    /// file, forks the last segment, and records the timeline.
+    ///
+    /// The WAL receiver must have been stopped. A standby whose WAL goes
+    /// past the switch point has diverged and needs a new base backup.
+    pub fn switch_timeline(mut self, timeline: u32, text: &str) -> Result<()> {
+        let ours = self.wal.config().timeline;
+        let end = self.wal.flushed_lsn();
+        let history = TimelineHistory::parse(timeline, text)?;
+        let switch = history.switch_point(ours);
+        let stopped = self.halt();
+        match switch {
+            Some(sp) if sp >= end => {}
+            _ => {
+                return Err(RecoveryError::Diverged {
+                    timeline,
+                    ours,
+                    end,
+                    switch,
+                });
+            }
+        }
+        stopped?;
+        super::timeline::write(self.backend.as_ref(), self.fence.as_ref(), &history)?;
+        Ok(())
     }
 
     fn halt(&mut self) -> Result<()> {
@@ -721,6 +760,144 @@ mod tests {
         e.shutdown().unwrap();
         drop(e);
         assert_eq!(count(&engine(&sm).unwrap()), 400);
+    }
+
+    /// After a promotion, a standby that had received less than the
+    /// promoted one (here: it ends in an earlier segment) gets the new
+    /// timeline's history from the new primary, switches, and catches up
+    /// across the switch point. One that received more has diverged.
+    #[test]
+    fn a_lagging_standby_follows_the_new_timeline() {
+        use crate::replication::receiver::{ReceiverConfig, WalReceiver};
+        use crate::replication::sender::{SenderConfig, WalSenders};
+        const SECRET: &[u8] = b"0123456789abcdef";
+
+        let pm = Arc::new(MemBackend::default());
+        initdb(pm.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
+        let p = engine(&pm).unwrap();
+        p.create_relation(HEAP).unwrap();
+        insert(&p, 0, 100);
+        let (am, bm, cm) = (make_standby(&p), make_standby(&p), make_standby(&p));
+        p.wal().hold(99, Some(0));
+        let (a, b, c) = (standby(&am), standby(&bm), standby(&cm));
+        insert(&p, 100, 100);
+        ship(&p, &b);
+        let b_end = b.wal().insert_lsn();
+        insert(&p, 200, 300);
+        p.wal().switch_segment().unwrap();
+        insert(&p, 500, 50);
+        ship(&p, &a);
+        let switch = p.wal().flushed_lsn();
+        assert!(switch.0 / SEG > b_end.0 / SEG);
+        assert_eq!(a.promote().unwrap(), switch);
+        // The old primary goes on for a while, and `c` gets that.
+        insert(&p, 550, 20);
+        ship(&p, &c);
+
+        // The promoted standby: timeline 2, with more rows.
+        let n = Arc::new(
+            Engine::start_with(
+                am.clone(),
+                Arc::new(SingleModeFlush::new(FENCE)),
+                cfg(),
+                32,
+                StartOptions { keep_wal: true },
+            )
+            .unwrap(),
+        );
+        assert_eq!(n.wal().config().timeline, 2);
+        insert(&n, 550, 100);
+        n.wal().switch_segment().unwrap();
+        insert(&n, 650, 50);
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let _senders = WalSenders::start(
+            &n,
+            SenderConfig {
+                addrs: vec![format!("127.0.0.1:{port}").parse().unwrap()],
+                secret: SECRET.to_vec(),
+                max_senders: 2,
+                allowed: Vec::new(),
+                timeout: Duration::ZERO,
+                keepalive: Duration::from_millis(100),
+            },
+        )
+        .unwrap();
+        let receiver = |s: &Standby| {
+            WalReceiver::start(
+                s.wal().clone(),
+                ReceiverConfig {
+                    primary: format!("127.0.0.1:{port}"),
+                    secret: SECRET.to_vec(),
+                    name: "s".into(),
+                    retry: Duration::from_millis(50),
+                    timeout: Duration::from_secs(5),
+                },
+                s.replayed(),
+            )
+            .unwrap()
+        };
+
+        // `b` asks for timeline 1 and gets the history of timeline 2.
+        let rx = receiver(&b);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (timeline, text) = loop {
+            if let Some(sw) = rx.timeline_switch() {
+                break sw;
+            }
+            assert!(Instant::now() < deadline, "no history");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(timeline, 2);
+        assert_eq!(text, n.wal().history().to_text());
+        assert_eq!(b.wal().insert_lsn(), b_end, "no WAL before the switch");
+        rx.stop();
+        b.switch_timeline(timeline, &text).unwrap();
+
+        // Restarted, it is on timeline 2 and streams from where it was:
+        // the rest of timeline 1, then timeline 2.
+        let b = standby(&bm);
+        assert_eq!(b.wal().config().timeline, 2);
+        assert_eq!(b.wal().insert_lsn(), b_end);
+        let rx = receiver(&b);
+        let end = n.wal().flushed_lsn();
+        assert_eq!(b.wait_replayed(end, Duration::from_secs(10)), end);
+        assert_eq!(b.error(), None);
+        assert_eq!(rx.timeline_switch(), None);
+        rx.stop();
+
+        // `c` is past the switch point: refused, and it cannot switch.
+        let rx = receiver(&c);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!rx.connected());
+        assert_eq!(rx.timeline_switch(), None);
+        rx.stop();
+        assert!(matches!(
+            c.switch_timeline(timeline, &text),
+            Err(RecoveryError::Diverged {
+                switch: Some(sp), ..
+            }) if sp == switch
+        ));
+        let fence = || -> Arc<dyn FenceSource> { Arc::new(FixedFence(FENCE)) };
+        assert!(Standby::requested(cm.clone(), fence()).unwrap());
+        assert_eq!(
+            ControlFile::open(cm.clone(), fence()).unwrap().1.timeline,
+            1
+        );
+
+        // `b` has the new primary's rows, also after a restart from its
+        // own files (timeline 1's and timeline 2's segments).
+        b.stop().unwrap();
+        let b = standby(&bm);
+        assert_eq!(b.wal().insert_lsn(), end);
+        assert_eq!(b.promote().unwrap(), end);
+        let e = engine(&bm).unwrap();
+        assert_eq!(e.recovery_info().unwrap().timeline, 3);
+        assert_eq!(count(&e), 700);
+        assert_eq!(count(&n), 700);
     }
 
     #[test]

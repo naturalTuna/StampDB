@@ -68,6 +68,10 @@ pub enum Msg {
         lsn: Lsn,
         name: String,
     },
+    /// Primary → standby, in answer to a start request on an ancestor of
+    /// its timeline (DESIGN r22): the primary's timeline and its history
+    /// file. The standby switches to that timeline and connects again.
+    History { timeline: u32, content: String },
     /// Primary → standby: WAL bytes stored at `start`.
     Wal { start: Lsn, data: Vec<u8> },
     /// Primary → standby when idle: the primary's flushed position.
@@ -85,6 +89,7 @@ impl Msg {
             Msg::Auth { .. } => b'A',
             Msg::AuthOk { .. } => b'O',
             Msg::Start { .. } => b'S',
+            Msg::History { .. } => b'T',
             Msg::Wal { .. } => b'W',
             Msg::Keepalive { .. } => b'K',
             Msg::Feedback { .. } => b'F',
@@ -118,6 +123,10 @@ impl Msg {
                 p.extend_from_slice(&lsn.0.to_be_bytes());
                 p.extend_from_slice(name.as_bytes());
             }
+            Msg::History { timeline, content } => {
+                p.extend_from_slice(&timeline.to_be_bytes());
+                p.extend_from_slice(content.as_bytes());
+            }
             Msg::Wal { start, data } => {
                 p.extend_from_slice(&start.0.to_be_bytes());
                 p.extend_from_slice(data);
@@ -148,6 +157,10 @@ impl Msg {
                 timeline: c.u32()?,
                 lsn: Lsn(c.u64()?),
                 name: c.rest_str()?,
+            },
+            b'T' => Msg::History {
+                timeline: c.u32()?,
+                content: c.rest_str()?,
             },
             b'W' => Msg::Wal {
                 start: Lsn(c.u64()?),
@@ -254,6 +267,10 @@ mod tests {
                 timeline: 2,
                 lsn: Lsn(0x1_0000_0020),
                 name: "standby1".into(),
+            },
+            Msg::History {
+                timeline: 3,
+                content: "1\t0/18000\tpromoted\n".into(),
             },
             Msg::Wal {
                 start: Lsn(99),

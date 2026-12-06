@@ -499,3 +499,106 @@ fn promote_makes_the_standby_a_primary() {
     drop(c);
     promoted.stop();
 }
+
+/// A second standby follows the promoted one onto its timeline: the new
+/// primary sends its history, and the standby switches and starts again
+/// in the same process (DESIGN r22).
+#[test]
+fn a_standby_follows_the_promoted_standby() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = |n: &str| t.path().join(n);
+    let (data, bk, sb1, sb2) = (dir("primary"), dir("bk"), dir("standby1"), dir("standby2"));
+    let secret = dir("repl.secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+
+    let (pport, rport) = (free_port(), free_port());
+    let (port1, rport1, port2) = (free_port(), free_port(), free_port());
+    let primary_opts = vec![
+        "max_wal_senders=2".to_owned(),
+        format!("replication_port={rport}"),
+        format!("replication_secret_file={}", p(&secret)),
+        format!("backup_directory={}", p(&bk)),
+    ];
+    // The first standby streams from the primary and, once promoted,
+    // serves standbys itself. The second one only ever knows the first:
+    // it stays at the backup's end until that is promoted.
+    let opts1 = vec![
+        format!("primary_address=127.0.0.1:{rport}"),
+        format!("replication_secret_file={}", p(&secret)),
+        "wal_retrieve_retry_interval=100ms".to_owned(),
+        "max_wal_senders=2".to_owned(),
+        format!("replication_port={rport1}"),
+    ];
+    let opts2 = vec![
+        format!("primary_address=127.0.0.1:{rport1}"),
+        format!("replication_secret_file={}", p(&secret)),
+        "wal_retrieve_retry_interval=100ms".to_owned(),
+    ];
+    let primary = Server::spawn(&data, pport, &primary_opts);
+    let mut c = primary.client();
+    c.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    insert(&mut c, 0..100);
+    c.query("SELECT label FROM tidemark_base_backup('b1')");
+    for sb in [&sb1, &sb2] {
+        let o = tidemark(&["restore", "-B", p(&bk.join("b1")), "-D", p(sb), "--standby"]);
+        assert!(o.status.success(), "{o:?}");
+    }
+    let mut s1 = Server::spawn(&sb1, port1, &opts1);
+    let mut s2 = Server::spawn(&sb2, port2, &opts2);
+    s1.wait_log("consistent recovery state reached");
+    s2.wait_log("consistent recovery state reached");
+    insert(&mut c, 100..300);
+    drop(c);
+    let plog = primary.stop();
+    assert!(!plog.contains("had not flushed"), "{plog}");
+
+    let o = tidemark(&["promote", "-D", p(&sb1)]);
+    assert!(o.status.success(), "{o:?}\n{}", s1.log_text());
+    s1.wait_log("ready to accept connections");
+    let mut c = s1.client();
+    insert(&mut c, 300..400);
+
+    // The second standby was on timeline 1, behind the switch point.
+    s2.wait_log("restarting standby mode on timeline 2");
+    s2.wait_log("WAL receiver streaming from");
+    let log = s2.log_text();
+    assert!(
+        log.contains("is on timeline 2; switching from timeline 1"),
+        "{log}"
+    );
+    assert!(log.contains("standby follows timeline 2 (was 1)"), "{log}");
+    assert_eq!(Client::refused(port2).0, "57P03");
+    insert(&mut c, 400..500);
+    c.query("UPDATE t SET v = 'changed' WHERE id = 450");
+    drop(c);
+    // A clean shutdown of the new primary waits for its standby.
+    let log1 = s1.stop();
+    assert!(
+        log1.contains("was sent the history of timeline 2"),
+        "{log1}"
+    );
+    assert!(!log1.contains("had not flushed"), "{log1}");
+    let d = control(&sb2).1;
+    assert_eq!(d.timeline, 2);
+    assert!(d.recovery.is_some(), "still a standby");
+
+    // It restarts as a standby on timeline 2, and promoted it has the
+    // rows of both earlier primaries.
+    s2.stop();
+    let mut s2 = Server::spawn(&sb2, port2, &opts2);
+    s2.wait_log("consistent recovery state reached");
+    let o = tidemark(&["promote", "-D", p(&sb2)]);
+    assert!(o.status.success(), "{o:?}\n{}", s2.log_text());
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("continues on timeline 3"),
+        "{o:?}"
+    );
+    s2.wait_log("ready to accept connections");
+    let mut c = s2.client();
+    assert_eq!(c.one("SELECT count(*) FROM t"), "500");
+    assert_eq!(c.one("SELECT v FROM t WHERE id = 450"), "changed");
+    drop(c);
+    s2.stop();
+}

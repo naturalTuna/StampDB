@@ -396,10 +396,46 @@ fn serve(shared: &Arc<Shared>, id: u64, mut stream: TcpStream) -> Result<(), Sen
     };
     let ours = wal.config().timeline;
     if timeline != ours {
-        return Err(refuse(
+        // A standby on an ancestor timeline that has not passed the point
+        // where this server's history left it follows (DESIGN r22): it
+        // gets the history, switches, and connects again on `ours`.
+        let history = wal.history();
+        if !history.contains(timeline) {
+            return Err(refuse(
+                &mut stream,
+                format!("requested timeline {timeline} is not in this server's history"),
+            ));
+        }
+        match history.switch_point(timeline) {
+            Some(sp) if start <= sp => {}
+            sp => {
+                let forked = sp.map_or(String::new(), |sp| {
+                    format!(" (this server's history forked from timeline {timeline} at {sp})")
+                });
+                return Err(refuse(
+                    &mut stream,
+                    format!(
+                        "requested starting point {start} on timeline {timeline} is not in this server's history{forked}"
+                    ),
+                ));
+            }
+        }
+        write_msg(
             &mut stream,
-            format!("requested timeline {timeline} is not this server's timeline {ours}"),
-        ));
+            &Msg::History {
+                timeline: ours,
+                content: history.to_text(),
+            },
+        )?;
+        log(
+            "LOG",
+            None,
+            &format!(
+                "standby \"{name}\" at {} on timeline {timeline} was sent the history of timeline {ours}",
+                peer.peer
+            ),
+        );
+        return Ok(());
     }
     // Hold first, then check, so that a checkpoint cannot remove the
     // start segment in between.

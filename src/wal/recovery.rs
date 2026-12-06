@@ -95,6 +95,20 @@ pub enum RecoveryError {
     )]
     BeforeConsistent { stop: Lsn, consistent: Lsn },
 
+    #[error(
+        "new timeline {timeline} {} (WAL end {end}); the standby needs a new base backup",
+        match .switch {
+            Some(sp) => format!("forked off this standby's timeline {} at {sp}, before the end of its WAL", .ours),
+            None => format!("is not a child of this standby's timeline {}", .ours),
+        }
+    )]
+    Diverged {
+        timeline: u32,
+        ours: u32,
+        end: Lsn,
+        switch: Option<Lsn>,
+    },
+
     #[error("the cluster is a standby: start it in standby mode")]
     IsStandby,
 
@@ -364,10 +378,15 @@ impl Engine {
             });
         }
 
-        let wal = Arc::new(
-            Wal::open_at(backend.clone(), fence.clone(), cfg, end, last, redo)?
-                .with_history(history.clone()),
-        );
+        let wal = Arc::new(Wal::open_on(
+            backend.clone(),
+            fence.clone(),
+            cfg,
+            history.clone(),
+            end,
+            last,
+            redo,
+        )?);
         if opts.keep_wal {
             // Until the archiver has looked at them.
             wal.set_floor(0);

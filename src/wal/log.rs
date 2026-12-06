@@ -83,6 +83,7 @@ impl WalConfig {
         Ok(())
     }
 
+    #[cfg(test)]
     fn key(&self, segno: u64) -> FileKey {
         FileKey::Wal {
             timeline: self.timeline,
@@ -135,8 +136,8 @@ pub struct Wal {
     backend: Arc<dyn StorageBackend>,
     fence: Arc<dyn FenceSource>,
     cfg: WalConfig,
-    /// Which timeline's file holds each older segment (DESIGN r22); new
-    /// segments are always the current timeline's.
+    /// Which timeline's file holds each segment (DESIGN r22): the current
+    /// timeline's from the segment where it began.
     history: super::TimelineHistory,
     insert: Mutex<InsertState>,
     flush: Mutex<FlushState>,
@@ -179,17 +180,39 @@ impl Wal {
         prev: Lsn,
         redo: Lsn,
     ) -> Result<Self> {
+        let history = super::TimelineHistory::root(cfg.timeline);
+        Self::open_on(backend, fence, cfg, history, end, prev, redo)
+    }
+
+    /// [`Wal::open_at`] on a timeline with a history (DESIGN r22). `end`
+    /// may lie before the timeline began (a standby that has not reached
+    /// the switch point yet): the bytes up to the segment where it began
+    /// go to the ancestors' files, where the history has readers look.
+    pub fn open_on(
+        backend: Arc<dyn StorageBackend>,
+        fence: Arc<dyn FenceSource>,
+        cfg: WalConfig,
+        history: super::TimelineHistory,
+        end: Lsn,
+        prev: Lsn,
+        redo: Lsn,
+    ) -> Result<Self> {
         cfg.validate()?;
+        debug_assert_eq!(history.current(), cfg.timeline);
         let buf_start = end.0 - end.0 % BLOCK;
         let mut buf = Vec::new();
         if buf_start < end.0 {
             // Keep the valid head of the partial block: it is rewritten.
             let segno = buf_start / cfg.segment_size;
             let mut block = AlignedBuf::new(IO_ALIGN)?;
-            backend.read_at(cfg.key(segno), buf_start % cfg.segment_size, &mut block)?;
+            backend.read_at(
+                history_key(&history, cfg.segment_size, segno),
+                buf_start % cfg.segment_size,
+                &mut block,
+            )?;
             buf.extend_from_slice(&block[..(end.0 - buf_start) as usize]);
         }
-        Ok(Self::with_state(
+        let mut wal = Self::with_state(
             backend,
             fence,
             cfg,
@@ -201,7 +224,9 @@ impl Wal {
                 buf,
             },
             end,
-        ))
+        );
+        wal.history = history;
+        Ok(wal)
     }
 
     /// A log with nothing in it yet, to be filled by [`Wal::append_raw`]
@@ -264,7 +289,8 @@ impl Wal {
         &self.history
     }
 
-    /// The file holding segment `segno` (by the history).
+    /// The file holding segment `segno` (by the history), for reading
+    /// and writing.
     fn read_key(&self, segno: u64) -> FileKey {
         history_key(&self.history, self.cfg.segment_size, segno)
     }
@@ -387,7 +413,7 @@ impl Wal {
             Err(e) => fatal("WAL write failed", &e),
         };
         for segno in touched {
-            if let Err(e) = self.backend.sync(self.cfg.key(segno)) {
+            if let Err(e) = self.backend.sync(self.read_key(segno)) {
                 fatal("WAL fsync failed", &e);
             }
         }
@@ -552,7 +578,7 @@ impl Wal {
             let avail = bytes.len().saturating_sub(from).min(n as usize);
             buf[..avail].copy_from_slice(&bytes[from..from + avail]);
             self.backend
-                .write_at(self.cfg.key(segno), off, &buf, fence)?;
+                .write_at(self.read_key(segno), off, &buf, fence)?;
             touched.push(segno);
             pos += n;
         }
@@ -564,7 +590,7 @@ impl Wal {
         if segno < f.created_upto {
             return Ok(());
         }
-        let key = self.cfg.key(segno);
+        let key = self.read_key(segno);
         let seg = self.cfg.segment_size;
         let have = match self.backend.file_len(key) {
             Ok(len) => len,
@@ -595,7 +621,8 @@ impl Wal {
 /// Makes the current timeline's file of the segment holding `end`
 /// (DESIGN r22): the bytes before `end` come from the newest older
 /// timeline in `history` that has the segment, zeros after. Nothing to do
-/// when `end` starts a segment or the file exists already.
+/// when `end` starts a segment, the file exists already, or the current
+/// timeline began in a later segment (the segment is an ancestor's).
 pub fn fork_segment(
     backend: &dyn StorageBackend,
     fence: &dyn FenceSource,
@@ -608,7 +635,10 @@ pub fn fork_segment(
         timeline: history.current(),
         segno,
     };
-    if off == 0 || backend.file_len(key).is_ok() {
+    if off == 0
+        || history.timeline_of_segment(segno, segment_size) != history.current()
+        || backend.file_len(key).is_ok()
+    {
         return Ok(());
     }
     let mut buf = AlignedBuf::new(segment_size as usize)?;

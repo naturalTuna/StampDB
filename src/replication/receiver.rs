@@ -9,6 +9,11 @@
 //! the primary refuses, it tries again after a pause, like PostgreSQL's
 //! walreceiver with wal_retrieve_retry_interval.
 //!
+//! A primary on a newer timeline answers the start request with that
+//! timeline's history instead of WAL (DESIGN r22). The receiver then ends
+//! and reports it ([`WalReceiver::timeline_switch`]); the standby switches
+//! timelines and starts a new receiver.
+//!
 //! Replay is not done here: the replay loop follows the flushed position
 //! of the local WAL and reports its progress with
 //! [`WalReceiver::set_replayed`].
@@ -70,6 +75,9 @@ struct Shared {
     stop: AtomicBool,
     connected: AtomicBool,
     replayed: AtomicU64,
+    /// The primary's newer timeline and its history file, once received:
+    /// the receiver has ended and the standby must switch (DESIGN r22).
+    switch: Mutex<Option<(u32, String)>>,
     /// The current connection, to wake a blocked read at stop.
     stream: Mutex<Option<TcpStream>>,
     /// Wakes the retry pause at stop.
@@ -115,6 +123,14 @@ impl WalReceiver {
         self.shared.connected.load(Ordering::SeqCst)
     }
 
+    /// The primary's timeline and history file, when the primary has
+    /// moved to a newer timeline that this standby can follow (DESIGN
+    /// r22). The receiver has ended by then: the standby switches to that
+    /// timeline and starts a new receiver.
+    pub fn timeline_switch(&self) -> Option<(u32, String)> {
+        self.shared.switch.lock().clone()
+    }
+
     /// Disconnects and ends the receiver.
     pub fn stop(mut self) {
         self.halt();
@@ -147,7 +163,7 @@ fn run(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) {
         let r = stream(wal, cfg, shared);
         shared.connected.store(false, Ordering::SeqCst);
         *shared.stream.lock() = None;
-        if shared.stop.load(Ordering::SeqCst) {
+        if shared.stop.load(Ordering::SeqCst) || shared.switch.lock().is_some() {
             return;
         }
         // Logged once per distinct failure, not on every retry.
@@ -226,6 +242,26 @@ fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvEr
             }
             Msg::Keepalive { .. } => {
                 shared.connected.store(true, Ordering::SeqCst);
+            }
+            Msg::History {
+                timeline: new,
+                content,
+            } => {
+                if new <= timeline {
+                    return Err(RecvError::Other(format!(
+                        "the primary sent the history of timeline {new}, not newer than timeline {timeline}"
+                    )));
+                }
+                log(
+                    "LOG",
+                    None,
+                    &format!(
+                        "the primary at {} is on timeline {new}; switching from timeline {timeline}",
+                        cfg.primary
+                    ),
+                );
+                *shared.switch.lock() = Some((new, content));
+                return Ok(());
             }
             Msg::Error { message } => return Err(ProtoError::Remote(message).into()),
             other => return Err(ProtoError::Unexpected(other.tag_char()).into()),

@@ -306,8 +306,18 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
     remove_promote_file(dir)?;
     let is_standby = Standby::requested(backend.clone(), Arc::new(FixedFence(FENCE)))
         .map_err(|e| e.to_string())?;
-    if is_standby && !standby(dir, backend.clone(), &cfg)? {
-        return Ok(());
+    if is_standby {
+        // Each run ends by a stop, a promotion, or a switch to the
+        // primary's new timeline, after which the standby starts again in
+        // this process (DESIGN r22).
+        let mut follow = None;
+        loop {
+            match standby(dir, backend.clone(), &cfg, follow)? {
+                StandbyRun::Stopped => return Ok(()),
+                StandbyRun::Promoted => break,
+                StandbyRun::Switched(timeline) => follow = Some(timeline),
+            }
+        }
     }
     // A promoted standby continues here: its control file now asks for a
     // recovery to the end of the WAL, which the normal start runs (DESIGN
@@ -324,11 +334,24 @@ fn remove_promote_file(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// How a standby's run ended.
+/// Why a standby's run ends.
 enum StandbyEnd {
     Stop,
     Promote,
+    /// The primary is on this newer timeline (with its history file).
+    Switch(u32, String),
     Failed(String),
+}
+
+/// What follows a standby's run.
+enum StandbyRun {
+    /// Shut down.
+    Stopped,
+    /// Standby mode has ended: start as a primary.
+    Promoted,
+    /// The primary's new timeline's history is in place: start as a
+    /// standby again, which follows it.
+    Switched(u32),
 }
 
 fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(), String> {
@@ -426,10 +449,19 @@ fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
 /// Stops on SIGINT/SIGTERM with a restartpoint, or with an error when
 /// replay fails (like PostgreSQL's startup process failing).
 ///
-/// Returns true when it was promoted (the promote file appeared, DESIGN
-/// r22): standby mode has ended, the listener is closed, and the caller
-/// starts the cluster as a primary.
-fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: &Config) -> Result<bool, String> {
+/// `follow` is the timeline a previous run switched to.
+///
+/// Ends promoted when the promote file appeared (DESIGN r22): standby
+/// mode has ended, the listener is closed, and the caller starts the
+/// cluster as a primary. Ends switched when the primary turned out to be
+/// on a newer timeline that this standby can follow: the history file is
+/// written and the caller starts the standby again, which follows it.
+fn standby(
+    dir: &Path,
+    backend: Arc<LocalDirBackend>,
+    cfg: &Config,
+    follow: Option<u32>,
+) -> Result<StandbyRun, String> {
     let primary = cfg
         .primary_address
         .clone()
@@ -464,6 +496,14 @@ fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: &Config) -> Result<bo
         cfg.background.checkpoint_timeout,
     )
     .map_err(|e| e.to_string())?;
+    // After a switch the standby must be on the primary's timeline, or
+    // the primary would send the same history again, forever.
+    let timeline = standby.wal().config().timeline;
+    if let Some(t) = follow.filter(|&t| t != timeline) {
+        return Err(format!(
+            "the standby is on timeline {timeline} after switching to the primary's timeline {t}"
+        ));
+    }
     let receiver = WalReceiver::start(
         standby.wal().clone(),
         ReceiverConfig {
@@ -495,6 +535,9 @@ fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: &Config) -> Result<bo
                 }
                 if promote_file.exists() {
                     break StandbyEnd::Promote;
+                }
+                if let Some((timeline, text)) = receiver.timeline_switch() {
+                    break StandbyEnd::Switch(timeline, text);
                 }
                 let at = standby.replayed();
                 receiver.set_replayed(at);
@@ -534,7 +577,20 @@ fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: &Config) -> Result<bo
             None,
             &format!("standby mode ended, WAL replayed up to {at}"),
         );
-        return Ok(true);
+        return Ok(StandbyRun::Promoted);
+    }
+    if let StandbyEnd::Switch(timeline, text) = end {
+        receiver.stop();
+        standby
+            .switch_timeline(timeline, &text)
+            .map_err(|e| format!("cannot follow the primary: {e}"))?;
+        drop(server);
+        log(
+            "LOG",
+            None,
+            &format!("restarting standby mode on timeline {timeline}"),
+        );
+        return Ok(StandbyRun::Switched(timeline));
     }
     log("LOG", None, "shutting down");
     receiver.stop();
@@ -545,7 +601,7 @@ fn standby(dir: &Path, backend: Arc<LocalDirBackend>, cfg: &Config) -> Result<bo
     }
     stopped.map_err(|e| format!("standby: {e}"))?;
     log("LOG", None, "database system is shut down");
-    Ok(false)
+    Ok(StandbyRun::Stopped)
 }
 
 /// Starts the WAL senders when max_wal_senders > 0 (DESIGN r19).

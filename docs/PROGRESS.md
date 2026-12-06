@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 15개 (약 68%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 2개 (40%) |
-| 작업량 가중 추정 (전체) | 약 61% (16번 약 50% 반영) |
+| 작업량 가중 추정 (전체) | 약 62% (16번 약 70% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(전환·timeline, sync, fencing)와 3단계(공유 스토리지 다중 reader).
 
@@ -58,9 +58,9 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 376개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 378개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
-## 진행 중: 2단계 16번 (수동 전환 + timeline) — 약 50%
+## 진행 중: 2단계 16번 (수동 전환 + timeline) — 약 70%
 
 결정은 DESIGN.md r22, r23 (ha_and_backup_design [전환과 timeline]). 15번 결정은 r19~r21, 대기 사본 구성은 docs/SETUP.md.
 
@@ -70,10 +70,11 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - `89284e4` wal: history를 따르는 읽기 — reader는 세그먼트마다 후보 timeline을 새 것부터(아카이브 → 로컬) 시도하고 옛 timeline 파일은 분기점 뒤를 버림, sender 읽기와 체크포인트 삭제도 history 기준, fork_segment(분기 세그먼트 만들기, 복구 분기와 대기 사본 공용), 분기 후 쓰지 않는 세그먼트만 삭제, control 파일 목표 timeline(0 = latest), `restore --target-timeline N|latest`, 대기 사본도 기동 시 latest를 따름(데이터 파일이 분기점을 넘었으면 따르지 않음). tests/pitr.rs: 기본 latest가 다른 복원본의 timeline을 따라가는 것과 `--target-timeline 1`, 실패 시 서버를 남기지 않도록 Drop 추가
 
 
-- (이 커밋) server: `tidemark promote -D <dir>`(대기 사본인지 확인 → `promote` 파일 생성 → control 파일의 복구 요청이 사라질 때까지 최대 60초 대기 → 새 timeline 출력), `Standby::promote`(flush된 로컬 WAL 끝까지 재생 → restartpoint → 복구 요청을 Standby에서 End로, 목표 timeline은 현재 timeline 고정), 대기 사본이 100ms마다 promote 파일 확인 → 수신기 정지 → 승격 → 리스너 닫기 → 같은 프로세스에서 일반 기동 경로(새 timeline, history, sender·archiver는 설정대로). 기동 시 남아 있던 promote 파일은 지운다(PG와 같음). 일관 지점 전의 승격은 거절하고 대기 사본으로 남는다(프로세스는 오류로 종료). tests/standby.rs: 두 프로세스 승격 테스트
+- `a03e94d` server: `tidemark promote -D <dir>`(대기 사본인지 확인 → `promote` 파일 생성 → control 파일의 복구 요청이 사라질 때까지 최대 60초 대기 → 새 timeline 출력), `Standby::promote`(flush된 로컬 WAL 끝까지 재생 → restartpoint → 복구 요청을 Standby에서 End로, 목표 timeline은 현재 timeline 고정), 대기 사본이 100ms마다 promote 파일 확인 → 수신기 정지 → 승격 → 리스너 닫기 → 같은 프로세스에서 일반 기동 경로(새 timeline, history, sender·archiver는 설정대로). 기동 시 남아 있던 promote 파일은 지운다(PG와 같음). 일관 지점 전의 승격은 거절하고 대기 사본으로 남는다(프로세스는 오류로 종료). tests/standby.rs: 두 프로세스 승격 테스트
+
+- (이 커밋) replication: 새 timeline을 따라가는 대기 사본 — History{timeline, 내용} 메시지(tag 'T'), sender는 Start의 timeline이 자기 history의 조상이고 시작 LSN이 분기점 이하이면 History를 보내고 연결을 닫음(아니면 PG 문구의 Error), 수신기는 History를 받으면 끝나고 `timeline_switch()`로 알림, `Standby::switch_timeline`(history가 로컬 timeline을 포함하고 분기점이 로컬 WAL 끝 이상인지 검사 → 마지막 restartpoint → history 파일 작성; 넘었으면 Diverged 오류로 대기 사본 그대로), 서버는 같은 프로세스에서 대기 사본을 다시 기동(기동 경로가 latest를 따라 control 파일 timeline 갱신, 전환 뒤에도 timeline이 다르면 오류로 종료). WAL 쓰기도 history 기준: 분기 세그먼트 앞의 바이트는 조상 timeline 파일에 이어 쓰고(`Wal::open_on`), fork_segment는 로컬 WAL 끝이 분기 세그먼트 안일 때만 복사 — 이전에는 뒤처진 대기 사본이 받은 WAL을 reader가 찾지 못했다. 테스트: 뒤처진/갈라진 대기 사본(wal::standby), 두 번째 대기 사본이 승격된 대기 사본을 따라가는 세 프로세스 테스트(tests/standby.rs)
 
 남은 단위:
-4. sender/receiver의 timeline 전환(History 메시지, 분기점 검사, 대기 사본 재기동)
 5. `tidemark make-standby`
 6. 통합 테스트(계획 전환, kill -9 후 승격, timeline을 넘는 PITR)와 문서(SETUP.md, 이 문서)
 
