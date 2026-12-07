@@ -21,6 +21,7 @@ use parking_lot::Mutex;
 use thiserror::Error;
 
 use super::client::{ClientError, Heartbeat, Renewal, WitnessClient};
+use super::failpoint;
 use super::fence::Lease;
 use crate::server::log::log;
 use crate::storage::page::Lsn;
@@ -188,6 +189,9 @@ impl LeaseKeeper {
                     client.set_timeout(call_timeout(time));
                     if let Some(reason) = keep(&mut client, &name, &lease, time, &shared) {
                         lease.revoke();
+                        // Tests hold the process here to see what a
+                        // write that had passed its check still does.
+                        failpoint::hit("lease-lost");
                         lost(reason);
                     }
                     client
@@ -574,7 +578,7 @@ mod tests {
     #[test]
     fn the_keeper_renews_reports_sync_standbys_and_gives_up_a_lost_lease() {
         let t = tempfile::tempdir().unwrap();
-        let w = Witness::start(t.path(), &config(0, 300, 50), SECRET.to_vec()).unwrap();
+        let w = Witness::start(t.path(), &config(0, 1000, 50), SECRET.to_vec()).unwrap();
         let (lease, time) = acquire(&mut client(&w), "a", 0, &never()).unwrap();
         let (tx, rx) = mpsc::channel();
         let keeper = LeaseKeeper::start(client(&w), "a".into(), lease.clone(), time, move |r| {
@@ -589,7 +593,7 @@ mod tests {
         // not promoted.
         let mut b = client(&w);
         let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(900) {
+        while start.elapsed() < Duration::from_millis(2500) {
             assert!(!lease.remaining().is_zero(), "renewed");
             assert_eq!(
                 b.heartbeat("b", Lsn(10)).unwrap(),
@@ -604,7 +608,7 @@ mod tests {
         assert_eq!(*report.acked.lock(), vec![1]);
 
         // A change of the set is reported without waiting for the next
-        // renewal (a third of 300 ms).
+        // renewal (a third of the lease time).
         *report.set.lock() = (2, vec!["b".to_owned(), "c".to_owned()]);
         let changed = Instant::now();
         while *report.acked.lock() != vec![1, 2] {

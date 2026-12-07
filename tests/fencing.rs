@@ -4,7 +4,10 @@
 //! renewed, refuses to start when another node leads, and aborts at its
 //! next write once the lease has run out. With a synchronous standby, the
 //! witness promotes it after the primary is killed and, without waiting
-//! for the lease, after the primary shuts down cleanly.
+//! for the lease, after the primary shuts down cleanly. A primary that
+//! was frozen (kill -STOP) while the standby took over aborts when it
+//! wakes up; a write that had already passed its fence check still lands
+//! (the window a lease cannot close, reproduced with failpoints).
 //!
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
@@ -60,8 +63,22 @@ struct Proc {
 
 impl Proc {
     fn spawn(kind: &str, dir: &Path, port: u16, opts: &[String]) -> Self {
+        Self::spawn_env(kind, dir, port, opts, None)
+    }
+
+    /// [`Proc::spawn`] with TIDEMARK_FAILPOINTS set.
+    fn spawn_env(
+        kind: &str,
+        dir: &Path,
+        port: u16,
+        opts: &[String],
+        failpoints: Option<&str>,
+    ) -> Self {
         let log = dir.with_extension("log");
         let mut cmd = Command::new(BIN);
+        if let Some(f) = failpoints {
+            cmd.env("TIDEMARK_FAILPOINTS", f);
+        }
         cmd.args([kind, "-D", p(dir)])
             .args(["-c", &format!("port={port}")])
             .args(["-c", "listen_addresses=127.0.0.1"]);
@@ -112,6 +129,11 @@ impl Proc {
         unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
         let status = self.child.wait().unwrap();
         assert!(status.success(), "{status}: {}", self.log_text());
+    }
+
+    fn signal(&self, sig: libc::c_int) {
+        // SAFETY: kill(2) on our own child's pid.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, sig) };
     }
 
     /// SIGKILL: the process gets no chance to write anything.
@@ -522,5 +544,196 @@ fn the_witness_promotes_the_synchronous_standby() {
     assert_eq!(count(&mut c), "71");
     drop(c);
     na.stop();
+    witness.stop();
+}
+
+/// A witness (lease 2s, margin 200ms), the primary `a` leading epoch 1
+/// with the table `t` holding the ids 0..10, and its synchronous standby
+/// `b`, which the witness knows as such.
+struct Pair {
+    _tmp: tempfile::TempDir,
+    witness: Proc,
+    a: Proc,
+    b: Proc,
+    a_dir: PathBuf,
+    aport: u16,
+    bport: u16,
+}
+
+fn pair(a_failpoints: Option<&str>) -> Pair {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = |n: &str| t.path().join(n);
+    let (wdir, a, b, bk) = (dir("witness"), dir("a"), dir("b"), dir("bk"));
+    std::fs::create_dir_all(&wdir).unwrap();
+    let secret = wdir.join("secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(tidemark(&["initdb", "-D", p(&a)]).0);
+    let wport = free_port();
+    let (aport, arepl, bport, brepl) = (free_port(), free_port(), free_port(), free_port());
+    let opts = |name: &str, repl: u16, peer: u16| {
+        vec![
+            format!("witness_address=127.0.0.1:{wport}"),
+            format!("cluster_name={name}"),
+            format!("replication_secret_file={}", p(&secret)),
+            "max_wal_senders=2".to_owned(),
+            format!("replication_port={repl}"),
+            format!("primary_address=127.0.0.1:{peer}"),
+            "wal_retrieve_retry_interval=100ms".to_owned(),
+            format!("backup_directory={}", p(&bk)),
+        ]
+    };
+    let witness = Proc::spawn(
+        "witness",
+        &wdir,
+        wport,
+        &[
+            "secret_file=secret".to_owned(),
+            "lease_time=2s".to_owned(),
+            "lease_margin=200ms".to_owned(),
+        ],
+    );
+    let mut na = Proc::spawn_env("server", &a, aport, &opts("a", arepl, brepl), a_failpoints);
+    let mut c = Client::connect(aport);
+    c.try_query("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    for i in 0..10 {
+        c.try_query(&format!("INSERT INTO t VALUES ({i})")).unwrap();
+    }
+    c.try_query("SELECT label FROM tidemark_base_backup('b1')")
+        .unwrap();
+    let (ok, out) = tidemark(&["restore", "-B", p(&bk.join("b1")), "-D", p(&b), "--standby"]);
+    assert!(ok, "{out}");
+    let mut nb = Proc::spawn("server", &b, bport, &opts("b", brepl, arepl));
+    nb.wait_log("consistent recovery state reached", 1);
+    na.wait_log("standby \"b\" has caught up", 1);
+    // A commit that b confirms, then time for the renewal that names b
+    // as synchronous.
+    c.try_query("INSERT INTO t VALUES (10)").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    Pair {
+        _tmp: t,
+        witness,
+        a: na,
+        b: nb,
+        a_dir: a,
+        aport,
+        bport,
+    }
+}
+
+const READY: &str = "ready to accept connections";
+
+#[test]
+fn a_frozen_primary_aborts_when_it_wakes_up_after_the_failover() {
+    let Pair {
+        _tmp,
+        witness,
+        mut a,
+        mut b,
+        aport,
+        bport,
+        ..
+    } = pair(None);
+    let mut ca = Client::connect(aport);
+
+    // The primary stops responding without dying; the standby takes
+    // over after the lease and its margin.
+    a.signal(libc::SIGSTOP);
+    b.wait_log("the witness orders this standby to lead epoch 2", 1);
+    b.wait_log(READY, 1);
+    let mut cb = Client::connect(bport);
+    assert_eq!(cb.one("SELECT count(*) FROM t"), "11");
+    cb.try_query("INSERT INTO t VALUES (100)").unwrap();
+
+    // It wakes up as the leader of an epoch that is over: no write of
+    // its own gets out, and the process ends.
+    a.signal(libc::SIGCONT);
+    let r = ca.try_query("INSERT INTO t VALUES (200)");
+    assert!(r.is_err(), "the old primary committed: {r:?}");
+    let status = a.wait_exit();
+    assert_eq!(status.signal(), Some(libc::SIGABRT), "{status}");
+    let log = a.log_text();
+    assert!(
+        log.contains("lost the writer lease: \"b\" leads epoch 2 now")
+            || log.contains("FATAL: fenced before"),
+        "{log}"
+    );
+    assert_eq!(cb.one("SELECT count(*) FROM t WHERE id = 200"), "0");
+    assert_eq!(cb.one("SELECT count(*) FROM t"), "12");
+    drop(cb);
+    b.stop();
+    witness.stop();
+}
+
+/// The window a lease cannot close (DESIGN r25): a write passes the
+/// fence check, the process freezes before the write itself, another
+/// node takes over, and when the old primary wakes up the write goes to
+/// its storage all the same. Here that storage is the old primary's own
+/// directory, so nothing is damaged; on storage shared with the new
+/// writer it would be, which is why storage-level fencing is needed
+/// there.
+#[test]
+fn a_write_that_passed_the_fence_check_lands_after_the_lease_is_lost() {
+    let hold =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fence-hold-{}", std::process::id()));
+    let _ = std::fs::remove_file(&hold);
+    // Writes stop after their check while `hold` exists; once the lease
+    // is lost the process lingers for a while instead of aborting at
+    // once, so that the held write can be seen to go out.
+    let failpoints = format!("fence-checked=wait:{};lease-lost=sleep:3000", p(&hold));
+    let Pair {
+        _tmp,
+        witness,
+        mut a,
+        mut b,
+        a_dir,
+        aport,
+        bport,
+    } = pair(Some(&failpoints));
+
+    // A commit on the old primary whose WAL write is held right after
+    // the fence check.
+    std::fs::write(&hold, b"").unwrap();
+    let stale = std::thread::spawn(move || {
+        let mut c = Client::connect(aport);
+        c.try_query("INSERT INTO t VALUES (999)")
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!stale.is_finished(), "held after the check");
+
+    // Frozen there; the standby takes over.
+    a.signal(libc::SIGSTOP);
+    b.wait_log("the witness orders this standby to lead epoch 2", 1);
+    b.wait_log(READY, 1);
+    let mut cb = Client::connect(bport);
+    assert_eq!(cb.one("SELECT count(*) FROM t WHERE id = 999"), "0");
+
+    // It wakes up: the lease is gone, and the held write goes out.
+    std::fs::remove_file(&hold).unwrap();
+    a.signal(libc::SIGCONT);
+    let status = a.wait_exit();
+    assert_eq!(status.signal(), Some(libc::SIGABRT), "{status}");
+    let _ = stale.join().unwrap();
+
+    // The old primary's WAL has the commit: a copy of its directory,
+    // started without the witness, recovers it. The cluster has not.
+    let copy = a_dir.with_file_name("a-copy");
+    let status = Command::new("cp")
+        .args(["-r", p(&a_dir), p(&copy)])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let port = free_port();
+    let alone = Proc::spawn("server", &copy, port, &[]);
+    let mut c = Client::connect(port);
+    assert_eq!(
+        c.one("SELECT count(*) FROM t WHERE id = 999"),
+        "1",
+        "the write that had passed the check landed"
+    );
+    assert_eq!(cb.one("SELECT count(*) FROM t WHERE id = 999"), "0");
+    drop((c, cb));
+    alone.stop();
+    b.stop();
     witness.stop();
 }

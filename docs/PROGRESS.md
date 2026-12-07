@@ -1,17 +1,17 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-07 (2단계 18번 진행 중)
+마지막 갱신: 2026-12-07 (2단계 18번 완료, 2단계 끝)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
-| 전체 로드맵 22개 항목 중 완료 | 17개 (약 77%) |
+| 전체 로드맵 22개 항목 중 완료 | 18개 (약 82%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
-| 2단계(복제와 백업, 14~18번) 5개 중 완료 | 4개 (80%) |
-| 작업량 가중 추정 (전체) | 약 72% (18번 약 80% 반영) |
+| 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
+| 작업량 가중 추정 (전체) | 약 73% |
 
-남은 큰 덩어리: 2단계 나머지(18번 fencing과 자동 전환)와 3단계(공유 스토리지 다중 reader).
+남은 큰 덩어리: 3단계(공유 스토리지 다중 reader, 19~22번).
 
 ## 완료한 단계
 
@@ -59,7 +59,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 423개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 425개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -87,7 +87,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 남은 단위: 없음.
 
-## 진행 중: 2단계 18번 (epoch + lease fencing, failpoint 테스트, witness 자동 전환) — 약 80%
+## 완료: 2단계 18번 (epoch + lease fencing, failpoint 테스트, witness 자동 전환)
 
 결정은 DESIGN.md r25 (ha_and_backup_design [fencing과 자동 전환 세부]). 공유 스토리지 방식은 미결로 두고 진행한다(추천 A). CLAUDE.md의 현재 단계는 사용자가 18번으로 갱신한다.
 
@@ -100,8 +100,9 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 - `c075efe` cluster: 자동 승격과 계획 전환 — 대기 사본은 일관 지점에 닿은 뒤 1초마다 heartbeat(`node::Heartbeats`, flush 위치 포함)를 보내고, Promote 응답을 받으면 함께 온 lease를 바로 갱신하기 시작한 뒤(남은 재생이 lease보다 길 수 있음) 16단계의 승격 절차를 같은 프로세스에서 실행한다. `Standby::promote(Some(epoch))`는 복구 요청 교체와 새 epoch를 control 파일 쓰기 한 번에 기록한다. 정상 종료: 종료 체크포인트 뒤 갱신을 멈추고, sender가 남은 WAL을 보낸 뒤 Resign{이름, epoch, sync 목록, WAL 끝}을 보낸다 — witness는 lease 만료를 기다리지 않고, 그 WAL 끝까지 flush한 sync 대기 사본만 다음 heartbeat에서 승격한다(상태 파일은 그때까지 그대로라 먼저 재기동한 leader는 lease를 되찾는다). sync 강등: `SyncRep`의 대기 사본 집합에 세대 번호를 두고, ha 모드에서는 빈 집합을 witness가 확인(갱신 응답)한 뒤에만 Degraded로 커밋을 푼다; keeper는 집합이 바뀌면 다음 갱신을 기다리지 않고 50ms 안에 보고한다. `tidemark promote`는 설정 파일에 witness_address가 있으면 거절하고, 서버는 ha 모드에서 promote 파일을 무시한다(WARNING). 테스트: witness resign 단위 1개, SyncRep 게이트 1개, node(keeper 보고·resign·heartbeat), tests/fencing.rs 두 번째 시나리오(kill -9 뒤 lease + margin 이후 자동 승격과 커밋 보존, 옛 운영 노드 기동 거부와 새 베이스 백업으로 대기 사본 재구성, 정상 종료에 의한 전환과 make-standby 복귀, 대기 사본 종료 뒤 강등된 커밋). 구현 중 정한 세부는 docs/notes.md "Failover details".
 
-남은 단위:
-5. 통합 테스트(kill -9 뒤 자동 승격, kill -STOP/-CONT 뒤 옛 운영 노드 abort, failpoint로 TOCTOU 재현)와 문서(SETUP.md)
+- (이 커밋) cluster: 통합 테스트와 문서 — tests/fencing.rs에 두 시나리오 추가: kill -STOP으로 얼린 운영 노드 → 대기 사본 자동 승격 → kill -CONT 뒤 옛 운영 노드는 커밋하지 못하고 SIGABRT; failpoint(`fence-checked=wait:파일`, 새 지점 `lease-lost=sleep`)로 fence 검사를 지난 쓰기를 붙잡아 둔 채 전환한 뒤 깨우면 그 쓰기가 옛 운영 노드의 WAL에 그대로 들어가는 것(TOCTOU 한계, 사본을 witness 없이 기동해 확인하고 새 운영 노드에는 없음). docs/SETUP.md에 witness 구성, 자동 승격, 계획 전환, failpoint 사용법.
+
+남은 단위: 없음. 구현 중 정한 세부(docs/notes.md의 "Witness protocol details", "Writer node details", "Failover details")는 DESIGN 반영 대기 중이다.
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 
