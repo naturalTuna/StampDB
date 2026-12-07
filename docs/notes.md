@@ -24,19 +24,6 @@ moved into `DESIGN.md`.
     "reader lag limit" in `ha_and_backup_design`)?
 - Decide before step 20.
 
-### Timeline switch on a standby: wording of DESIGN r22 (step 16)
-
-- Where: `Standby::start`, `fork_segment`, `Wal::open_on`, WAL sender.
-- r22 says the standby copies "the local WAL up to its end into the new
-  timeline's segment" and that the sender sends History "before the WAL".
-- Implemented: the copy is made only when the local WAL ends inside the
-  segment where the new timeline began. A standby that ends in an earlier
-  segment keeps appending to the ancestor timeline's files until that
-  segment, which is where the history has every reader look (and what
-  PostgreSQL's walreceiver does). The sender closes the connection after
-  History; the standby connects again on the new timeline.
-- Proposal: reword those two sentences of r22 accordingly (r24).
-
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

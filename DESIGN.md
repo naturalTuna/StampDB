@@ -4,6 +4,10 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r24 (2026-12-07)
+  - [이동] open_questions "목표 RPO/RTO" → decisions [복제 모드] (답변: 추천 A). 기본 복제 모드는 sync(평상시 RPO 0, 대기 사본 장애 시 async로 강등해 쓰기 유지), RTO 목표는 30초 안팎. lease 시간은 18단계에서 이 목표로 정한다.
+  - [추가] sync / sync_strict(17단계) 세부: 커밋 대기 위치, 따라잡은 대기 사본 중 하나의 flush 응답, sync의 강등(연결 종료 또는 sync_timeout)과 자동 복귀, sync_strict의 대기와 종료 시 해제, 설정 replication_mode·sync_timeout, pg_stat_replication sync_state. (답변: 추천)
+  - [수정] r22 문구를 구현에 맞춤: 새 timeline으로의 세그먼트 복사는 로컬 WAL 끝이 분기 세그먼트 안일 때만 하고, sender는 History를 보낸 뒤 연결을 닫는다 (docs/notes.md 제안).
 - r23 (2026-12-07)
   - [수정] 승격(16단계) 세부: `tidemark promote`는 control 파일의 복구 요청이 사라질 때까지(승격 완료) 기다린다. 서버 기동 시 남아 있던 promote 파일은 지운다. 승격이 남기는 End 요청의 목표 timeline은 현재 timeline으로 고정한다. 일관 지점 전의 승격은 거절한다. (답변: 추천)
 - r22 (2026-11-30)
@@ -465,6 +469,17 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - sync_strict: 대기 사본 장애 시 강등하지 않고 커밋을 차단한다. 손실 0 보장.
 - 커밋 대기 지점은 대기 사본의 WAL flush 시점으로 한다 (재생 완료까지 기다리지 않음).
 - 구현 순서: async 먼저, 이후 sync, sync_strict 추가.
+- 목표와 기본 모드(r24): 평상시 RPO 0, RTO 30초 안팎. 기본 모드는 sync다. sync_strict와 async는 설정으로 고른다.
+  근거: 노드 2개 구성에서 sync_strict가 기본이면 대기 사본 하나의 장애가 곧 쓰기 중단이다. sync는 대기 사본이 살아 있는 동안 손실이 없고, 강등된 구간에서만 RPO > 0이다 (Data Guard Maximum Availability와 같은 선택).
+- 설정(r24, 운영 노드): replication_mode = async | sync | sync_strict(기본 sync), sync_timeout(기본 10s). max_wal_senders = 0이면 replication_mode는 의미가 없고(대기하지 않음), sync_strict에 max_wal_senders = 0이면 기동을 거부한다.
+- 커밋 대기 위치(r24): 커밋 레코드를 로컬에 flush한 뒤, 트랜잭션을 실행 중 목록에서 빼기 전에 기다린다 (PG SyncRepWaitForLSN과 같음). 기다리는 동안 다른 트랜잭션에는 아직 진행 중으로 보이고 잠금도 쥐고 있다. 커밋(과 파일 삭제를 동반한 abort)만 기다린다.
+  한계: 기다리는 중에 운영 노드가 죽으면 그 커밋은 로컬 WAL에는 있으므로 재기동하면 커밋된 것으로 보인다 (PG와 같음).
+- 동기 대기 사본(r24): 따라잡은 대기 사본 중 아무나 하나가 커밋 LSN까지 flush했다고 보고하면 커밋이 끝난다 (PG synchronous_standby_names = 'ANY 1 (*)'). 대기 사본 이름별 우선순위는 두지 않는다.
+  따라잡음: sender가 flush된 WAL을 모두 보냈고 대기 사본이 그 지점까지 flush했다고 보고한 때 (PG walsender의 catchup → streaming). 그 전의 대기 사본은 커밋을 기다리게 하지 않는다.
+- sync의 강등과 복귀(r24): 따라잡은 대기 사본이 하나도 없으면 강등 상태이고 커밋은 기다리지 않는다. 강등되는 때는 마지막 동기 대기 사본의 연결이 끝났을 때(wal_sender_timeout 포함)와, 어떤 커밋이 sync_timeout을 넘겨 기다렸을 때다. 뒤의 경우 모든 대기 사본이 다시 따라잡아야 한다. 강등과 복귀는 로그에 남긴다.
+  근거: 연결은 살아 있는데 flush가 멈춘 대기 사본(디스크 정지 등)을 wal_sender_timeout(60초)보다 빨리 떼어 내야 RTO 목표에 맞는다 (Data Guard NET_TIMEOUT과 같은 역할).
+- sync_strict(r24): 강등하지 않는다. 따라잡은 대기 사본이 없으면 커밋은 기다린다 (기동 직후 포함). 서버 종료가 기다리는 커밋을 WARNING과 함께 풀어 주며, 그 커밋은 로컬에는 이미 커밋되어 있다 (PG가 대기 취소 때 하는 것과 같음). 문장 취소가 없으므로 그 밖에 푸는 방법은 대기 사본을 붙이는 것뿐이다.
+- pg_stat_replication.sync_state(r24): 따라잡아 커밋이 기다리는 대상인 대기 사본은 'sync', 그 밖(모드가 async이거나 아직 따라잡는 중)은 'async'. PG는 ANY에서 'quorum'을 보이지만 대상이 사실상 하나라 'sync'로 둔다.
 
 [전환과 fencing]
 - 기본은 수동 전환(승격 명령). 자동 전환은 fencing 구현 후에만 활성화한다.
@@ -542,8 +557,8 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: 기존 아카이브 복구를 그대로 써서 새 코드가 적고, 중간에 크래시해도 재기동이 End 요청으로 승격을 마친다. 대기 사본에서 무시하던 archive_mode, max_wal_senders는 승격 뒤 적용된다.
   End 요청의 목표 timeline은 현재 timeline으로 고정한다 (r23): latest로 두면 아카이브에 다른 노드가 만든 더 새로운 timeline이 있을 때 그쪽을 따라간다.
   재생 위치가 일관 지점(백업 끝) 전이면 승격을 거절한다 (r23): control 파일은 대기 사본 그대로 두고 프로세스는 오류로 종료하며, 재시작하면 대기 사본으로 이어진다. End로 바꾸면 이후 기동이 매번 일관 지점 오류로 실패한다.
-- 새 timeline을 따라가는 대기 사본: sender는 Start의 timeline이 자기 history에 있고 시작 LSN이 그 timeline을 떠난 분기점 이하이면 받아들이고, WAL 전에 History{timeline, 내용} 메시지를 보낸다. 아니면 Error("requested starting point X on timeline N is not in this server's history" 등 PG 문구).
-  대기 사본은 History를 받으면 수신기와 재생을 멈추고, history 파일을 쓰고, 로컬 WAL 끝까지를 새 timeline 세그먼트로 복사하고, control 파일의 timeline을 바꾼 뒤 같은 프로세스에서 대기 사본을 다시 기동한다.
+- 새 timeline을 따라가는 대기 사본: sender는 Start의 timeline이 자기 history에 있고 시작 LSN이 그 timeline을 떠난 분기점 이하이면 History{timeline, 내용} 메시지를 보내고 연결을 닫는다 (r24; 대기 사본은 전환한 뒤 새 timeline으로 다시 접속한다). 아니면 Error("requested starting point X on timeline N is not in this server's history" 등 PG 문구).
+  대기 사본은 History를 받으면 수신기와 재생을 멈추고, history 파일을 쓰고, 로컬 WAL 끝이 분기 세그먼트 안이면 그 끝까지를 새 timeline 세그먼트로 복사하고(r24; 더 앞 세그먼트에서 끝났으면 분기 세그먼트 전까지는 조상 timeline의 파일에 이어 쓴다 — history를 따라 읽는 쪽이 찾는 곳이고 PG walreceiver와 같음), control 파일의 timeline을 바꾼 뒤 같은 프로세스에서 대기 사본을 다시 기동한다.
   근거: 실행 중인 Wal의 timeline을 바꾸는 것보다 단순하다. 분기점을 넘은(갈라진) 대기 사본은 pg_rewind가 없으므로 새 베이스 백업으로 다시 만든다.
 - 옛 운영 노드를 대기 사본으로: `tidemark make-standby -D <dir> [--archive <dir>]`는 정상 종료된 클러스터에만 복구 요청 Standby를 기록한다 (PG에서 standby.signal을 만드는 것). 계획된 전환(운영 노드 정상 종료 → 대기 사본 승격)에서는 sender가 종료 시 대기 사본의 flush를 기다리므로 옛 운영 노드의 WAL 끝이 분기점과 같아 위 규칙으로 따라붙는다.
 - 범위 밖: 실행 중 primary_address 변경(재시작), pg_rewind, 자동 전환과 fencing(18단계).
@@ -599,9 +614,9 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   (r14: pg_stat_user_tables는 12단계에서 decisions로 반영, pg_stat_activity와 pg_locks는 13단계)
   (r15: pg_stat_activity·pg_locks와 자체 stderr 로거는 13단계 decisions로 반영. tracing 크레이트 도입 여부는 미결로 남긴다)
 - 복제/witness 채널의 인증. (답변: 추천 B) r16에서 decisions [인증과 접속]으로 이동.
+- 목표 RPO/RTO. (답변: 추천 A) r24에서 decisions [복제 모드]로 이동.
 
 [미결]
-- 목표 RPO/RTO (기본 복제 모드와 lease 시간 결정에 사용): 추후. 17단계 전 결정.
 - 다중 서버 공유 스토리지 방식 (OCFS2, GFS2, 블록 디바이스 직접 관리 등)과 스토리지 레벨 fencing 방식: 추후. 18단계 전 결정.
 </open_questions>
 
