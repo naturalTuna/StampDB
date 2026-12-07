@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-07 (2단계 17번 구현 완료)
+마지막 갱신: 2026-12-07 (2단계 18번 진행 중)
 
 ## 진행률
 
@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 17개 (약 77%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 4개 (80%) |
-| 작업량 가중 추정 (전체) | 약 68% |
+| 작업량 가중 추정 (전체) | 약 69% (18번 약 20% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(18번 fencing과 자동 전환)와 3단계(공유 스토리지 다중 reader).
 
@@ -58,7 +58,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 390개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 396개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -82,9 +82,22 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 결정은 DESIGN.md r24 (decisions [복제 모드]). 기본 모드는 sync(목표 RPO/RTO 결정, 추천 A).
 
-- (이 커밋) replication: `wal::syncrep::SyncRep`(Wal이 소유; 모드, 따라잡은 대기 사본 집합, 확인된 flush 위치, 조건 변수) — 커밋은 로컬 flush 뒤 실행 중 목록에서 빠지기 전에 `wait(커밋 LSN)`(txn::manager). sender는 flush된 WAL을 모두 보낸 시점의 끝을 목표로 잡고 대기 사본의 flush가 거기 닿으면 `join`, 이후 피드백마다 `report`, 끝날 때 `leave`. sync는 따라잡은 대기 사본이 없으면 기다리지 않고(강등), sync_timeout을 넘긴 커밋이 집합을 비운다(다시 따라잡아야 복귀). sync_strict는 강등 없이 대기, 서버 종료(STOP 플래그)가 WARNING과 함께 해제. 설정 `replication_mode`(기본 sync), `sync_timeout`(기본 10s), sync_strict에 max_wal_senders = 0이면 기동 거부. pg_stat_replication.sync_state가 'sync'/'async'. 테스트: SyncRep 단위 6개, sender 2개(따라잡기 전에는 대기 없음, timeout 뒤 재합류), tests/standby.rs 세 프로세스 시나리오(kill -STOP으로 얼린 대기 사본 → 2초 뒤 강등 → kill -CONT 뒤 복귀, 대기 사본 종료 시 즉시 강등, sync_strict에서 커밋 차단과 다른 세션에 보이지 않음, 대기 사본 복귀로 완료, 종료 시 해제 후 로컬에 커밋됨)
+- `7ef33b5` replication: `wal::syncrep::SyncRep`(Wal이 소유; 모드, 따라잡은 대기 사본 집합, 확인된 flush 위치, 조건 변수) — 커밋은 로컬 flush 뒤 실행 중 목록에서 빠지기 전에 `wait(커밋 LSN)`(txn::manager). sender는 flush된 WAL을 모두 보낸 시점의 끝을 목표로 잡고 대기 사본의 flush가 거기 닿으면 `join`, 이후 피드백마다 `report`, 끝날 때 `leave`. sync는 따라잡은 대기 사본이 없으면 기다리지 않고(강등), sync_timeout을 넘긴 커밋이 집합을 비운다(다시 따라잡아야 복귀). sync_strict는 강등 없이 대기, 서버 종료(STOP 플래그)가 WARNING과 함께 해제. 설정 `replication_mode`(기본 sync), `sync_timeout`(기본 10s), sync_strict에 max_wal_senders = 0이면 기동 거부. pg_stat_replication.sync_state가 'sync'/'async'. 테스트: SyncRep 단위 6개, sender 2개(따라잡기 전에는 대기 없음, timeout 뒤 재합류), tests/standby.rs 세 프로세스 시나리오(kill -STOP으로 얼린 대기 사본 → 2초 뒤 강등 → kill -CONT 뒤 복귀, 대기 사본 종료 시 즉시 강등, sync_strict에서 커밋 차단과 다른 세션에 보이지 않음, 대기 사본 복귀로 완료, 종료 시 해제 후 로컬에 커밋됨)
 
-남은 단위: 없음 (사용자가 CLAUDE.md의 현재 단계를 18번으로 갱신). 18번 전에 open_questions의 "다중 서버 공유 스토리지 방식과 스토리지 레벨 fencing 방식"을 결정해야 한다.
+남은 단위: 없음.
+
+## 진행 중: 2단계 18번 (epoch + lease fencing, failpoint 테스트, witness 자동 전환) — 약 20%
+
+결정은 DESIGN.md r25 (ha_and_backup_design [fencing과 자동 전환 세부]). 공유 스토리지 방식은 미결로 두고 진행한다(추천 A). CLAUDE.md의 현재 단계는 사용자가 18번으로 갱신한다.
+
+완료한 단위:
+- (이 커밋) cluster: 새 모듈 `cluster` — `fence::Lease`(epoch와 만료 시각, 요청 시각 기준의 단조 시계, FenceSource 구현), `fence::FencedBackend`(StorageBackend를 감싸 write/create/remove/truncate 직전에 epoch와 lease를 검사; 서버용은 abort, 테스트용은 `StorageError::Fenced` 반환), `failpoint`(TIDEMARK_FAILPOINTS=`이름=동작;...`, 동작 abort/sleep:ms/wait:파일, debug 빌드에만). 검사 직후의 failpoint `fence-checked`로 TOCTOU 창을 단위 테스트에서 재현. 아직 서버에는 연결하지 않았다.
+
+남은 단위:
+2. witness 프로토콜(갱신/승격 메시지, HMAC 인증 재사용)과 `tidemark witness -D <dir>`(상태 파일 epoch·leader, lease 부여, 재시작 뒤 대기 시간)
+3. 운영 노드 연결: witness_address 설정, control 파일의 epoch, 기동 복구 전에 lease 받기, 갱신 스레드, FencedBackend로 감싸기, 다른 leader면 기동 거부
+4. 대기 사본 heartbeat와 자동 승격(동기 상태였던 대기 사본만, failover_allow_data_loss), sync 강등 전 witness 확인
+5. 통합 테스트(kill -9 뒤 자동 승격, kill -STOP/-CONT 뒤 옛 운영 노드 abort, failpoint로 TOCTOU 재현)와 문서(SETUP.md)
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 

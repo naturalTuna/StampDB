@@ -4,6 +4,7 @@ pub mod access;
 pub mod backup;
 pub mod buffer;
 pub mod catalog;
+pub mod cluster;
 pub mod lock;
 pub mod replication;
 pub mod server;

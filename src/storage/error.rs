@@ -52,6 +52,14 @@ pub enum StorageError {
     #[error("unsupported logical block size {size} (must divide 4096)")]
     BlockSizeUnsupported { size: u64 },
 
+    /// The write was refused by the fence check (DESIGN r25).
+    #[error("fenced before {op} of {file}: {reason}")]
+    Fenced {
+        op: &'static str,
+        file: crate::storage::backend::FileKey,
+        reason: String,
+    },
+
     /// Direct I/O buffer length is zero or not a multiple of the alignment.
     #[error("invalid aligned buffer size: {len}")]
     InvalidBufferSize { len: usize },
