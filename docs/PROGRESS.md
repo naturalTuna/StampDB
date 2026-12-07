@@ -13,6 +13,17 @@
 
 남은 큰 덩어리: 3단계(공유 스토리지 다중 reader, 19~22번).
 
+## 다음에 이어서 할 일 (재개 지점)
+
+작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
+
+1. 다음 단계는 **3단계 19번: reader 노드 (WAL 수신 + 페이지별 WAL 인덱스 + 지연 재생)**. 아직 시작하지 않았다. 새 모듈이므로 DESIGN.md의 3단계 설계(ha_and_backup_design)와 19번 task를 읽고 설계 제시부터 한다. 3단계는 한 서버에서 여러 프로세스가 같은 디렉토리를 공유하는 방식으로 개발하므로(DESIGN [개발 환경]) open_questions의 "다중 서버 공유 스토리지 방식"은 막지 않는다.
+2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 19번으로 갱신 (아직 16번으로 적혀 있다).
+3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에 있다. 사용자가 지시하면 DESIGN.md r26으로 옮긴다 (decisions는 지시 없이 고치지 않는다).
+4. 20번 전에 결정할 것: `docs/notes.md` "Buffer pool: no victim because every flush was deferred (ha mode)".
+5. 확인할 것: 2026-12-07에 `cargo test` 전체 실행 중 단위 테스트 1개가 한 번 실패했으나 이름을 남기지 못했고, 이후 단위 12회·전체 2회는 통과했다. `cluster::node`의 keeper 테스트 lease를 300ms에서 1s로 늘렸지만 원인이었는지는 모른다. 다시 실패하면 출력을 파일로 남겨 테스트를 특정한다.
+6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
+
 ## 완료한 단계
 
 | 단계 | 내용 | 주요 커밋 |
@@ -21,6 +32,9 @@
 | 1-2 | 버퍼 풀: 파티션 매핑, PinGuard/PageRef/PageMut, clock-sweep(PG give-up 규칙), 복사 후 체크섬 flush, FlushControl, extend/flush/drop | `e561e5a`..`ad98a09` |
 | 1-3 | Heap + 튜플: 데이터 타입과 varlena, 35B 튜플 헤더(64비트 xid, cmin/cmax 분리), null bitmap, heap insert/fetch/delete/update/scan, 기회적 hint bit | `b65d811`..`48e6358` |
 | 1-4 | B+Tree: memcomparable 키 + TID 접미사, Lehman-Yao(right-link, high key), split/루트 split, 90:10, 범위 스캔, 삭제, 동시성 테스트 | `6fb5b00`..`9a805ec` |
+| 2-18 | fencing + 자동 전환: writer lease와 쓰기 직전 검사(FencedBackend, abort), 자체 failpoint, witness 프로세스(lease 승인, 상태 파일, 승격 판단), 운영 노드의 lease 획득·갱신과 control 파일 epoch, 대기 사본 heartbeat와 자동 승격, 정상 종료 시 resign(계획 전환), witness 확인 뒤 sync 강등, 프로세스 통합 테스트(kill -9, kill -STOP/-CONT, TOCTOU 재현) | `94f18f8`..`66f36d5` |
+| 2-17 | sync / sync_strict 복제 모드: 커밋의 대기 사본 flush 대기, sync의 강등과 복귀, sync_strict의 차단, pg_stat_replication.sync_state | `7ef33b5` |
+| 2-16 | 수동 전환 + timeline: history 파일, history를 따르는 WAL 읽기·쓰기, `tidemark promote`, 새 timeline을 따라가는 대기 사본, `make-standby` | `8b12619`..`421fe15` |
 | 2-15 | WAL 전송 + 대기 사본 재생(async): 세그먼트 hold와 WAL 바이트 읽기/이어 붙이기, 복제 프레임과 HMAC 상호 인증, WAL sender(주소 검사, max_wal_senders, keepalive/피드백, 연결 중 hold, timeout, 종료 시 남은 WAL), 운영 노드 복제 설정, WAL 수신기(재접속), 대기 사본 모드(control 복구 요청 Standby, 재생 스레드), restartpoint(next_oid/next_xid 포함), `restore --standby`와 대기 사본 기동(57P03 거절), pg_stat_replication, 두 프로세스 통합 테스트 | `0ca92cd`..(이 커밋) |
 | 2-14 | WAL 아카이브 + 백업 + PITR: 세그먼트 전환(SWITCH, pg_switch_wal), 커밋 시각 기록, control v2(백업 끝, 복구 요청), 아카이브 디렉터리와 archiver 스레드(내용 비교로 충돌 검출, r17), 아카이브 복구(목표 LSN/xid/시각/끝, 일관 지점, 새 timeline 분기), 서버 쪽 베이스 백업(tidemark_base_backup), `tidemark restore`, 이름 변경(mydb → Tidemark, r18), 바이너리 PITR 통합 테스트 | `0fc3c57`..(이 커밋) |
 | 1-13 | 서버: 설정(tidemark.conf, -c, 단위, 검증), pgwire 코덱만 쓰는 동기 프로토콜 루프(세션당 스레드, startup/SSL 거절/3.0 협상/trust, simple query, extended query 텍스트·바이너리·max_rows, Sync까지 오류 복구), allowed_clients·max_connections, SET/SHOW/RESET, version()/current_user 등, pg_stat_activity·pg_locks, 파라미터 리터럴 치환과 Describe, `tidemark initdb/server` 바이너리, SIGTERM 종료(57P01 + 체크포인트), 자체 stderr 로그, 통합 테스트(자체 클라이언트, 바이너리, 실제 psql) | `b83878a`..(이 커밋) |
@@ -100,7 +114,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 - `c075efe` cluster: 자동 승격과 계획 전환 — 대기 사본은 일관 지점에 닿은 뒤 1초마다 heartbeat(`node::Heartbeats`, flush 위치 포함)를 보내고, Promote 응답을 받으면 함께 온 lease를 바로 갱신하기 시작한 뒤(남은 재생이 lease보다 길 수 있음) 16단계의 승격 절차를 같은 프로세스에서 실행한다. `Standby::promote(Some(epoch))`는 복구 요청 교체와 새 epoch를 control 파일 쓰기 한 번에 기록한다. 정상 종료: 종료 체크포인트 뒤 갱신을 멈추고, sender가 남은 WAL을 보낸 뒤 Resign{이름, epoch, sync 목록, WAL 끝}을 보낸다 — witness는 lease 만료를 기다리지 않고, 그 WAL 끝까지 flush한 sync 대기 사본만 다음 heartbeat에서 승격한다(상태 파일은 그때까지 그대로라 먼저 재기동한 leader는 lease를 되찾는다). sync 강등: `SyncRep`의 대기 사본 집합에 세대 번호를 두고, ha 모드에서는 빈 집합을 witness가 확인(갱신 응답)한 뒤에만 Degraded로 커밋을 푼다; keeper는 집합이 바뀌면 다음 갱신을 기다리지 않고 50ms 안에 보고한다. `tidemark promote`는 설정 파일에 witness_address가 있으면 거절하고, 서버는 ha 모드에서 promote 파일을 무시한다(WARNING). 테스트: witness resign 단위 1개, SyncRep 게이트 1개, node(keeper 보고·resign·heartbeat), tests/fencing.rs 두 번째 시나리오(kill -9 뒤 lease + margin 이후 자동 승격과 커밋 보존, 옛 운영 노드 기동 거부와 새 베이스 백업으로 대기 사본 재구성, 정상 종료에 의한 전환과 make-standby 복귀, 대기 사본 종료 뒤 강등된 커밋). 구현 중 정한 세부는 docs/notes.md "Failover details".
 
-- (이 커밋) cluster: 통합 테스트와 문서 — tests/fencing.rs에 두 시나리오 추가: kill -STOP으로 얼린 운영 노드 → 대기 사본 자동 승격 → kill -CONT 뒤 옛 운영 노드는 커밋하지 못하고 SIGABRT; failpoint(`fence-checked=wait:파일`, 새 지점 `lease-lost=sleep`)로 fence 검사를 지난 쓰기를 붙잡아 둔 채 전환한 뒤 깨우면 그 쓰기가 옛 운영 노드의 WAL에 그대로 들어가는 것(TOCTOU 한계, 사본을 witness 없이 기동해 확인하고 새 운영 노드에는 없음). docs/SETUP.md에 witness 구성, 자동 승격, 계획 전환, failpoint 사용법.
+- `66f36d5` cluster: 통합 테스트와 문서 — tests/fencing.rs에 두 시나리오 추가: kill -STOP으로 얼린 운영 노드 → 대기 사본 자동 승격 → kill -CONT 뒤 옛 운영 노드는 커밋하지 못하고 SIGABRT; failpoint(`fence-checked=wait:파일`, 새 지점 `lease-lost=sleep`)로 fence 검사를 지난 쓰기를 붙잡아 둔 채 전환한 뒤 깨우면 그 쓰기가 옛 운영 노드의 WAL에 그대로 들어가는 것(TOCTOU 한계, 사본을 witness 없이 기동해 확인하고 새 운영 노드에는 없음). docs/SETUP.md에 witness 구성, 자동 승격, 계획 전환, failpoint 사용법.
 
 남은 단위: 없음. 구현 중 정한 세부(docs/notes.md의 "Witness protocol details", "Writer node details", "Failover details")는 DESIGN 반영 대기 중이다.
 
