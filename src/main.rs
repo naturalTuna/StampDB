@@ -8,6 +8,7 @@
 //!              [--target-timeline N|latest]
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
 //! tidemark promote -D <dir>
+//! tidemark make-standby -D <dir> [--archive <dir>]
 //! ```
 //!
 //! `tidemark server` on a cluster made with `--standby` runs as a standby
@@ -58,6 +59,9 @@ usage:
                                             (then set primary_address and run the server)
   tidemark promote -D <dir>                     promote the running standby to a primary
                                             (waits up to 60 seconds for it)
+  tidemark make-standby -D <dir> [--archive <dir>]
+                                            make a cleanly shut down cluster a standby
+                                            (the old primary after a switchover)
   tidemark --version";
 
 /// Set by SIGINT / SIGTERM.
@@ -78,6 +82,7 @@ fn main() -> ExitCode {
             true => promote(&dir),
             false => Err(format!("promote takes no -c options\n{USAGE}")),
         }),
+        Some("make-standby") => make_standby(&args[1..]),
         Some("--version" | "-V") => {
             println!("tidemark {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -298,6 +303,37 @@ fn promote(dir: &Path) -> Result<(), String> {
     ))
 }
 
+/// `tidemark make-standby` (DESIGN r22): records the standby request in
+/// the control file of a cleanly shut down cluster, which then follows the
+/// promoted standby like any other standby.
+fn make_standby(args: &[String]) -> Result<(), String> {
+    let mut dir = None;
+    let mut archive = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let slot = match a.as_str() {
+            "-D" => &mut dir,
+            "--archive" => &mut archive,
+            other => return Err(format!("unexpected argument \"{other}\"\n{USAGE}")),
+        };
+        *slot = Some(
+            it.next()
+                .ok_or_else(|| format!("{a} needs a value"))?
+                .clone(),
+        );
+    }
+    let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
+    tidemark::backup::restore::make_standby(&dir, archive.as_deref().map(Path::new))
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{} is now a standby: set primary_address (and replication_secret_file) in its \
+         {CONFIG_FILE}, then run tidemark server -D {}",
+        dir.display(),
+        dir.display()
+    );
+    Ok(())
+}
+
 fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(dir, opts)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
@@ -433,8 +469,10 @@ fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
         a.stop();
     }
     background.stop();
+    // Marks the control file cleanly shut down, which is what
+    // tidemark make-standby asks for (DESIGN r22).
     engine
-        .checkpoint()
+        .shutdown()
         .map_err(|e| format!("shutdown checkpoint: {e}"))?;
     if let Some(s) = senders {
         // After the shutdown checkpoint, so that the standbys get it.

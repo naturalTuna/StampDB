@@ -166,7 +166,39 @@ checkpoint_timeout = 5min                   # restartpoint 간격
 - 운영 노드에서 상태 확인: `SELECT application_name, state, sent_lsn, flush_lsn, replay_lsn, pg_current_wal_lsn() FROM pg_stat_replication;` (LSN은 text).
 - 재시작해도 대기 사본으로 돌아온다 (control 파일의 복구 요청 Standby). 운영 노드가 재시작하면 수신기가 wal_retrieve_retry_interval마다 재접속한다.
 - 운영 노드는 연결된 대기 사본에 필요한 세그먼트만 보존한다 (슬롯 없음). 대기 사본이 오래 끊겨 `requested WAL segment ... has already been removed`가 로그에 남으면, `--archive`로 만든 대기 사본은 재시작해 아카이브에서 따라잡게 하고, 아니면 새 베이스 백업으로 다시 만든다.
-- 대기 사본에서 archive_mode와 max_wal_senders는 무시된다 (로그만). 승격(전환)은 16단계.
+- 대기 사본에서 archive_mode와 max_wal_senders는 무시된다 (로그만). 승격하면 적용된다 (아래 전환).
+
+## 수동 전환과 timeline (DESIGN r22, r23)
+
+두 노드 모두 `tidemark.conf`에 양쪽 역할의 설정을 둔다: 운영 노드용(max_wal_senders, replication_port, archive_mode)과 대기 사본용(primary_address = 상대 노드). 대기 사본은 앞의 것을, 운영 노드는 뒤의 것을 무시한다.
+
+계획된 전환 (A가 운영 노드, B가 대기 사본):
+
+```sh
+kill -TERM <A의 pid>                                  # 종료 체크포인트까지 B가 받을 때를 기다린다
+./target/release/tidemark promote -D ~/standby       # B: 새 timeline 출력 (최대 60초 대기)
+./target/release/tidemark make-standby -D ~/data [--archive /backup/arch]   # A: 대기 사본으로
+./target/release/tidemark server -D ~/data           # A가 B를 따라간다
+```
+
+- A의 종료 로그에 `had not flushed`가 있으면 B가 WAL 일부를 받지 못한 것이다. 그대로 승격하면 A는 갈라져 따라붙지 못한다.
+- `promote`는 대기 사본이 실행 중이어야 한다 (데이터 디렉토리의 `promote` 파일을 100ms마다 확인). 같은 프로세스가 `received promote request` → `archive recovery complete: ... new timeline N` → `ready to accept connections` 순으로 운영 노드가 된다.
+- `make-standby`는 정상 종료된 클러스터만 받는다. 실행 중이거나 크래시한 클러스터는 `was not shut down cleanly`로 거절한다.
+- A는 기동하면 옛 timeline으로 접속하고, B가 history를 보내면 `the primary at ... is on timeline N; switching from timeline M` → `restarting standby mode on timeline N` 로그를 남기고 같은 프로세스에서 새 timeline으로 다시 기동한다. 다른 대기 사본들도 primary_address가 새 운영 노드를 가리키면(설정을 바꾸고 재시작) 같은 방식으로 따라간다.
+- 운영 노드의 종료는 그때 연결되어 있는 대기 사본만 기다린다. 되돌리는 전환은 대기 사본 로그에 `WAL receiver streaming from`이 다시 나온 뒤에 한다.
+
+장애 전환 (A가 죽은 경우):
+
+```sh
+./target/release/tidemark promote -D ~/standby       # B: 받은 WAL까지로 승격 (async라 마지막 커밋 일부는 없을 수 있다)
+psql -h B -c "SELECT * FROM tidemark_base_backup('sb2')"
+./target/release/tidemark restore -B /backup/base/sb2 -D ~/data2 --standby     # A를 새 백업으로 다시 만든다
+```
+
+- 크래시한 옛 운영 노드는 B가 받지 못한 WAL을 가졌을 수 있고 pg_rewind가 없으므로 대기 사본으로 되돌릴 수 없다. 분기점을 넘은 대기 사본은 `... the standby needs a new base backup` 오류를 남기며 역시 새 베이스 백업으로 만든다.
+- A가 정말 죽었는지는 운영자가 확인한다 (fencing과 자동 전환은 18단계). 둘 다 운영 노드로 뜨면 같은 아카이브에서 timeline이 충돌한다.
+- 두 노드가 같은 아카이브에 쓰면(archive_mode = on, 같은 archive_dir, 대기 사본은 `--archive`로 생성) 승격 전의 백업으로 승격 뒤의 시점까지 복구할 수 있다: `restore`는 기본으로 최신 timeline을 따라가고, `--target-timeline 1`은 옛 timeline의 끝에서 멈춘다.
+- pg_stat_replication의 replay_lsn은 대기 사본이 메시지에 답할 때 갱신된다. 한가한 운영 노드에서는 다음 keepalive(wal_sender_timeout의 절반)까지 늦게 보인다.
 
 ## Claude Code로 이어서 작업하기
 

@@ -65,6 +65,19 @@ pub enum BackupError {
     #[error("WAL archive \"{0}\" is not a directory")]
     NoArchive(PathBuf),
 
+    #[error("the cluster in \"{0}\" is already a standby")]
+    AlreadyStandby(PathBuf),
+
+    #[error("the cluster in \"{0}\" has an unfinished recovery (run tidemark server first)")]
+    RecoveryPending(PathBuf),
+
+    #[error(
+        "the cluster in \"{0}\" was not shut down cleanly (is the server running? \
+         a crashed primary may hold WAL the new primary never received: \
+         make the standby from a new base backup)"
+    )]
+    NotShutDown(PathBuf),
+
     #[error("could not {action} \"{path}\": {source}")]
     Io {
         action: &'static str,

@@ -207,7 +207,10 @@ fn text_columns(names: impl IntoIterator<Item = String>) -> Vec<OutCol> {
 fn backup_error(e: BackupError) -> SqlError {
     let code = match &e {
         BackupError::BadLabel(_) => code::INVALID_PARAMETER_VALUE,
-        BackupError::InProgress => code::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        BackupError::InProgress
+        | BackupError::AlreadyStandby(_)
+        | BackupError::RecoveryPending(_)
+        | BackupError::NotShutDown(_) => code::OBJECT_NOT_IN_PREREQUISITE_STATE,
         BackupError::Exists(_) | BackupError::NotEmpty(_) => code::DUPLICATE_FILE,
         BackupError::NotABackup(_) | BackupError::NoArchive(_) => code::INVALID_PARAMETER_VALUE,
         BackupError::Io { .. } | BackupError::Storage(_) => code::IO_ERROR,

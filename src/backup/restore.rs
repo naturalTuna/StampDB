@@ -20,7 +20,7 @@ use crate::storage::local::LocalDirBackend;
 use crate::storage::page::Lsn;
 use crate::txn::Xid;
 use crate::wal::ControlFile;
-use crate::wal::control::{RecoveryRequest, RecoveryTarget};
+use crate::wal::control::{DbState, RecoveryRequest, RecoveryTarget};
 
 /// The recovery target from at most one of `--target-lsn` (`X/Y`),
 /// `--target-xid` and `--target-time` (`YYYY-MM-DD HH:MM:SS[.ffffff]`,
@@ -76,16 +76,7 @@ pub fn prepare(
     if !backup.join(LABEL_FILE).is_file() {
         return Err(BackupError::NotABackup(backup.to_path_buf()));
     }
-    let archive = match archive {
-        Some(a) => {
-            let abs = std::path::absolute(a).map_err(io_err("resolve", a))?;
-            if !abs.is_dir() {
-                return Err(BackupError::NoArchive(abs));
-            }
-            Some(abs.to_string_lossy().into_owned())
-        }
-        None => None,
-    };
+    let archive = archive.map(absolute_archive).transpose()?;
     match fs::read_dir(dest) {
         Ok(mut d) => {
             if d.next().is_some() {
@@ -104,6 +95,48 @@ pub fn prepare(
         target,
         archive,
         timeline,
+    });
+    cf.write(&data);
+    Ok(())
+}
+
+/// The archive directory as the absolute path the control file keeps.
+fn absolute_archive(archive: &Path) -> Result<String> {
+    let abs = std::path::absolute(archive).map_err(io_err("resolve", archive))?;
+    if !abs.is_dir() {
+        return Err(BackupError::NoArchive(abs));
+    }
+    Ok(abs.to_string_lossy().into_owned())
+}
+
+/// Turns the cleanly shut down cluster in `dir` into a standby (DESIGN r22,
+/// `tidemark make-standby`; PostgreSQL: creating standby.signal): records
+/// the standby request, with `archive` made absolute, in its control file.
+/// The next `tidemark server` replays from the shutdown checkpoint and
+/// follows the primary, onto its new timeline if this cluster's WAL ends at
+/// or before the point where that timeline began.
+///
+/// A cluster that crashed or is running is refused: its WAL may hold
+/// records the new primary never received, and nothing here rewinds them.
+pub fn make_standby(dir: &Path, archive: Option<&Path>) -> Result<()> {
+    let archive = archive.map(absolute_archive).transpose()?;
+    let fence = Arc::new(FixedFence(FenceToken::new(1)));
+    let backend = Arc::new(LocalDirBackend::open(dir)?);
+    let (mut cf, mut data) = ControlFile::open(backend, fence)?;
+    match &data.recovery {
+        Some(r) if r.target == RecoveryTarget::Standby => {
+            return Err(BackupError::AlreadyStandby(dir.to_path_buf()));
+        }
+        Some(_) => return Err(BackupError::RecoveryPending(dir.to_path_buf())),
+        None => {}
+    }
+    if data.state != DbState::Shutdown {
+        return Err(BackupError::NotShutDown(dir.to_path_buf()));
+    }
+    data.recovery = Some(RecoveryRequest {
+        target: RecoveryTarget::Standby,
+        archive,
+        timeline: None,
     });
     cf.write(&data);
     Ok(())

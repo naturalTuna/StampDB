@@ -1,17 +1,17 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-07 (2단계 16번 진행 중)
+마지막 갱신: 2026-12-07 (2단계 16번 구현 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
-| 전체 로드맵 22개 항목 중 완료 | 15개 (약 68%) |
+| 전체 로드맵 22개 항목 중 완료 | 16개 (약 73%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
-| 2단계(복제와 백업, 14~18번) 5개 중 완료 | 2개 (40%) |
-| 작업량 가중 추정 (전체) | 약 62% (16번 약 70% 반영) |
+| 2단계(복제와 백업, 14~18번) 5개 중 완료 | 3개 (60%) |
+| 작업량 가중 추정 (전체) | 약 65% |
 
-남은 큰 덩어리: 2단계 나머지(전환·timeline, sync, fencing)와 3단계(공유 스토리지 다중 reader).
+남은 큰 덩어리: 2단계 나머지(sync, fencing)와 3단계(공유 스토리지 다중 reader).
 
 ## 완료한 단계
 
@@ -58,9 +58,9 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 378개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 381개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
-## 진행 중: 2단계 16번 (수동 전환 + timeline) — 약 70%
+## 완료: 2단계 16번 (수동 전환 + timeline)
 
 결정은 DESIGN.md r22, r23 (ha_and_backup_design [전환과 timeline]). 15번 결정은 r19~r21, 대기 사본 구성은 docs/SETUP.md.
 
@@ -74,9 +74,9 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 - (이 커밋) replication: 새 timeline을 따라가는 대기 사본 — History{timeline, 내용} 메시지(tag 'T'), sender는 Start의 timeline이 자기 history의 조상이고 시작 LSN이 분기점 이하이면 History를 보내고 연결을 닫음(아니면 PG 문구의 Error), 수신기는 History를 받으면 끝나고 `timeline_switch()`로 알림, `Standby::switch_timeline`(history가 로컬 timeline을 포함하고 분기점이 로컬 WAL 끝 이상인지 검사 → 마지막 restartpoint → history 파일 작성; 넘었으면 Diverged 오류로 대기 사본 그대로), 서버는 같은 프로세스에서 대기 사본을 다시 기동(기동 경로가 latest를 따라 control 파일 timeline 갱신, 전환 뒤에도 timeline이 다르면 오류로 종료). WAL 쓰기도 history 기준: 분기 세그먼트 앞의 바이트는 조상 timeline 파일에 이어 쓰고(`Wal::open_on`), fork_segment는 로컬 WAL 끝이 분기 세그먼트 안일 때만 복사 — 이전에는 뒤처진 대기 사본이 받은 WAL을 reader가 찾지 못했다. 테스트: 뒤처진/갈라진 대기 사본(wal::standby), 두 번째 대기 사본이 승격된 대기 사본을 따라가는 세 프로세스 테스트(tests/standby.rs)
 
-남은 단위:
-5. `tidemark make-standby`
-6. 통합 테스트(계획 전환, kill -9 후 승격, timeline을 넘는 PITR)와 문서(SETUP.md, 이 문서)
+- (이 커밋) server: `tidemark make-standby -D <dir> [--archive <dir>]`(backup::restore::make_standby — 정상 종료(Shutdown)이고 복구 요청이 없는 클러스터에만 Standby 요청 기록; 실행 중·크래시·이미 대기 사본·복구 진행 중은 거절). 서버 종료가 control 파일을 Shutdown으로 표시하도록 고침(이전에는 종료 체크포인트만 쓰고 InProduction으로 남았다). tests/standby.rs: 계획 전환 왕복(A→B→A→B, timeline 1→4, 새 베이스 백업 없이), kill -9 후 승격(옛 운영 노드의 make-standby 거절, timeline 2의 베이스 백업으로 대기 사본 재구성 후 다시 승격), 승격을 넘는 PITR(두 노드가 한 아카이브에 기록; latest, timeline 2의 목표 LSN, `--target-timeline 1`). docs/SETUP.md에 전환 절차.
+
+남은 단위: 없음 (사용자가 CLAUDE.md의 현재 단계를 17번으로 갱신). DESIGN r22 문구 정리(r24 제안)는 docs/notes.md에 있다.
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 
@@ -117,7 +117,8 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - CLOG 잘라내기 없음.
 - 크래시 한 번마다 인덱스 엔트리 없는 미커밋 heap 행이 남을 수 있음 (보이지 않음, vacuum 대상).
 - TOAST 없음 (튜플은 한 페이지 이내).
-- smgr DROP 레코드 없음. timeline history 파일 없음: 복구는 백업의 timeline만 따라간다 (16단계).
+- smgr DROP 레코드 없음.
+- 전환(r22, r23): 수동만(자동 전환과 fencing은 18단계). pg_rewind 없음: 크래시한 옛 운영 노드와 분기점을 넘은 대기 사본은 새 베이스 백업으로 만든다. 실행 중 primary_address 변경 없음(재시작). 운영 노드의 종료는 연결된 대기 사본만 기다린다. replay_lsn 피드백은 메시지에 답할 때만 가서 한가한 운영 노드에서는 keepalive 주기만큼 늦다.
 - 백업·PITR(r16): 베이스 백업은 서버 쪽 디렉터리에만 쓴다(네트워크 백업은 15단계 이후), 한 번에 하나. pg_current_wal_lsn()·pg_switch_wal()은 pg_lsn이 없어 text. `SELECT tidemark_base_backup('x')`는 PG의 레코드 한 컬럼 대신 세 컬럼. 아카이브 복구 중 세그먼트는 아카이브를 우선한다. 아카이브 정리(오래된 세그먼트 삭제)는 운영자가 한다. `--archive` 없이 복원한 두 클러스터는 같은 timeline이 될 수 있다 (같은 아카이브에 쓰면 r17로 검출만 함).
 - WAL: insert lock 하나, flush 시 버퍼 복사, 메모리 버퍼 상한 없음.
 - 버퍼 풀 크기 검사는 세션당 16 pin 추정에 기댄다 (측정한 상한 아님; B+Tree insert는 레벨당 약 2개 pin).
