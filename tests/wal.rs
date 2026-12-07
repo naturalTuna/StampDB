@@ -80,6 +80,7 @@ fn control_file_on_direct_io() {
         next_oid: n as u32,
         backup_end: Lsn::INVALID,
         recovery: None,
+        epoch: n,
     };
     {
         let be: Arc<dyn StorageBackend> = Arc::new(LocalDirBackend::open(dir.path()).unwrap());

@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use super::failpoint;
+use crate::buffer::{BufferTag, FlushControl};
 use crate::storage::backend::{FenceSource, FenceToken, FileKey, StorageBackend};
+use crate::storage::page::Lsn;
 use crate::storage::{Result, StorageError};
 
 /// Why a write was fenced.
@@ -102,6 +104,23 @@ impl Lease {
 impl FenceSource for Lease {
     fn fence_token(&self) -> FenceToken {
         FenceToken::new(self.epoch())
+    }
+}
+
+/// The flush gate of a fenced writer without readers on its storage:
+/// every flush is allowed, and each write carries the lease's epoch.
+#[derive(Debug)]
+pub struct LeaseFlush(pub Arc<Lease>);
+
+impl FenceSource for LeaseFlush {
+    fn fence_token(&self) -> FenceToken {
+        self.0.fence_token()
+    }
+}
+
+impl FlushControl for LeaseFlush {
+    fn may_flush(&self, _tag: BufferTag, _page_lsn: Lsn) -> bool {
+        true
     }
 }
 

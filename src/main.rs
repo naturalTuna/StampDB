@@ -19,7 +19,10 @@
 //!
 //! `tidemark witness` is the process that grants the writer lease and
 //! decides automatic failover (DESIGN r25); its directory holds
-//! `witness.conf` and the state file, not a database.
+//! `witness.conf` and the state file, not a database. A server with
+//! witness_address set runs as a primary only under that lease: it gets
+//! it before recovery writes anything, renews it while it runs, and
+//! every write to its storage is checked against it.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,8 +31,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tidemark::backup::Archiver;
-use tidemark::buffer::SingleModeFlush;
+use tidemark::buffer::{FlushControl, SingleModeFlush};
+use tidemark::cluster::node::{self, NodeError};
 use tidemark::cluster::witness::{self, Witness, WitnessConfig};
+use tidemark::cluster::{FencedBackend, LeaseFlush, LeaseKeeper, WitnessClient};
 use tidemark::lock::WaitPolicy;
 use tidemark::replication::auth::read_secret_file;
 use tidemark::replication::receiver::{ReceiverConfig, WalReceiver};
@@ -38,7 +43,7 @@ use tidemark::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
 use tidemark::server::log::log;
 use tidemark::server::{Server, socket_addrs};
 use tidemark::sql::{Autovacuum, Database, DbOptions};
-use tidemark::storage::backend::{FenceToken, FixedFence};
+use tidemark::storage::backend::{FenceSource, FenceToken, FixedFence, StorageBackend};
 use tidemark::storage::local::LocalDirBackend;
 use tidemark::storage::page::Lsn;
 use tidemark::wal::control::RecoveryTarget;
@@ -447,7 +452,98 @@ enum StandbyRun {
     Switched(u32),
 }
 
+/// What a primary writes through.
+struct Writer {
+    backend: Arc<dyn StorageBackend>,
+    flush: Arc<dyn FlushControl>,
+    /// In ha mode: the thread renewing the writer lease.
+    keeper: Option<LeaseKeeper>,
+}
+
+/// The storage and fencing token of a primary. Without witness_address
+/// that is the plain directory and a fixed token. With it (ha mode,
+/// DESIGN r25) the node first gets the writer lease from the witness,
+/// which may take until the witness is up, and from then on every write
+/// is checked against that lease. `None` if a signal ended the wait.
+fn writer(
+    dir: &Path,
+    backend: Arc<LocalDirBackend>,
+    cfg: &Config,
+) -> Result<Option<Writer>, String> {
+    let Some(addr) = &cfg.witness_address else {
+        return Ok(Some(Writer {
+            backend,
+            flush: Arc::new(SingleModeFlush::new(FENCE)),
+            keeper: None,
+        }));
+    };
+    // Config::validate has checked both.
+    let name = cfg
+        .cluster_name
+        .clone()
+        .ok_or("witness_address requires cluster_name")?;
+    let file = cfg
+        .replication_secret_file
+        .as_ref()
+        .ok_or("witness_address requires replication_secret_file")?;
+    let path = dir.join(file);
+    let secret = read_secret_file(&path)
+        .map_err(|e| format!("replication secret {}: {e}", path.display()))?;
+    let (_, data) = ControlFile::open(backend.clone(), Arc::new(FixedFence(FENCE)))
+        .map_err(|e| e.to_string())?;
+    install_signal_handlers();
+    log(
+        "LOG",
+        None,
+        &format!("asking the witness at {addr} for the writer lease as \"{name}\""),
+    );
+    let mut client = WitnessClient::new(addr, secret, Duration::from_secs(5));
+    let (lease, time) = match node::acquire(&mut client, &name, data.epoch, &STOP) {
+        Ok(granted) => granted,
+        Err(NodeError::Stopped) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let epoch = lease.epoch();
+    // Renewed from here on: recovery may take longer than one lease.
+    let keeper = LeaseKeeper::start(client, name, lease.clone(), time, |reason| {
+        log("FATAL", None, &format!("lost the writer lease: {reason}"));
+        std::process::abort();
+    })
+    .map_err(|e| format!("lease keeper thread: {e}"))?;
+    let fenced: Arc<dyn StorageBackend> = Arc::new(FencedBackend::new(backend, lease.clone()));
+    if epoch != data.epoch {
+        // The first write under the lease: the epoch this node now leads.
+        let fence: Arc<dyn FenceSource> = lease.clone();
+        let (mut cf, mut data) =
+            ControlFile::open(fenced.clone(), fence).map_err(|e| e.to_string())?;
+        data.epoch = epoch;
+        cf.write(&data);
+    }
+    log(
+        "LOG",
+        None,
+        &format!(
+            "writer lease of epoch {epoch} granted (lease time {} ms)",
+            time.as_millis()
+        ),
+    );
+    Ok(Some(Writer {
+        backend: fenced,
+        flush: Arc::new(LeaseFlush(lease)),
+        keeper: Some(keeper),
+    }))
+}
+
 fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(), String> {
+    let Some(Writer {
+        backend,
+        flush,
+        keeper,
+    }) = writer(dir, backend, &cfg)?
+    else {
+        log("LOG", None, "stopped before the writer lease was granted");
+        return Ok(());
+    };
     log("LOG", None, "starting (recovering from WAL if needed)");
     // Relative paths in the settings are under the data directory.
     let archive = match &cfg.archive_dir {
@@ -460,7 +556,7 @@ fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
     let engine = Arc::new(
         Engine::start_with(
             backend,
-            Arc::new(SingleModeFlush::new(FENCE)),
+            flush,
             WalConfig::default(),
             cfg.shared_buffers,
             StartOptions {
@@ -526,6 +622,12 @@ fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
             &format!("replication_mode is {}", cfg.replication_mode.as_str()),
         );
     }
+    if let Some(k) = &keeper {
+        // Each renewal names the standbys commits wait for: the only
+        // ones the witness promotes on its own (DESIGN r25).
+        let wal = engine.wal().clone();
+        k.report_sync(Box::new(move || wal.sync_rep().sync_standbys()));
+    }
     let server = Server::bind(db, cfg).map_err(|e| e.to_string())?;
     log("LOG", None, "ready to accept connections");
     server.run(&STOP).map_err(|e| e.to_string())?;
@@ -544,6 +646,10 @@ fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
     if let Some(s) = senders {
         // After the shutdown checkpoint, so that the standbys get it.
         s.stop();
+    }
+    if let Some(k) = keeper {
+        // Nothing is written after this.
+        k.stop();
     }
     log("LOG", None, "database system is shut down");
     Ok(())

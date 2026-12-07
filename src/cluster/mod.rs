@@ -5,8 +5,10 @@
 pub mod client;
 pub mod failpoint;
 pub mod fence;
+pub mod node;
 pub mod witness;
 
 pub use client::{ClientError, Heartbeat, Renewal, WitnessClient};
-pub use fence::{FenceError, FencedBackend, Lease};
+pub use fence::{FenceError, FencedBackend, Lease, LeaseFlush};
+pub use node::{LeaseKeeper, NodeError};
 pub use witness::{Witness, WitnessConfig};

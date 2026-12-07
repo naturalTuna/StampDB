@@ -151,6 +151,7 @@ pub fn initdb(
             next_oid: FIRST_OID,
             backup_end: Lsn::INVALID,
             recovery: None,
+            epoch: 0,
         },
     )?;
     Ok(())

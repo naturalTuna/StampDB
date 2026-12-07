@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 17개 (약 77%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 4개 (80%) |
-| 작업량 가중 추정 (전체) | 약 70% (18번 약 40% 반영) |
+| 작업량 가중 추정 (전체) | 약 71% (18번 약 60% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(18번 fencing과 자동 전환)와 3단계(공유 스토리지 다중 reader).
 
@@ -53,12 +53,13 @@ src/sql       error(SQLSTATE), datum(텍스트 입출력), expr(식 평가), bin
 src/wal       record, log(WAL 쓰기/읽기), control, recovery(Engine, initdb, checkpoint, 아카이브 복구), archive(아카이브 디렉터리), background
 src/backup    archiver(아카이브 스레드), base(베이스 백업), restore(복원 준비와 목표 해석)
 src/replication protocol(복제 프레임), auth(HMAC 상호 인증, 비밀 파일), sender(WAL sender, pg_stat_replication 상태), receiver(WAL 수신기)
+src/cluster   fence(Lease, FencedBackend, LeaseFlush), failpoint, witness(판단 로직, 상태 파일, 리스너), client(WitnessClient), node(lease 받기, 갱신 스레드)
 tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 격리 수준 시나리오, vacuum, 카탈로그, SQL 크래시, 베이스 백업, PITR(바이너리),
               sqllogictest(tests/slt/*.slt, 기대값은 PostgreSQL 18 C locale이 생성; docs/SETUP.md)
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 413개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 419개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -86,18 +87,19 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 남은 단위: 없음.
 
-## 진행 중: 2단계 18번 (epoch + lease fencing, failpoint 테스트, witness 자동 전환) — 약 40%
+## 진행 중: 2단계 18번 (epoch + lease fencing, failpoint 테스트, witness 자동 전환) — 약 60%
 
 결정은 DESIGN.md r25 (ha_and_backup_design [fencing과 자동 전환 세부]). 공유 스토리지 방식은 미결로 두고 진행한다(추천 A). CLAUDE.md의 현재 단계는 사용자가 18번으로 갱신한다.
 
 완료한 단위:
 - `94f18f8` cluster: 새 모듈 `cluster` — `fence::Lease`(epoch와 만료 시각, 요청 시각 기준의 단조 시계, FenceSource 구현), `fence::FencedBackend`(StorageBackend를 감싸 write/create/remove/truncate 직전에 epoch와 lease를 검사; 서버용은 abort, 테스트용은 `StorageError::Fenced` 반환), `failpoint`(TIDEMARK_FAILPOINTS=`이름=동작;...`, 동작 abort/sleep:ms/wait:파일, debug 빌드에만). 검사 직후의 failpoint `fence-checked`로 TOCTOU 창을 단위 테스트에서 재현. 아직 서버에는 연결하지 않았다.
 
-- (이 커밋) cluster: witness — 복제 프레임에 메시지 5개 추가(Renew{name, epoch, sync 목록} → Lease{epoch, time} 또는 Leader{epoch, leader}; Beat{name, flushed} → Leader 또는 Promote{epoch, time}), `witness::Core`(시각을 인자로 받는 판단 로직: 첫 요청 노드가 leader, leader의 현재 epoch 갱신만 승인, lease + margin 뒤 동기 상태였던 대기 사본 중 flush가 가장 앞선 것을 승격, 재시작 뒤 lease + margin 대기, 승격 지시 뒤 대기 사본으로 돌아온 leader에게 다시 지시), 상태 파일 `witness.state`(임시 파일 → fsync → rename → 디렉터리 fsync, 응답 전에), `Witness`(리스너와 연결당 스레드, HMAC 인증, allowed_nodes), `tidemark witness -D <dir>`(witness.conf: listen_addresses, port 5434, secret_file, allowed_nodes, lease_time, lease_margin, failover_allow_data_loss), 노드 쪽 `WitnessClient`(renew/heartbeat, 요청을 보낸 시각을 함께 돌려줌, 실패 시 다음 요청에서 재접속). 테스트: Core 단위 11개, TCP 4개, tests/witness.rs(프로세스 재시작 뒤 상태 유지와 승격). 노드에는 아직 연결하지 않았다. 구현 중 정한 세부는 docs/notes.md "Witness protocol details".
+- `097a31f` cluster: witness — 복제 프레임에 메시지 5개 추가(Renew{name, epoch, sync 목록} → Lease{epoch, time} 또는 Leader{epoch, leader}; Beat{name, flushed} → Leader 또는 Promote{epoch, time}), `witness::Core`(시각을 인자로 받는 판단 로직: 첫 요청 노드가 leader, leader의 현재 epoch 갱신만 승인, lease + margin 뒤 동기 상태였던 대기 사본 중 flush가 가장 앞선 것을 승격, 재시작 뒤 lease + margin 대기, 승격 지시 뒤 대기 사본으로 돌아온 leader에게 다시 지시), 상태 파일 `witness.state`(임시 파일 → fsync → rename → 디렉터리 fsync, 응답 전에), `Witness`(리스너와 연결당 스레드, HMAC 인증, allowed_nodes), `tidemark witness -D <dir>`(witness.conf: listen_addresses, port 5434, secret_file, allowed_nodes, lease_time, lease_margin, failover_allow_data_loss), 노드 쪽 `WitnessClient`(renew/heartbeat, 요청을 보낸 시각을 함께 돌려줌, 실패 시 다음 요청에서 재접속). 테스트: Core 단위 11개, TCP 4개, tests/witness.rs(프로세스 재시작 뒤 상태 유지와 승격). 노드에는 아직 연결하지 않았다. 구현 중 정한 세부는 docs/notes.md "Witness protocol details".
+
+- (이 커밋) cluster: 운영 노드 연결 — 설정 `witness_address`(있으면 ha 모드; cluster_name과 replication_secret_file 필수, 비밀은 복제 채널과 같은 파일), control 파일에 epoch(오프셋 2128, 0 = lease를 가진 적 없음; 이전 파일은 0으로 읽힘), `cluster::node::acquire`(기동 복구 전에 control 파일의 epoch로 lease 요청; witness에 닿지 못하면 1초마다 다시 시도하고 신호로 끝남; 다른 leader나 거절이면 기동 거부), `LeaseKeeper`(lease 시간의 1/3마다 갱신, 실패 뒤에는 1/10마다; 요청 timeout도 1/3; 갱신마다 `SyncRep::sync_standbys()`를 sync 목록으로 보고; 다른 leader라는 응답이면 lease를 버리고 FATAL 뒤 abort), `LeaseFlush`(토큰이 lease의 epoch인 flush gate). 서버의 운영 노드 경로는 lease를 받은 뒤 갱신 스레드를 먼저 띄우고(복구가 lease보다 길 수 있음) `FencedBackend`로 감싼 저장소로 기동하며, 받은 epoch가 control 파일과 다르면 그것을 첫 쓰기로 기록한다. 테스트: node 단위 4개, 설정 1개, tests/fencing.rs(프로세스: 첫 기동의 epoch 1 기록, 다른 노드 기동 거부, 여러 lease 시간 동안 쓰기, 재시작 시 같은 epoch, witness 종료 뒤 다음 쓰기에서 SIGABRT와 그 커밋이 없는 것, witness 복귀 뒤 복구). 구현 중 정한 세부는 docs/notes.md "Writer node details".
 
 남은 단위:
-3. 운영 노드 연결: witness_address 설정, control 파일의 epoch, 기동 복구 전에 lease 받기, 갱신 스레드, FencedBackend로 감싸기, 다른 leader면 기동 거부
-4. 대기 사본 heartbeat와 자동 승격(동기 상태였던 대기 사본만, failover_allow_data_loss), sync 강등 전 witness 확인
+4. 대기 사본 heartbeat와 자동 승격(동기 상태였던 대기 사본만, failover_allow_data_loss), sync 강등 전 witness 확인, 정상 종료 시 resign과 ha 모드의 `tidemark promote` 거절
 5. 통합 테스트(kill -9 뒤 자동 승격, kill -STOP/-CONT 뒤 옛 운영 노드 abort, failpoint로 TOCTOU 재현)와 문서(SETUP.md)
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
@@ -141,6 +143,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - TOAST 없음 (튜플은 한 페이지 이내).
 - smgr DROP 레코드 없음.
 - 복제 모드(r24): 동기 대상은 따라잡은 대기 사본 중 아무나 하나(이름별 우선순위 없음). 커밋 대기는 취소할 수 없다(문장 취소 없음; sync_strict는 대기 사본을 붙이거나 서버를 종료해야 풀린다). 기다리던 중 운영 노드가 죽으면 그 커밋은 재기동 뒤 로컬에 커밋되어 있다(PG와 같음). 강등된 동안의 커밋은 대기 사본에 없을 수 있다. replication_mode는 재시작해야 바뀐다.
+- fencing(r25, 18번 단위 3까지): 검사는 StorageBackend를 지나는 쓰기만 본다 — 아카이브 디렉터리와 베이스 백업 디렉터리 쓰기는 검사하지 않는다(옛 운영 노드의 아카이브는 r17의 내용 비교가 검출). 대기 사본은 lease 없이 쓴다(받은 WAL의 재생). lease 없이는 종료 체크포인트도 쓰지 못해, witness가 죽은 채 lease가 만료된 운영 노드의 정상 종료는 abort로 끝난다(다음 기동이 복구). witness_address를 가진 대기 사본의 수동 승격은 witness가 다른 leader를 알려 기동 거부로 끝난다(단위 4에서 `tidemark promote` 자체를 거절).
 - 전환(r22, r23): 수동만(자동 전환과 fencing은 18단계). pg_rewind 없음: 크래시한 옛 운영 노드와 분기점을 넘은 대기 사본은 새 베이스 백업으로 만든다. 실행 중 primary_address 변경 없음(재시작). 운영 노드의 종료는 연결된 대기 사본만 기다린다. replay_lsn 피드백은 메시지에 답할 때만 가서 한가한 운영 노드에서는 keepalive 주기만큼 늦다.
 - 백업·PITR(r16): 베이스 백업은 서버 쪽 디렉터리에만 쓴다(네트워크 백업은 15단계 이후), 한 번에 하나. pg_current_wal_lsn()·pg_switch_wal()은 pg_lsn이 없어 text. `SELECT tidemark_base_backup('x')`는 PG의 레코드 한 컬럼 대신 세 컬럼. 아카이브 복구 중 세그먼트는 아카이브를 우선한다. 아카이브 정리(오래된 세그먼트 삭제)는 운영자가 한다. `--archive` 없이 복원한 두 클러스터는 같은 timeline이 될 수 있다 (같은 아카이브에 쓰면 r17로 검출만 함).
 - WAL: insert lock 하나, flush 시 버퍼 복사, 메모리 버퍼 상한 없음.

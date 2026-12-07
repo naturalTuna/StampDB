@@ -11,12 +11,14 @@
 //! 24 checkpoint u64 | 32 redo u64 | 40 next_xid u64 | 48 next_oid u32 |
 //! 52 backup_end u64 | 60 target kind u8 | 64 target value u64 |
 //! 72 archive path length u16 | 76 archive path (UTF-8) |
-//! 2124 target timeline u32 | ... | 4092 crc u32
+//! 2124 target timeline u32 | 2128 epoch u64 | ... | 4092 crc u32
 //! ```
 //!
 //! Target kind 0 means no recovery request; the archive path is empty
 //! when the request has no archive. Target timeline 0 means the latest
-//! (DESIGN r22); older control files have zeros there.
+//! (DESIGN r22); older control files have zeros there. Epoch 0 means
+//! the node has never held the writer lease (DESIGN r25); control files
+//! from before it have zeros there too.
 
 use std::sync::Arc;
 
@@ -33,6 +35,7 @@ const PATH_OFF: usize = 76;
 /// Longest archive path the control file holds.
 pub const MAX_ARCHIVE_PATH: usize = 2048;
 const TIMELINE_OFF: usize = PATH_OFF + MAX_ARCHIVE_PATH;
+const EPOCH_OFF: usize = TIMELINE_OFF + 4;
 
 /// Cluster state recorded in the control file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +130,9 @@ pub struct ControlData {
     /// data is consistent (`INVALID`: no backup to finish).
     pub backup_end: Lsn,
     pub recovery: Option<RecoveryRequest>,
+    /// The epoch of the writer lease this node last held (0: never; in
+    /// ha mode, DESIGN r25).
+    pub epoch: u64,
 }
 
 impl ControlData {
@@ -153,6 +159,7 @@ impl ControlData {
             block[TIMELINE_OFF..TIMELINE_OFF + 4]
                 .copy_from_slice(&r.timeline.unwrap_or(0).to_le_bytes());
         }
+        block[EPOCH_OFF..EPOCH_OFF + 8].copy_from_slice(&self.epoch.to_le_bytes());
         let crc = crc32c::crc32c(&block[..CRC_OFF]);
         block[CRC_OFF..].copy_from_slice(&crc.to_le_bytes());
     }
@@ -196,6 +203,7 @@ impl ControlData {
                 next_oid: u32_at(48),
                 backup_end: Lsn(u64_at(52)),
                 recovery,
+                epoch: u64_at(EPOCH_OFF),
             },
         ))
     }
@@ -295,6 +303,7 @@ mod tests {
             next_oid: n as u32,
             backup_end: Lsn::INVALID,
             recovery: None,
+            epoch: n,
         }
     }
 

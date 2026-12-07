@@ -49,6 +49,18 @@ pub enum ConfigError {
 
     #[error("replication_mode = sync_strict requires max_wal_senders > 0")]
     StrictWithoutSenders,
+
+    #[error("witness_address requires cluster_name (this node's name in the cluster)")]
+    WitnessWithoutName,
+
+    #[error(
+        "cluster_name \"{0}\" cannot name a node for the witness \
+         (1 to 63 bytes, no whitespace or control characters)"
+    )]
+    WitnessBadName(String),
+
+    #[error("witness_address requires replication_secret_file")]
+    WitnessSecretMissing,
 }
 
 /// Result alias for this module.
@@ -156,8 +168,13 @@ pub struct Config {
     pub wal_receiver_timeout: Duration,
     /// Pause before the WAL receiver connects again.
     pub wal_retrieve_retry_interval: Duration,
-    /// Name of this server (sent by a standby's WAL receiver).
+    /// Name of this server (sent by a standby's WAL receiver; the node's
+    /// name at the witness).
     pub cluster_name: Option<String>,
+    /// The witness's address `host:port`: turns on fencing and automatic
+    /// failover (ha mode, DESIGN r25). The channel's secret is read from
+    /// replication_secret_file.
+    pub witness_address: Option<String>,
 }
 
 impl Default for Config {
@@ -189,6 +206,7 @@ impl Default for Config {
             wal_receiver_timeout: Duration::from_secs(60),
             wal_retrieve_retry_interval: Duration::from_secs(5),
             cluster_name: None,
+            witness_address: None,
         }
     }
 }
@@ -229,6 +247,10 @@ pub const DEFAULT_FILE: &str = "\
 #wal_receiver_timeout = 60s
 #wal_retrieve_retry_interval = 5s
 #cluster_name = ''
+# Fencing and automatic failover (DESIGN r25): with a witness the node
+# writes only under the writer lease it grants. Needs cluster_name (unique
+# in the cluster) and replication_secret_file (the witness's secret).
+#witness_address = ''                 # host:port of tidemark witness
 ";
 
 impl Config {
@@ -361,19 +383,8 @@ impl Config {
                 }
                 self.sync_timeout = t;
             }
-            "primary_address" => {
-                self.primary_address = match v {
-                    "" => None,
-                    // host:port with a numeric port ([v6]:port included).
-                    a if a
-                        .rsplit_once(':')
-                        .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()) =>
-                    {
-                        Some(a.to_owned())
-                    }
-                    _ => return Err(bad()),
-                };
-            }
+            "primary_address" => self.primary_address = address(v).ok_or_else(bad)?,
+            "witness_address" => self.witness_address = address(v).ok_or_else(bad)?,
             "wal_receiver_timeout" => {
                 self.wal_receiver_timeout = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
             }
@@ -407,6 +418,18 @@ impl Config {
         if self.replication_mode == SyncMode::SyncStrict && self.max_wal_senders == 0 {
             return Err(ConfigError::StrictWithoutSenders);
         }
+        if self.witness_address.is_some() {
+            match &self.cluster_name {
+                None => return Err(ConfigError::WitnessWithoutName),
+                Some(n) if !crate::cluster::witness::valid_name(n) => {
+                    return Err(ConfigError::WitnessBadName(n.clone()));
+                }
+                Some(_) => {}
+            }
+            if self.replication_secret_file.is_none() {
+                return Err(ConfigError::WitnessSecretMissing);
+            }
+        }
         Ok(())
     }
 
@@ -414,6 +437,17 @@ impl Config {
     pub fn allows(&self, ip: IpAddr) -> bool {
         canonical(ip).is_loopback() || self.allowed_clients.iter().any(|c| c.contains(ip))
     }
+}
+
+/// An optional `host:port` with a numeric port (`[v6]:port` included);
+/// the outer `None` is a malformed value.
+fn address(v: &str) -> Option<Option<String>> {
+    if v.is_empty() {
+        return Some(None);
+    }
+    v.rsplit_once(':')
+        .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
+        .then(|| Some(v.to_owned()))
 }
 
 /// One line of a settings file: `None` for blank and comment lines.
@@ -687,6 +721,29 @@ mod tests {
             assert!(c.set("primary_address", v).is_err(), "{v}");
         }
         assert!(c.set("wal_retrieve_retry_interval", "0").is_err());
+    }
+
+    #[test]
+    fn witness_settings() {
+        let mut c = Config::default();
+        assert_eq!(c.witness_address, None);
+        c.apply_file("witness_address = 'w.example:5434'\n")
+            .unwrap();
+        assert_eq!(c.witness_address.as_deref(), Some("w.example:5434"));
+        assert_eq!(c.validate(), Err(ConfigError::WitnessWithoutName));
+        c.apply_option("cluster_name=node one").unwrap();
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::WitnessBadName("node one".into()))
+        );
+        c.apply_option("cluster_name=node1").unwrap();
+        assert_eq!(c.validate(), Err(ConfigError::WitnessSecretMissing));
+        c.apply_option("replication_secret_file=repl.secret")
+            .unwrap();
+        assert_eq!(c.validate(), Ok(()));
+        assert!(c.set("witness_address", "w.example").is_err());
+        c.apply_option("witness_address=''").unwrap();
+        assert_eq!(c.witness_address, None);
     }
 
     #[test]

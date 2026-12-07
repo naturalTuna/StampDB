@@ -66,6 +66,34 @@ written there yet.
   witness then promotes the sync standby at its next heartbeat, and
   `tidemark promote` is refused when witness_address is set.
 
+### Writer node details (step 18, unit 3) — proposals for DESIGN
+
+Chosen while implementing r25; none contradicts it, but they are not
+written there yet.
+
+- The node's secret for the witness channel is replication_secret_file
+  (r16 has one shared secret for the node-to-node channels); there is no
+  separate setting. witness_address requires it and cluster_name.
+- A primary that cannot reach the witness at startup keeps asking every
+  second (logging each distinct failure once) until it gets an answer or
+  a signal; it does not fail. Reason: nodes and witness may be started
+  in any order. An answer naming another leader, or a refusal (wrong
+  epoch under the leader's name, failed authentication), fails the
+  start.
+- The renewal thread starts before recovery, because recovery can take
+  longer than one lease.
+- When a renewal is answered with another leader, the node revokes its
+  lease and aborts at once (FATAL "lost the writer lease") instead of
+  waiting for its next write: until then it would serve reads of a
+  history the cluster has left.
+- A renewal's request timeout is a third of the lease time; after a
+  failed attempt the next one comes after a tenth of it.
+- Only the primary path is fenced. A standby writes without a lease and
+  with the fixed token; it gets its first lease with the Promote answer
+  (unit 4).
+- restore, initdb and make-standby do not ask the witness (they run on a
+  cluster no server has open) and keep the control file's epoch.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

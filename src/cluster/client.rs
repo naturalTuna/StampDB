@@ -94,6 +94,15 @@ impl WitnessClient {
         }
     }
 
+    /// Changes how long connecting and each read or write may take. A
+    /// node sets it below the lease time once it knows that: an answer
+    /// that takes longer grants nothing.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+        // The next request connects again, with the new timeout.
+        self.stream = None;
+    }
+
     fn connect(&self) -> Result<TcpStream, ClientError> {
         let failed = |reason: String| ClientError::Connect {
             addr: self.addr.clone(),

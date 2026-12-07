@@ -141,6 +141,20 @@ impl SyncRep {
         st.mode != SyncMode::Async && st.standbys.contains_key(&id)
     }
 
+    /// The names of the standbys commits currently wait for, sorted
+    /// (none in async mode): what the writer reports to the witness as
+    /// its synchronous standbys (DESIGN r25).
+    pub fn sync_standbys(&self) -> Vec<String> {
+        let st = self.state.lock();
+        if st.mode == SyncMode::Async {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = st.standbys.values().cloned().collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
     /// Standby `id` has caught up, having flushed up to `flushed`: from
     /// now on commits wait for it.
     pub fn join(&self, id: u64, name: &str, flushed: Lsn) {
