@@ -48,6 +48,10 @@ impl LocalTxnManager {
             // files are deleted only once the record saying so is durable.
             if let Some(wal) = self.pool.wal() {
                 wal.flush_to(end);
+                // Still running for everyone else until a standby has
+                // the record too, as the replication mode asks (DESIGN
+                // r24; PostgreSQL's SyncRepWaitForLSN).
+                wal.sync_rep().wait(end);
             }
         }
         self.procs.remove(xid);

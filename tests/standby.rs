@@ -382,7 +382,7 @@ fn a_standby_replays_the_primary_across_restarts() {
         );
         let row = rows.first().cloned().unwrap_or_default();
         if rows.len() == 1 && row.get(4).map(String::as_str) == Some("t") {
-            assert_eq!(row, ["s1", "127.0.0.1", "streaming", "async", "t", "t"]);
+            assert_eq!(row, ["s1", "127.0.0.1", "streaming", "sync", "t", "t"]);
             break;
         }
         assert!(Instant::now() < deadline, "{rows:?}");
@@ -966,4 +966,167 @@ fn recovery_from_the_archive_crosses_a_promotion() {
     let (out, count) = restored("r3", &["--target-timeline", "1"]);
     assert_eq!(count, "200");
     assert!(out.contains("continues on timeline 3"), "{out}");
+}
+
+/// Sends `sig` to the server process.
+fn signal(s: &Server, sig: &str) {
+    let pid = s.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args([sig, &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// Whether the commit sent on `c` has not returned within `wait`.
+fn still_waiting(c: &Client, wait: Duration) -> bool {
+    c.s.set_read_timeout(Some(wait)).unwrap();
+    let mut b = [0u8; 1];
+    let r = c.s.peek(&mut b);
+    c.s.set_read_timeout(None).unwrap();
+    r.is_err()
+}
+
+/// Replication modes (DESIGN r24). sync: commits wait for the caught-up
+/// standby's flush; a standby that stops answering (kill -STOP) is given
+/// up on after sync_timeout and waited for again once it has caught up; a
+/// standby that leaves degrades at once. sync_strict: commits wait until
+/// a standby has them, invisible to others meanwhile, and a shutdown
+/// releases them.
+#[test]
+fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = |n: &str| t.path().join(n);
+    let (data, bk, sb) = (dir("primary"), dir("bk"), dir("standby"));
+    let secret = dir("repl.secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+
+    let (pport, rport, sport) = (free_port(), free_port(), free_port());
+    let mut primary_opts = vec![
+        "max_wal_senders=2".to_owned(),
+        format!("replication_port={rport}"),
+        format!("replication_secret_file={}", p(&secret)),
+        format!("backup_directory={}", p(&bk)),
+        "autovacuum=off".to_owned(),
+        "sync_timeout=2s".to_owned(),
+    ];
+    let standby_opts = vec![
+        format!("primary_address=127.0.0.1:{rport}"),
+        format!("replication_secret_file={}", p(&secret)),
+        "cluster_name=s1".to_owned(),
+        "wal_retrieve_retry_interval=100ms".to_owned(),
+    ];
+
+    // sync is the default; without a standby commits do not wait.
+    let mut primary = Server::spawn(&data, pport, &primary_opts);
+    primary.wait_log("replication_mode is sync");
+    let mut c = primary.client();
+    c.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    insert(&mut c, 0..100);
+    c.query("SELECT label FROM tidemark_base_backup('b1')");
+    let o = tidemark(&[
+        "restore",
+        "-B",
+        p(&bk.join("b1")),
+        "-D",
+        p(&sb),
+        "--standby",
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let mut standby = Server::spawn(&sb, sport, &standby_opts);
+    standby.wait_log("consistent recovery state reached");
+    primary.wait_log("standby \"s1\" has caught up; commits wait for its flush");
+    assert_eq!(c.one("SELECT sync_state FROM pg_stat_replication"), "sync");
+    let fast = Instant::now();
+    insert(&mut c, 100..110);
+    assert!(fast.elapsed() < Duration::from_secs(1));
+
+    // A standby that is connected but frozen: the commit gives up on it
+    // after sync_timeout, and the next ones do not wait.
+    signal(&standby, "-STOP");
+    let slow = Instant::now();
+    insert(&mut c, 110..120);
+    assert!(slow.elapsed() >= Duration::from_millis(1900));
+    primary.wait_log("within sync_timeout; replication is degraded to async");
+    let fast = Instant::now();
+    insert(&mut c, 120..130);
+    assert!(fast.elapsed() < Duration::from_secs(1));
+    assert_eq!(c.one("SELECT sync_state FROM pg_stat_replication"), "async");
+
+    // It runs again, catches up, and commits wait for it again.
+    signal(&standby, "-CONT");
+    primary.wait_log_after("within sync_timeout", "standby \"s1\" has caught up");
+    assert_eq!(c.one("SELECT sync_state FROM pg_stat_replication"), "sync");
+    insert(&mut c, 130..140);
+
+    // A standby that leaves degrades the mode at once.
+    standby.stop();
+    primary.wait_log("synchronous standby \"s1\" is gone; replication is degraded to async");
+    let fast = Instant::now();
+    insert(&mut c, 140..150);
+    assert!(fast.elapsed() < Duration::from_secs(1));
+    drop(c);
+    primary.stop();
+
+    // sync_strict needs WAL senders.
+    let o = tidemark(&[
+        "server",
+        "-D",
+        p(&data),
+        "-c",
+        "replication_mode=sync_strict",
+    ]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("sync_strict requires max_wal_senders > 0"),
+        "{o:?}"
+    );
+
+    // sync_strict without a standby: the commit waits, and nobody sees it.
+    primary_opts.push("replication_mode=sync_strict".to_owned());
+    let mut primary = Server::spawn(&data, pport, &primary_opts);
+    primary.wait_log("replication_mode is sync_strict");
+    let mut c = primary.client();
+    let mut other = primary.client();
+    c.send(F::Query(Query::new(
+        "INSERT INTO t VALUES (150, 'strict')".into(),
+    )));
+    // Longer than sync_timeout, which does not apply.
+    assert!(still_waiting(&c, Duration::from_secs(3)));
+    assert_eq!(other.one("SELECT count(*) FROM t"), "150");
+
+    // The standby comes back and takes the commit record.
+    let standby = Server::spawn(&sb, sport, &standby_opts);
+    c.until_ready().unwrap();
+    assert_eq!(other.one("SELECT count(*) FROM t"), "151");
+    primary.wait_log_after("replication_mode is sync_strict", "has caught up");
+    assert_eq!(c.one("SELECT sync_state FROM pg_stat_replication"), "sync");
+    insert(&mut c, 151..160);
+
+    // Without it commits wait again; a shutdown releases them, committed
+    // locally.
+    standby.stop();
+    primary.wait_log("commits wait until a standby catches up");
+    c.send(F::Query(Query::new(
+        "INSERT INTO t VALUES (160, 'released')".into(),
+    )));
+    assert!(still_waiting(&c, Duration::from_secs(1)));
+    let log = primary.stop();
+    assert!(
+        log.contains("canceling wait for synchronous replication"),
+        "{log}"
+    );
+    primary_opts.pop();
+    primary_opts.push("replication_mode=async".to_owned());
+    let primary = Server::spawn(&data, pport, &primary_opts);
+    let mut c = primary.client();
+    assert_eq!(c.one("SELECT count(*) FROM t"), "161");
+    assert_eq!(c.one("SELECT v FROM t WHERE id = 160"), "released");
+    insert(&mut c, 161..170);
+    drop(c);
+    primary.stop();
 }

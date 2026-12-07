@@ -32,7 +32,7 @@ use super::protocol::{MAX_WAL_CHUNK, Msg, ProtoError, read_msg, write_msg};
 use crate::server::config::{Cidr, canonical};
 use crate::server::log::log;
 use crate::storage::page::Lsn;
-use crate::wal::{Engine, WalError};
+use crate::wal::{Engine, SyncRep, WalError};
 
 /// How often idle threads check for shutdown and closed connections.
 const POLL: Duration = Duration::from_millis(50);
@@ -73,6 +73,8 @@ pub struct SenderStatus {
     /// Past authentication and the start request (pg_stat_replication
     /// state 'streaming'; before that 'startup').
     pub streaming: bool,
+    /// Commits wait for this standby's flush (sync_state 'sync').
+    pub sync: bool,
 }
 
 #[derive(Debug, Error)]
@@ -108,6 +110,40 @@ struct Peer {
     closed: AtomicBool,
     /// Set once the start request was accepted.
     streaming: AtomicBool,
+    sync: Mutex<SyncState>,
+}
+
+/// Where a standby stands with synchronous replication (DESIGN r24).
+#[derive(Debug, Default)]
+struct SyncState {
+    /// The end of the flushed WAL when the sender had sent all of it;
+    /// the standby has caught up once it has flushed up to here.
+    target: Option<Lsn>,
+    /// Caught up: commits wait for this standby.
+    joined: bool,
+}
+
+/// Feeds the standby's flush position to the commits waiting for it,
+/// and lets them wait for it once it has caught up (PostgreSQL's
+/// walsender going from catchup to streaming). `sent_all` is the end of
+/// the flushed WAL when the sender has just sent all of it.
+fn sync_progress(sync: &SyncRep, id: u64, peer: &Peer, sent_all: Option<Lsn>) {
+    let mut s = peer.sync.lock();
+    let flushed = Lsn(peer.flushed.load(Ordering::SeqCst));
+    if s.joined {
+        if sync.report(id, flushed) {
+            return;
+        }
+        // Dropped after sync_timeout: catch up again.
+        *s = SyncState::default();
+    }
+    if s.target.is_none() {
+        s.target = sent_all;
+    }
+    if s.target.is_some_and(|t| flushed >= t) {
+        sync.join(id, &peer.name.lock(), flushed);
+        s.joined = true;
+    }
 }
 
 #[derive(Debug)]
@@ -244,6 +280,7 @@ impl SenderStatusSource {
                 flushed: Lsn(p.flushed.load(Ordering::SeqCst)),
                 replayed: Lsn(p.replayed.load(Ordering::SeqCst)),
                 streaming: p.streaming.load(Ordering::SeqCst),
+                sync: self.0.engine.wal().sync_rep().is_sync(id),
             })
             .collect();
         v.sort_by_key(|s| s.id);
@@ -335,6 +372,7 @@ fn spawn(shared: &Arc<Shared>, stream: TcpStream, peer: SocketAddr) -> io::Resul
                 last_reply: Mutex::new(Instant::now()),
                 closed: AtomicBool::new(false),
                 streaming: AtomicBool::new(false),
+                sync: Mutex::new(SyncState::default()),
             }),
         );
     }
@@ -346,6 +384,7 @@ fn spawn(shared: &Arc<Shared>, stream: TcpStream, peer: SocketAddr) -> io::Resul
                 log("LOG", None, &format!("WAL sender for {peer} ended: {e}"));
             }
             s.engine.wal().hold(id, None);
+            s.engine.wal().sync_rep().leave(id);
             if let Some(p) = s.peers.lock().remove(&id) {
                 let _ = p.stream.shutdown(Shutdown::Both);
             }
@@ -476,7 +515,7 @@ fn serve(shared: &Arc<Shared>, id: u64, mut stream: TcpStream) -> Result<(), Sen
             .name(format!("walsender-{id}-feedback"))
             .spawn(move || read_feedback(&mut rs, &peer, &wal, id))?
     };
-    let r = stream_wal(shared, &peer, &mut stream);
+    let r = stream_wal(shared, id, &peer, &mut stream);
     peer.closed.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
     let _ = reader.join();
@@ -494,6 +533,7 @@ fn read_feedback(s: &mut TcpStream, peer: &Peer, wal: &crate::wal::Wal, id: u64)
                 if flushed.0 > prev && wal.segno(flushed) > wal.segno(Lsn(prev)) {
                     wal.hold(id, Some(wal.segno(flushed)));
                 }
+                sync_progress(wal.sync_rep(), id, peer, None);
             }
             Ok(Msg::Error { message }) => {
                 log(
@@ -522,7 +562,7 @@ fn read_feedback(s: &mut TcpStream, peer: &Peer, wal: &crate::wal::Wal, id: u64)
 }
 
 /// Sends WAL as it is flushed, keepalives when idle; at stop, the rest.
-fn stream_wal(shared: &Shared, peer: &Peer, s: &mut TcpStream) -> Result<(), SendError> {
+fn stream_wal(shared: &Shared, id: u64, peer: &Peer, s: &mut TcpStream) -> Result<(), SendError> {
     let wal = shared.engine.wal();
     let cfg = &shared.cfg;
     let mut last_send = Instant::now();
@@ -578,6 +618,9 @@ fn stream_wal(shared: &Shared, peer: &Peer, s: &mut TcpStream) -> Result<(), Sen
         if stopping {
             return finish(peer, s, sent);
         }
+        if sent >= flushed && !peer.sync.lock().joined {
+            sync_progress(wal.sync_rep(), id, peer, Some(sent));
+        }
         if last_send.elapsed() >= cfg.keepalive {
             write_msg(s, &Msg::Keepalive { flushed })?;
             last_send = Instant::now();
@@ -625,7 +668,7 @@ mod tests {
     use crate::storage::mem::MemBackend;
     use crate::txn::{CommandId, Xid};
     use crate::types::{DataType, Value};
-    use crate::wal::{StartOptions, WalConfig, initdb};
+    use crate::wal::{StartOptions, SyncMode, SyncWait, WalConfig, initdb};
 
     const FENCE: FenceToken = FenceToken::new(1);
     const HEAP: RelFileId = RelFileId(100);
@@ -922,5 +965,83 @@ mod tests {
         let (got, bye) = t.join().unwrap();
         assert_eq!(got, stored(&e, from, end));
         assert!(bye.contains("shutting down"));
+    }
+
+    fn wait_sync(ws: &WalSenders, want: bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = ws.status();
+            if st.len() == 1 && st[0].sync == want {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{st:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn commits_wait_for_a_caught_up_standby() {
+        let e = engine();
+        insert(&e, 50);
+        let sync = e.wal().sync_rep();
+        sync.configure(SyncMode::Sync, Duration::from_secs(60));
+        let ws = senders(&e, 2, Duration::ZERO);
+        let first = e.wal().flushed_lsn();
+        assert_eq!(sync.wait(first), SyncWait::Degraded, "no standby");
+
+        // A standby that is behind does not hold commits up.
+        let from = Lsn(32);
+        let mut s = connect(&ws, SECRET, 1, from);
+        wait_sync(&ws, false);
+        assert_eq!(sync.wait(first), SyncWait::Degraded, "catching up");
+        receive(&mut s, from, first, None);
+        wait_sync(&ws, true);
+
+        // Caught up: a commit waits for its flush.
+        insert(&e, 20);
+        let second = e.wal().flushed_lsn();
+        let w = {
+            let e = e.clone();
+            std::thread::spawn(move || e.wal().sync_rep().wait(second))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!w.is_finished());
+        receive(&mut s, first, second, None);
+        assert_eq!(w.join().unwrap(), SyncWait::Confirmed);
+
+        // Gone: degraded again.
+        drop(s);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ws.status().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        insert(&e, 1);
+        assert_eq!(sync.wait(e.wal().flushed_lsn()), SyncWait::Degraded);
+    }
+
+    #[test]
+    fn a_standby_dropped_after_sync_timeout_catches_up_again() {
+        let e = engine();
+        insert(&e, 10);
+        let sync = e.wal().sync_rep();
+        sync.configure(SyncMode::Sync, Duration::from_millis(200));
+        let ws = senders(&e, 1, Duration::ZERO);
+        let first = e.wal().flushed_lsn();
+        let mut s = connect(&ws, SECRET, 1, first);
+        wait_sync(&ws, true);
+
+        // Connected, but it does not answer.
+        insert(&e, 20);
+        let second = e.wal().flushed_lsn();
+        let t = Instant::now();
+        assert_eq!(sync.wait(second), SyncWait::Degraded);
+        assert!(t.elapsed() >= Duration::from_millis(200));
+        wait_sync(&ws, false);
+
+        // It answers again and has everything: commits wait for it.
+        receive(&mut s, first, second, None);
+        wait_sync(&ws, true);
+        assert_eq!(sync.wait(second), SyncWait::Confirmed);
     }
 }

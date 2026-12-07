@@ -143,6 +143,8 @@ pub struct Wal {
     flush: Mutex<FlushState>,
     /// Signalled whenever `flushed` advances (WAL senders wait on it).
     flushed_cv: Condvar,
+    /// Commits wait here for a standby's flush (DESIGN r24).
+    sync: super::SyncRep,
 }
 
 impl Wal {
@@ -273,7 +275,14 @@ impl Wal {
                 holds: std::collections::BTreeMap::new(),
             }),
             flushed_cv: Condvar::new(),
+            sync: super::SyncRep::default(),
         }
+    }
+
+    /// The synchronous replication state: fed by the WAL senders, waited
+    /// on by commits.
+    pub fn sync_rep(&self) -> &super::SyncRep {
+        &self.sync
     }
 
     /// Uses `history` (of the current timeline) to find older segments

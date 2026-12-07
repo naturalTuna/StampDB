@@ -168,6 +168,20 @@ checkpoint_timeout = 5min                   # restartpoint 간격
 - 운영 노드는 연결된 대기 사본에 필요한 세그먼트만 보존한다 (슬롯 없음). 대기 사본이 오래 끊겨 `requested WAL segment ... has already been removed`가 로그에 남으면, `--archive`로 만든 대기 사본은 재시작해 아카이브에서 따라잡게 하고, 아니면 새 베이스 백업으로 다시 만든다.
 - 대기 사본에서 archive_mode와 max_wal_senders는 무시된다 (로그만). 승격하면 적용된다 (아래 전환).
 
+## 복제 모드 (DESIGN r24)
+
+운영 노드의 `tidemark.conf`:
+
+```
+replication_mode = sync      # async | sync(기본) | sync_strict
+sync_timeout = 10s           # sync에서 커밋이 이만큼 기다리면 async로 강등
+```
+
+- sync: 따라잡은 대기 사본이 있으면 커밋이 그 대기 사본의 WAL flush를 기다린다. 대기 사본이 없거나 끊기면 기다리지 않는다(로그 `replication is degraded to async until a standby catches up`). 대기 사본이 다시 따라잡으면 `standby "s1" has caught up; commits wait for its flush` 로그와 함께 복귀한다.
+- sync_strict: 대기 사본이 받을 때까지 커밋이 끝나지 않는다(max_wal_senders > 0 필수). 대기 사본 없이 기동하면 첫 커밋부터 기다린다. 서버를 종료하면 기다리던 커밋은 `canceling wait for synchronous replication` WARNING과 함께 풀리고 로컬에는 커밋되어 있다.
+- 상태 확인: `SELECT application_name, sync_state FROM pg_stat_replication;` — 커밋이 기다리는 대상이면 'sync', 따라잡는 중이거나 강등 뒤면 'async'.
+- max_wal_senders = 0이면 replication_mode는 무시된다(sync_strict는 기동 거부). 대기 사본에서는 승격한 뒤부터 적용된다.
+
 ## 수동 전환과 timeline (DESIGN r22, r23)
 
 두 노드 모두 `tidemark.conf`에 양쪽 역할의 설정을 둔다: 운영 노드용(max_wal_senders, replication_port, archive_mode)과 대기 사본용(primary_address = 상대 노드). 대기 사본은 앞의 것을, 운영 노드는 뒤의 것을 무시한다.

@@ -162,7 +162,7 @@ fn stat_replication(env: Option<Env<'_>>) -> ViewRows {
                 lsn(s.flushed),
                 lsn(s.flushed),
                 lsn(s.replayed),
-                text("async"),
+                text(if s.sync { "sync" } else { "async" }),
             ]
         })
         .collect();

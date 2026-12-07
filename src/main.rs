@@ -458,6 +458,16 @@ fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
     let senders = start_senders(dir, &engine, &cfg)?;
     if let Some(s) = &senders {
         db.set_replication(s.status_source());
+        // From here on commits wait for a standby's flush as the mode
+        // asks (DESIGN r24); a shutdown releases them.
+        let sync = engine.wal().sync_rep();
+        sync.release_on(&STOP);
+        sync.configure(cfg.replication_mode, cfg.sync_timeout);
+        log(
+            "LOG",
+            None,
+            &format!("replication_mode is {}", cfg.replication_mode.as_str()),
+        );
     }
     let server = Server::bind(db, cfg).map_err(|e| e.to_string())?;
     log("LOG", None, "ready to accept connections");

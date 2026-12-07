@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::sql::AutovacuumConfig;
 use crate::storage::page::PAGE_SIZE;
+use crate::wal::SyncMode;
 use crate::wal::background::BackgroundConfig;
 
 /// Name of the settings file in the data directory.
@@ -45,6 +46,9 @@ pub enum ConfigError {
 
     #[error("max_wal_senders > 0 requires replication_secret_file")]
     ReplicationSecretMissing,
+
+    #[error("replication_mode = sync_strict requires max_wal_senders > 0")]
+    StrictWithoutSenders,
 }
 
 /// Result alias for this module.
@@ -141,6 +145,10 @@ pub struct Config {
     pub allowed_standbys: Vec<Cidr>,
     /// A standby silent for this long is disconnected (zero: never).
     pub wal_sender_timeout: Duration,
+    /// Whether commits wait for a standby's flush (DESIGN r24).
+    pub replication_mode: SyncMode,
+    /// In sync mode, a commit waiting this long degrades it to async.
+    pub sync_timeout: Duration,
     /// The primary's replication address `host:port` (standby side,
     /// PostgreSQL's primary_conninfo reduced to an address).
     pub primary_address: Option<String>,
@@ -175,6 +183,8 @@ impl Default for Config {
             replication_secret_file: None,
             allowed_standbys: Vec::new(),
             wal_sender_timeout: Duration::from_secs(60),
+            replication_mode: SyncMode::Sync,
+            sync_timeout: Duration::from_secs(10),
             primary_address: None,
             wal_receiver_timeout: Duration::from_secs(60),
             wal_retrieve_retry_interval: Duration::from_secs(5),
@@ -211,6 +221,8 @@ pub const DEFAULT_FILE: &str = "\
 #replication_secret_file = ''
 #allowed_standbys = ''
 #wal_sender_timeout = 60s
+#replication_mode = sync              # async, sync (degrades to async without a standby), sync_strict
+#sync_timeout = 10s                   # sync: a commit waiting this long degrades to async
 # Standby side (a cluster made with tidemark restore --standby); the
 # secret is read from replication_secret_file.
 #primary_address = ''                 # host:port of the primary's replication port
@@ -339,6 +351,16 @@ impl Config {
             "wal_sender_timeout" => {
                 self.wal_sender_timeout = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
             }
+            "replication_mode" => {
+                self.replication_mode = SyncMode::parse(v).ok_or_else(bad)?;
+            }
+            "sync_timeout" => {
+                let t = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
+                if t.is_zero() {
+                    return Err(bad());
+                }
+                self.sync_timeout = t;
+            }
             "primary_address" => {
                 self.primary_address = match v {
                     "" => None,
@@ -381,6 +403,9 @@ impl Config {
         }
         if self.max_wal_senders > 0 && self.replication_secret_file.is_none() {
             return Err(ConfigError::ReplicationSecretMissing);
+        }
+        if self.replication_mode == SyncMode::SyncStrict && self.max_wal_senders == 0 {
+            return Err(ConfigError::StrictWithoutSenders);
         }
         Ok(())
     }
@@ -621,6 +646,21 @@ mod tests {
         assert!(c.wal_sender_timeout.is_zero());
         assert!(c.apply_option("allowed_standbys=nope").is_err());
         assert!(c.apply_option("max_wal_senders=-1").is_err());
+
+        // Replication mode (DESIGN r24): sync unless set otherwise.
+        assert_eq!(c.replication_mode, SyncMode::Sync);
+        assert_eq!(c.sync_timeout, Duration::from_secs(10));
+        c.apply_file("replication_mode = sync_strict\nsync_timeout = 500ms\n")
+            .unwrap();
+        assert_eq!(c.replication_mode, SyncMode::SyncStrict);
+        assert_eq!(c.sync_timeout, Duration::from_millis(500));
+        assert_eq!(c.validate(), Ok(()));
+        assert!(c.apply_option("replication_mode=quorum").is_err());
+        assert!(c.apply_option("sync_timeout=0").is_err());
+        c.apply_option("max_wal_senders=0").unwrap();
+        assert_eq!(c.validate(), Err(ConfigError::StrictWithoutSenders));
+        c.apply_option("replication_mode=async").unwrap();
+        assert_eq!(c.validate(), Ok(()));
     }
 
     #[test]

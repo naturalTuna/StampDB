@@ -7,6 +7,7 @@ pub mod log;
 pub mod record;
 pub mod recovery;
 pub mod standby;
+pub mod syncrep;
 pub mod timeline;
 
 use crate::storage::StorageError;
@@ -17,6 +18,7 @@ pub use control::{ControlData, ControlFile, DbState};
 pub use log::{Wal, WalConfig, WalReader};
 pub use recovery::{Engine, RecoveryError, RecoveryInfo, StartOptions, initdb};
 pub use standby::Standby;
+pub use syncrep::{SyncMode, SyncRep, SyncWait};
 pub use timeline::TimelineHistory;
 
 /// Errors from WAL operations that are not fatal.

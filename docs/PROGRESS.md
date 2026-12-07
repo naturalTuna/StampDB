@@ -1,17 +1,17 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-07 (2단계 16번 구현 완료)
+마지막 갱신: 2026-12-07 (2단계 17번 구현 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
-| 전체 로드맵 22개 항목 중 완료 | 16개 (약 73%) |
+| 전체 로드맵 22개 항목 중 완료 | 17개 (약 77%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
-| 2단계(복제와 백업, 14~18번) 5개 중 완료 | 3개 (60%) |
-| 작업량 가중 추정 (전체) | 약 65% |
+| 2단계(복제와 백업, 14~18번) 5개 중 완료 | 4개 (80%) |
+| 작업량 가중 추정 (전체) | 약 68% |
 
-남은 큰 덩어리: 2단계 나머지(sync, fencing)와 3단계(공유 스토리지 다중 reader).
+남은 큰 덩어리: 2단계 나머지(18번 fencing과 자동 전환)와 3단계(공유 스토리지 다중 reader).
 
 ## 완료한 단계
 
@@ -58,7 +58,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 381개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 390개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -72,11 +72,19 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 - `a03e94d` server: `tidemark promote -D <dir>`(대기 사본인지 확인 → `promote` 파일 생성 → control 파일의 복구 요청이 사라질 때까지 최대 60초 대기 → 새 timeline 출력), `Standby::promote`(flush된 로컬 WAL 끝까지 재생 → restartpoint → 복구 요청을 Standby에서 End로, 목표 timeline은 현재 timeline 고정), 대기 사본이 100ms마다 promote 파일 확인 → 수신기 정지 → 승격 → 리스너 닫기 → 같은 프로세스에서 일반 기동 경로(새 timeline, history, sender·archiver는 설정대로). 기동 시 남아 있던 promote 파일은 지운다(PG와 같음). 일관 지점 전의 승격은 거절하고 대기 사본으로 남는다(프로세스는 오류로 종료). tests/standby.rs: 두 프로세스 승격 테스트
 
-- (이 커밋) replication: 새 timeline을 따라가는 대기 사본 — History{timeline, 내용} 메시지(tag 'T'), sender는 Start의 timeline이 자기 history의 조상이고 시작 LSN이 분기점 이하이면 History를 보내고 연결을 닫음(아니면 PG 문구의 Error), 수신기는 History를 받으면 끝나고 `timeline_switch()`로 알림, `Standby::switch_timeline`(history가 로컬 timeline을 포함하고 분기점이 로컬 WAL 끝 이상인지 검사 → 마지막 restartpoint → history 파일 작성; 넘었으면 Diverged 오류로 대기 사본 그대로), 서버는 같은 프로세스에서 대기 사본을 다시 기동(기동 경로가 latest를 따라 control 파일 timeline 갱신, 전환 뒤에도 timeline이 다르면 오류로 종료). WAL 쓰기도 history 기준: 분기 세그먼트 앞의 바이트는 조상 timeline 파일에 이어 쓰고(`Wal::open_on`), fork_segment는 로컬 WAL 끝이 분기 세그먼트 안일 때만 복사 — 이전에는 뒤처진 대기 사본이 받은 WAL을 reader가 찾지 못했다. 테스트: 뒤처진/갈라진 대기 사본(wal::standby), 두 번째 대기 사본이 승격된 대기 사본을 따라가는 세 프로세스 테스트(tests/standby.rs)
+- `c1075a5` replication: 새 timeline을 따라가는 대기 사본 — History{timeline, 내용} 메시지(tag 'T'), sender는 Start의 timeline이 자기 history의 조상이고 시작 LSN이 분기점 이하이면 History를 보내고 연결을 닫음(아니면 PG 문구의 Error), 수신기는 History를 받으면 끝나고 `timeline_switch()`로 알림, `Standby::switch_timeline`(history가 로컬 timeline을 포함하고 분기점이 로컬 WAL 끝 이상인지 검사 → 마지막 restartpoint → history 파일 작성; 넘었으면 Diverged 오류로 대기 사본 그대로), 서버는 같은 프로세스에서 대기 사본을 다시 기동(기동 경로가 latest를 따라 control 파일 timeline 갱신, 전환 뒤에도 timeline이 다르면 오류로 종료). WAL 쓰기도 history 기준: 분기 세그먼트 앞의 바이트는 조상 timeline 파일에 이어 쓰고(`Wal::open_on`), fork_segment는 로컬 WAL 끝이 분기 세그먼트 안일 때만 복사 — 이전에는 뒤처진 대기 사본이 받은 WAL을 reader가 찾지 못했다. 테스트: 뒤처진/갈라진 대기 사본(wal::standby), 두 번째 대기 사본이 승격된 대기 사본을 따라가는 세 프로세스 테스트(tests/standby.rs)
 
-- (이 커밋) server: `tidemark make-standby -D <dir> [--archive <dir>]`(backup::restore::make_standby — 정상 종료(Shutdown)이고 복구 요청이 없는 클러스터에만 Standby 요청 기록; 실행 중·크래시·이미 대기 사본·복구 진행 중은 거절). 서버 종료가 control 파일을 Shutdown으로 표시하도록 고침(이전에는 종료 체크포인트만 쓰고 InProduction으로 남았다). tests/standby.rs: 계획 전환 왕복(A→B→A→B, timeline 1→4, 새 베이스 백업 없이), kill -9 후 승격(옛 운영 노드의 make-standby 거절, timeline 2의 베이스 백업으로 대기 사본 재구성 후 다시 승격), 승격을 넘는 PITR(두 노드가 한 아카이브에 기록; latest, timeline 2의 목표 LSN, `--target-timeline 1`). docs/SETUP.md에 전환 절차.
+- `421fe15` server: `tidemark make-standby -D <dir> [--archive <dir>]`(backup::restore::make_standby — 정상 종료(Shutdown)이고 복구 요청이 없는 클러스터에만 Standby 요청 기록; 실행 중·크래시·이미 대기 사본·복구 진행 중은 거절). 서버 종료가 control 파일을 Shutdown으로 표시하도록 고침(이전에는 종료 체크포인트만 쓰고 InProduction으로 남았다). tests/standby.rs: 계획 전환 왕복(A→B→A→B, timeline 1→4, 새 베이스 백업 없이), kill -9 후 승격(옛 운영 노드의 make-standby 거절, timeline 2의 베이스 백업으로 대기 사본 재구성 후 다시 승격), 승격을 넘는 PITR(두 노드가 한 아카이브에 기록; latest, timeline 2의 목표 LSN, `--target-timeline 1`). docs/SETUP.md에 전환 절차.
 
-남은 단위: 없음 (사용자가 CLAUDE.md의 현재 단계를 17번으로 갱신). DESIGN r22 문구 정리(r24 제안)는 docs/notes.md에 있다.
+남은 단위: 없음. DESIGN r22 문구 정리는 r24로 반영했다.
+
+## 완료: 2단계 17번 (sync / sync_strict 모드)
+
+결정은 DESIGN.md r24 (decisions [복제 모드]). 기본 모드는 sync(목표 RPO/RTO 결정, 추천 A).
+
+- (이 커밋) replication: `wal::syncrep::SyncRep`(Wal이 소유; 모드, 따라잡은 대기 사본 집합, 확인된 flush 위치, 조건 변수) — 커밋은 로컬 flush 뒤 실행 중 목록에서 빠지기 전에 `wait(커밋 LSN)`(txn::manager). sender는 flush된 WAL을 모두 보낸 시점의 끝을 목표로 잡고 대기 사본의 flush가 거기 닿으면 `join`, 이후 피드백마다 `report`, 끝날 때 `leave`. sync는 따라잡은 대기 사본이 없으면 기다리지 않고(강등), sync_timeout을 넘긴 커밋이 집합을 비운다(다시 따라잡아야 복귀). sync_strict는 강등 없이 대기, 서버 종료(STOP 플래그)가 WARNING과 함께 해제. 설정 `replication_mode`(기본 sync), `sync_timeout`(기본 10s), sync_strict에 max_wal_senders = 0이면 기동 거부. pg_stat_replication.sync_state가 'sync'/'async'. 테스트: SyncRep 단위 6개, sender 2개(따라잡기 전에는 대기 없음, timeout 뒤 재합류), tests/standby.rs 세 프로세스 시나리오(kill -STOP으로 얼린 대기 사본 → 2초 뒤 강등 → kill -CONT 뒤 복귀, 대기 사본 종료 시 즉시 강등, sync_strict에서 커밋 차단과 다른 세션에 보이지 않음, 대기 사본 복귀로 완료, 종료 시 해제 후 로컬에 커밋됨)
+
+남은 단위: 없음 (사용자가 CLAUDE.md의 현재 단계를 18번으로 갱신). 18번 전에 open_questions의 "다중 서버 공유 스토리지 방식과 스토리지 레벨 fencing 방식"을 결정해야 한다.
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 
@@ -118,6 +126,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - 크래시 한 번마다 인덱스 엔트리 없는 미커밋 heap 행이 남을 수 있음 (보이지 않음, vacuum 대상).
 - TOAST 없음 (튜플은 한 페이지 이내).
 - smgr DROP 레코드 없음.
+- 복제 모드(r24): 동기 대상은 따라잡은 대기 사본 중 아무나 하나(이름별 우선순위 없음). 커밋 대기는 취소할 수 없다(문장 취소 없음; sync_strict는 대기 사본을 붙이거나 서버를 종료해야 풀린다). 기다리던 중 운영 노드가 죽으면 그 커밋은 재기동 뒤 로컬에 커밋되어 있다(PG와 같음). 강등된 동안의 커밋은 대기 사본에 없을 수 있다. replication_mode는 재시작해야 바뀐다.
 - 전환(r22, r23): 수동만(자동 전환과 fencing은 18단계). pg_rewind 없음: 크래시한 옛 운영 노드와 분기점을 넘은 대기 사본은 새 베이스 백업으로 만든다. 실행 중 primary_address 변경 없음(재시작). 운영 노드의 종료는 연결된 대기 사본만 기다린다. replay_lsn 피드백은 메시지에 답할 때만 가서 한가한 운영 노드에서는 keepalive 주기만큼 늦다.
 - 백업·PITR(r16): 베이스 백업은 서버 쪽 디렉터리에만 쓴다(네트워크 백업은 15단계 이후), 한 번에 하나. pg_current_wal_lsn()·pg_switch_wal()은 pg_lsn이 없어 text. `SELECT tidemark_base_backup('x')`는 PG의 레코드 한 컬럼 대신 세 컬럼. 아카이브 복구 중 세그먼트는 아카이브를 우선한다. 아카이브 정리(오래된 세그먼트 삭제)는 운영자가 한다. `--archive` 없이 복원한 두 클러스터는 같은 timeline이 될 수 있다 (같은 아카이브에 쓰면 r17로 검출만 함).
 - WAL: insert lock 하나, flush 시 버퍼 복사, 메모리 버퍼 상한 없음.
