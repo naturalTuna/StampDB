@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 17개 (약 77%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 4개 (80%) |
-| 작업량 가중 추정 (전체) | 약 71% (18번 약 60% 반영) |
+| 작업량 가중 추정 (전체) | 약 72% (18번 약 80% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(18번 fencing과 자동 전환)와 3단계(공유 스토리지 다중 reader).
 
@@ -59,7 +59,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 419개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 423개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -87,7 +87,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 남은 단위: 없음.
 
-## 진행 중: 2단계 18번 (epoch + lease fencing, failpoint 테스트, witness 자동 전환) — 약 60%
+## 진행 중: 2단계 18번 (epoch + lease fencing, failpoint 테스트, witness 자동 전환) — 약 80%
 
 결정은 DESIGN.md r25 (ha_and_backup_design [fencing과 자동 전환 세부]). 공유 스토리지 방식은 미결로 두고 진행한다(추천 A). CLAUDE.md의 현재 단계는 사용자가 18번으로 갱신한다.
 
@@ -98,8 +98,9 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 - `146b8c5` cluster: 운영 노드 연결 — 설정 `witness_address`(있으면 ha 모드; cluster_name과 replication_secret_file 필수, 비밀은 복제 채널과 같은 파일), control 파일에 epoch(오프셋 2128, 0 = lease를 가진 적 없음; 이전 파일은 0으로 읽힘), `cluster::node::acquire`(기동 복구 전에 control 파일의 epoch로 lease 요청; witness에 닿지 못하면 1초마다 다시 시도하고 신호로 끝남; 다른 leader나 거절이면 기동 거부), `LeaseKeeper`(lease 시간의 1/3마다 갱신, 실패 뒤에는 1/10마다; 요청 timeout도 1/3; 갱신마다 `SyncRep::sync_standbys()`를 sync 목록으로 보고; 다른 leader라는 응답이면 lease를 버리고 FATAL 뒤 abort), `LeaseFlush`(토큰이 lease의 epoch인 flush gate). 서버의 운영 노드 경로는 lease를 받은 뒤 갱신 스레드를 먼저 띄우고(복구가 lease보다 길 수 있음) `FencedBackend`로 감싼 저장소로 기동하며, 받은 epoch가 control 파일과 다르면 그것을 첫 쓰기로 기록한다. 테스트: node 단위 4개, 설정 1개, tests/fencing.rs(프로세스: 첫 기동의 epoch 1 기록, 다른 노드 기동 거부, 여러 lease 시간 동안 쓰기, 재시작 시 같은 epoch, witness 종료 뒤 다음 쓰기에서 SIGABRT와 그 커밋이 없는 것, witness 복귀 뒤 복구). 구현 중 정한 세부는 docs/notes.md "Writer node details".
 
+- (이 커밋) cluster: 자동 승격과 계획 전환 — 대기 사본은 일관 지점에 닿은 뒤 1초마다 heartbeat(`node::Heartbeats`, flush 위치 포함)를 보내고, Promote 응답을 받으면 함께 온 lease를 바로 갱신하기 시작한 뒤(남은 재생이 lease보다 길 수 있음) 16단계의 승격 절차를 같은 프로세스에서 실행한다. `Standby::promote(Some(epoch))`는 복구 요청 교체와 새 epoch를 control 파일 쓰기 한 번에 기록한다. 정상 종료: 종료 체크포인트 뒤 갱신을 멈추고, sender가 남은 WAL을 보낸 뒤 Resign{이름, epoch, sync 목록, WAL 끝}을 보낸다 — witness는 lease 만료를 기다리지 않고, 그 WAL 끝까지 flush한 sync 대기 사본만 다음 heartbeat에서 승격한다(상태 파일은 그때까지 그대로라 먼저 재기동한 leader는 lease를 되찾는다). sync 강등: `SyncRep`의 대기 사본 집합에 세대 번호를 두고, ha 모드에서는 빈 집합을 witness가 확인(갱신 응답)한 뒤에만 Degraded로 커밋을 푼다; keeper는 집합이 바뀌면 다음 갱신을 기다리지 않고 50ms 안에 보고한다. `tidemark promote`는 설정 파일에 witness_address가 있으면 거절하고, 서버는 ha 모드에서 promote 파일을 무시한다(WARNING). 테스트: witness resign 단위 1개, SyncRep 게이트 1개, node(keeper 보고·resign·heartbeat), tests/fencing.rs 두 번째 시나리오(kill -9 뒤 lease + margin 이후 자동 승격과 커밋 보존, 옛 운영 노드 기동 거부와 새 베이스 백업으로 대기 사본 재구성, 정상 종료에 의한 전환과 make-standby 복귀, 대기 사본 종료 뒤 강등된 커밋). 구현 중 정한 세부는 docs/notes.md "Failover details".
+
 남은 단위:
-4. 대기 사본 heartbeat와 자동 승격(동기 상태였던 대기 사본만, failover_allow_data_loss), sync 강등 전 witness 확인, 정상 종료 시 resign과 ha 모드의 `tidemark promote` 거절
 5. 통합 테스트(kill -9 뒤 자동 승격, kill -STOP/-CONT 뒤 옛 운영 노드 abort, failpoint로 TOCTOU 재현)와 문서(SETUP.md)
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
@@ -143,7 +144,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - TOAST 없음 (튜플은 한 페이지 이내).
 - smgr DROP 레코드 없음.
 - 복제 모드(r24): 동기 대상은 따라잡은 대기 사본 중 아무나 하나(이름별 우선순위 없음). 커밋 대기는 취소할 수 없다(문장 취소 없음; sync_strict는 대기 사본을 붙이거나 서버를 종료해야 풀린다). 기다리던 중 운영 노드가 죽으면 그 커밋은 재기동 뒤 로컬에 커밋되어 있다(PG와 같음). 강등된 동안의 커밋은 대기 사본에 없을 수 있다. replication_mode는 재시작해야 바뀐다.
-- fencing(r25, 18번 단위 3까지): 검사는 StorageBackend를 지나는 쓰기만 본다 — 아카이브 디렉터리와 베이스 백업 디렉터리 쓰기는 검사하지 않는다(옛 운영 노드의 아카이브는 r17의 내용 비교가 검출). 대기 사본은 lease 없이 쓴다(받은 WAL의 재생). lease 없이는 종료 체크포인트도 쓰지 못해, witness가 죽은 채 lease가 만료된 운영 노드의 정상 종료는 abort로 끝난다(다음 기동이 복구). witness_address를 가진 대기 사본의 수동 승격은 witness가 다른 leader를 알려 기동 거부로 끝난다(단위 4에서 `tidemark promote` 자체를 거절).
+- fencing(r25, 18번 단위 3까지): 검사는 StorageBackend를 지나는 쓰기만 본다 — 아카이브 디렉터리와 베이스 백업 디렉터리 쓰기는 검사하지 않는다(옛 운영 노드의 아카이브는 r17의 내용 비교가 검출). 대기 사본은 lease 없이 쓴다(받은 WAL의 재생). lease 없이는 종료 체크포인트도 쓰지 못해, witness가 죽은 채 lease가 만료된 운영 노드의 정상 종료는 abort로 끝난다(다음 기동이 복구). ha 모드에서는 수동 승격이 없다(`tidemark promote` 거절, promote 파일 무시): 전환은 운영 노드의 정상 종료로 한다. 따라서 sync 대기 사본이 붙은 운영 노드는 설정 변경을 위한 재시작도 전환이 된다. 대기 사본의 heartbeat 주기는 1초 고정이다. witness가 재시작하면 sync 목록과 resign을 잊어, leader가 다시 갱신할 때까지 자동 승격이 없다. 강등 확인을 기다리는 커밋은 witness에 닿지 못하면 lease 만료(다음 쓰기의 abort)까지 풀리지 않는다.
 - 전환(r22, r23): 수동만(자동 전환과 fencing은 18단계). pg_rewind 없음: 크래시한 옛 운영 노드와 분기점을 넘은 대기 사본은 새 베이스 백업으로 만든다. 실행 중 primary_address 변경 없음(재시작). 운영 노드의 종료는 연결된 대기 사본만 기다린다. replay_lsn 피드백은 메시지에 답할 때만 가서 한가한 운영 노드에서는 keepalive 주기만큼 늦다.
 - 백업·PITR(r16): 베이스 백업은 서버 쪽 디렉터리에만 쓴다(네트워크 백업은 15단계 이후), 한 번에 하나. pg_current_wal_lsn()·pg_switch_wal()은 pg_lsn이 없어 text. `SELECT tidemark_base_backup('x')`는 PG의 레코드 한 컬럼 대신 세 컬럼. 아카이브 복구 중 세그먼트는 아카이브를 우선한다. 아카이브 정리(오래된 세그먼트 삭제)는 운영자가 한다. `--archive` 없이 복원한 두 클러스터는 같은 timeline이 될 수 있다 (같은 아카이브에 쓰면 r17로 검출만 함).
 - WAL: insert lock 하나, flush 시 버퍼 복사, 메모리 버퍼 상한 없음.

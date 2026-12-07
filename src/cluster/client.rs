@@ -176,6 +176,31 @@ impl WitnessClient {
         }
     }
 
+    /// Gives the writer lease of `name` at `epoch` up at a clean
+    /// shutdown: the WAL ends at `flushed`, and commits waited for the
+    /// standbys `sync` at the end.
+    pub fn resign(
+        &mut self,
+        name: &str,
+        epoch: u64,
+        sync: &[String],
+        flushed: Lsn,
+    ) -> Result<(), ClientError> {
+        let request = Msg::Resign {
+            name: name.to_owned(),
+            epoch,
+            sync: sync.to_vec(),
+            flushed,
+        };
+        match self.call(&request)? {
+            (_, Msg::Leader { .. }) => Ok(()),
+            (_, other) => {
+                self.stream = None;
+                Err(ClientError::Unexpected(other.tag_char()))
+            }
+        }
+    }
+
     /// A standby's heartbeat with its flushed WAL position.
     pub fn heartbeat(&mut self, name: &str, flushed: Lsn) -> Result<Heartbeat, ClientError> {
         let request = Msg::Beat {

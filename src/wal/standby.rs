@@ -407,10 +407,16 @@ impl Standby {
     /// recovery: new timeline, history file, checkpoint. A crash after the
     /// control file write still ends promoted.
     ///
+    /// With `epoch` (a promotion ordered by the witness, DESIGN r25) the
+    /// same control file write records the epoch this node leads from
+    /// now on: a crash before it leaves a standby the witness orders to
+    /// promote again, a crash after it a writer that asks for the lease
+    /// of its epoch.
+    ///
     /// The WAL receiver must have been stopped. Returns the replay
     /// position. Fails, leaving the cluster a standby, when the data
     /// files are not consistent yet.
-    pub fn promote(mut self) -> Result<Lsn> {
+    pub fn promote(mut self, epoch: Option<u64>) -> Result<Lsn> {
         self.shared.finish.store(true, Ordering::SeqCst);
         self.join()?;
         let replayed = self.replayed();
@@ -429,6 +435,9 @@ impl Standby {
             // Not a newer timeline that some other node made meanwhile.
             timeline: Some(data.timeline),
         });
+        if let Some(e) = epoch {
+            data.epoch = e;
+        }
         cf.write(&data);
         Ok(replayed)
     }
@@ -732,11 +741,12 @@ mod tests {
         ship(&p, &s);
         // Not waiting for replay: promotion replays the rest itself.
         let end = p.wal().flushed_lsn();
-        assert_eq!(s.promote().unwrap(), end);
+        assert_eq!(s.promote(Some(7)).unwrap(), end);
 
         let fence = || -> Arc<dyn FenceSource> { Arc::new(FixedFence(FENCE)) };
         assert!(!Standby::requested(sm.clone(), fence()).unwrap());
         let data = ControlFile::open(sm.clone(), fence()).unwrap().1;
+        assert_eq!(data.epoch, 7, "the epoch of an ordered promotion");
         assert_eq!(
             data.recovery,
             Some(RecoveryRequest {
@@ -789,7 +799,7 @@ mod tests {
         ship(&p, &a);
         let switch = p.wal().flushed_lsn();
         assert!(switch.0 / SEG > b_end.0 / SEG);
-        assert_eq!(a.promote().unwrap(), switch);
+        assert_eq!(a.promote(None).unwrap(), switch);
         // The old primary goes on for a while, and `c` gets that.
         insert(&p, 550, 20);
         ship(&p, &c);
@@ -893,7 +903,7 @@ mod tests {
         b.stop().unwrap();
         let b = standby(&bm);
         assert_eq!(b.wal().insert_lsn(), end);
-        assert_eq!(b.promote().unwrap(), end);
+        assert_eq!(b.promote(None).unwrap(), end);
         let e = engine(&bm).unwrap();
         assert_eq!(e.recovery_info().unwrap().timeline, 3);
         assert_eq!(count(&e), 700);

@@ -102,6 +102,15 @@ pub enum Msg {
     /// Witness → standby, in answer to a heartbeat: promote yourself;
     /// you lead `epoch` and hold its lease for `time_ms`.
     Promote { epoch: u64, time_ms: u64 },
+    /// Writer → witness, at a clean shutdown: the lease of `epoch` is
+    /// given up now. The WAL ends at `flushed`, and `sync` names the
+    /// standbys commits waited for at the end. Answered with `Leader`.
+    Resign {
+        name: String,
+        epoch: u64,
+        sync: Vec<String>,
+        flushed: Lsn,
+    },
 }
 
 impl Msg {
@@ -121,6 +130,7 @@ impl Msg {
             Msg::Leader { .. } => b'N',
             Msg::Beat { .. } => b'B',
             Msg::Promote { .. } => b'P',
+            Msg::Resign { .. } => b'G',
         }
     }
 
@@ -166,11 +176,17 @@ impl Msg {
             Msg::Error { message } => p.extend_from_slice(message.as_bytes()),
             Msg::Renew { name, epoch, sync } => {
                 p.extend_from_slice(&epoch.to_be_bytes());
-                put_str(&mut p, name);
-                p.extend_from_slice(&(sync.len().min(usize::from(u16::MAX)) as u16).to_be_bytes());
-                for s in sync.iter().take(usize::from(u16::MAX)) {
-                    put_str(&mut p, s);
-                }
+                put_names(&mut p, name, sync);
+            }
+            Msg::Resign {
+                name,
+                epoch,
+                sync,
+                flushed,
+            } => {
+                p.extend_from_slice(&epoch.to_be_bytes());
+                p.extend_from_slice(&flushed.0.to_be_bytes());
+                put_names(&mut p, name, sync);
             }
             Msg::Lease { epoch, time_ms } | Msg::Promote { epoch, time_ms } => {
                 p.extend_from_slice(&epoch.to_be_bytes());
@@ -225,13 +241,19 @@ impl Msg {
             },
             b'R' => {
                 let epoch = c.u64()?;
-                let name = c.short_str()?;
-                let n = c.u16()?;
-                let mut sync = Vec::new();
-                for _ in 0..n {
-                    sync.push(c.short_str()?);
-                }
+                let (name, sync) = c.names()?;
                 Msg::Renew { name, epoch, sync }
+            }
+            b'G' => {
+                let epoch = c.u64()?;
+                let flushed = Lsn(c.u64()?);
+                let (name, sync) = c.names()?;
+                Msg::Resign {
+                    name,
+                    epoch,
+                    sync,
+                    flushed,
+                }
             }
             b'L' => Msg::Lease {
                 epoch: c.u64()?,
@@ -269,6 +291,15 @@ fn put_str(p: &mut Vec<u8>, s: &str) {
     p.extend_from_slice(&s.as_bytes()[..n]);
 }
 
+/// Appends a node's name and a list of names.
+fn put_names(p: &mut Vec<u8>, name: &str, list: &[String]) {
+    put_str(p, name);
+    p.extend_from_slice(&(list.len().min(usize::from(u16::MAX)) as u16).to_be_bytes());
+    for s in list.iter().take(usize::from(u16::MAX)) {
+        put_str(p, s);
+    }
+}
+
 struct Cursor<'a>(&'a [u8]);
 
 impl Cursor<'_> {
@@ -295,6 +326,17 @@ impl Cursor<'_> {
     fn short_str(&mut self) -> Result<String> {
         let n = usize::from(self.u16()?);
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| ProtoError::Malformed("bad UTF-8"))
+    }
+
+    /// What [`put_names`] wrote.
+    fn names(&mut self) -> Result<(String, Vec<String>)> {
+        let name = self.short_str()?;
+        let n = self.u16()?;
+        let mut list = Vec::new();
+        for _ in 0..n {
+            list.push(self.short_str()?);
+        }
+        Ok((name, list))
     }
 
     fn u32(&mut self) -> Result<u32> {
@@ -387,6 +429,12 @@ mod tests {
                 name: String::new(),
                 epoch: 0,
                 sync: Vec::new(),
+            },
+            Msg::Resign {
+                name: "node1".into(),
+                epoch: 3,
+                sync: vec!["node2".into()],
+                flushed: Lsn(0x1_0000_0028),
             },
             Msg::Lease {
                 epoch: 3,

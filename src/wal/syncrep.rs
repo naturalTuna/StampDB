@@ -84,6 +84,13 @@ struct State {
     released: bool,
     /// Set by the server when it starts to stop.
     stop: Option<&'static AtomicBool>,
+    /// Counts the changes of `standbys`.
+    generation: u64,
+    /// The generation the witness has been told about.
+    acked: u64,
+    /// Whether a degraded commit waits for the witness to know that no
+    /// standby is synchronous (ha mode, DESIGN r25).
+    gate: bool,
 }
 
 /// The synchronous replication state of a [`super::Wal`]: async until
@@ -104,6 +111,9 @@ impl Default for SyncRep {
                 confirmed: Lsn(0),
                 released: false,
                 stop: None,
+                generation: 0,
+                acked: 0,
+                gate: false,
             }),
             cv: Condvar::new(),
         }
@@ -131,6 +141,30 @@ impl SyncRep {
         self.cv.notify_all();
     }
 
+    /// From now on a commit that finds no synchronous standby is let go
+    /// only after the witness has been told so ([`SyncRep::sync_acked`]):
+    /// otherwise the witness could promote a standby it still believes
+    /// synchronous, without that commit (DESIGN r25).
+    pub fn require_ack(&self) {
+        self.state.lock().gate = true;
+    }
+
+    /// The current set of synchronous standbys with its generation, to
+    /// report to the witness.
+    pub fn sync_report(&self) -> (u64, Vec<String>) {
+        let st = self.state.lock();
+        (st.generation, names(&st))
+    }
+
+    /// The witness has acknowledged the set of `generation`.
+    pub fn sync_acked(&self, generation: u64) {
+        let mut st = self.state.lock();
+        if generation > st.acked {
+            st.acked = generation;
+            self.cv.notify_all();
+        }
+    }
+
     pub fn mode(&self) -> SyncMode {
         self.state.lock().mode
     }
@@ -145,14 +179,7 @@ impl SyncRep {
     /// (none in async mode): what the writer reports to the witness as
     /// its synchronous standbys (DESIGN r25).
     pub fn sync_standbys(&self) -> Vec<String> {
-        let st = self.state.lock();
-        if st.mode == SyncMode::Async {
-            return Vec::new();
-        }
-        let mut names: Vec<String> = st.standbys.values().cloned().collect();
-        names.sort();
-        names.dedup();
-        names
+        names(&self.state.lock())
     }
 
     /// Standby `id` has caught up, having flushed up to `flushed`: from
@@ -161,6 +188,9 @@ impl SyncRep {
         let mut st = self.state.lock();
         let first = st.standbys.is_empty();
         let new = st.standbys.insert(id, name.to_owned()).is_none();
+        if new {
+            st.generation += 1;
+        }
         st.confirmed = st.confirmed.max(flushed);
         if new && first && st.mode != SyncMode::Async {
             log(
@@ -195,6 +225,7 @@ impl SyncRep {
         let Some(name) = st.standbys.remove(&id) else {
             return;
         };
+        st.generation += 1;
         if st.standbys.is_empty() {
             match st.mode {
                 SyncMode::Async => {}
@@ -244,30 +275,49 @@ impl SyncRep {
                 SyncMode::Async => return SyncWait::NotNeeded,
                 SyncMode::Sync => {
                     if st.standbys.is_empty() {
-                        return SyncWait::Degraded;
+                        if !st.gate || st.acked == st.generation {
+                            return SyncWait::Degraded;
+                        }
+                        // Until the witness knows that no standby is
+                        // synchronous; without the witness the lease
+                        // runs out first.
+                    } else {
+                        let left = st.timeout.saturating_sub(start.elapsed());
+                        if left.is_zero() {
+                            // Connected but not flushing: stop waiting
+                            // for every standby until it has caught up
+                            // again.
+                            st.standbys.clear();
+                            st.generation += 1;
+                            log(
+                                "LOG",
+                                None,
+                                &format!(
+                                    "no standby flushed up to {lsn} within sync_timeout; replication is degraded to async until a standby catches up"
+                                ),
+                            );
+                            self.cv.notify_all();
+                            continue;
+                        }
+                        slice = slice.min(left);
                     }
-                    let left = st.timeout.saturating_sub(start.elapsed());
-                    if left.is_zero() {
-                        // Connected but not flushing: stop waiting for
-                        // every standby until it has caught up again.
-                        st.standbys.clear();
-                        log(
-                            "LOG",
-                            None,
-                            &format!(
-                                "no standby flushed up to {lsn} within sync_timeout; replication is degraded to async until a standby catches up"
-                            ),
-                        );
-                        self.cv.notify_all();
-                        return SyncWait::Degraded;
-                    }
-                    slice = slice.min(left);
                 }
                 SyncMode::SyncStrict => {}
             }
             self.cv.wait_for(&mut st, slice);
         }
     }
+}
+
+/// The names of the standbys commits wait for, sorted.
+fn names(st: &State) -> Vec<String> {
+    if st.mode == SyncMode::Async {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = st.standbys.values().cloned().collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(test)]
@@ -381,5 +431,47 @@ mod tests {
         assert!(!w.is_finished());
         STOP.store(true, Ordering::SeqCst);
         assert_eq!(w.join().unwrap(), SyncWait::Released);
+    }
+
+    #[test]
+    fn with_a_witness_a_degraded_commit_waits_for_its_acknowledgement() {
+        let r = rep(SyncMode::Sync, Duration::from_millis(100));
+        r.require_ack();
+        // Nothing has changed since the start: the witness knows that
+        // there is no synchronous standby.
+        assert_eq!(r.sync_report(), (0, Vec::new()));
+        assert_eq!(r.wait(Lsn(10)), SyncWait::Degraded);
+
+        r.join(1, "s1", Lsn(10));
+        let (joined, names) = r.sync_report();
+        assert_eq!(names, vec!["s1".to_owned()]);
+        r.sync_acked(joined);
+
+        // The standby goes away: the commit stays until the witness has
+        // the empty set, not the one before it.
+        let w = waiter(&r, 20);
+        r.leave(1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!w.is_finished());
+        r.sync_acked(joined);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!w.is_finished());
+        let (left, names) = r.sync_report();
+        assert!(left > joined && names.is_empty());
+        r.sync_acked(left);
+        assert_eq!(w.join().unwrap(), SyncWait::Degraded);
+
+        // The same after sync_timeout dropped a standby that is silent.
+        r.join(2, "s2", Lsn(20));
+        let w = waiter(&r, 30);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!w.is_finished(), "timed out, but not acknowledged");
+        let (dropped, names) = r.sync_report();
+        assert!(names.is_empty());
+        // A standby that catches up meanwhile confirms the commit.
+        r.join(3, "s3", Lsn(30));
+        assert_eq!(w.join().unwrap(), SyncWait::Confirmed);
+        r.sync_acked(dropped);
+        assert!(r.sync_report().0 > dropped);
     }
 }

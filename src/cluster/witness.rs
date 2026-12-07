@@ -315,6 +315,9 @@ pub struct Core {
     standbys: HashMap<u64, Seen>,
     /// Whether "not promoting" was logged since the last grant.
     warned: bool,
+    /// The leader gave its lease up at a clean shutdown, with its WAL
+    /// ending here: only a standby that has all of it is promoted.
+    resigned: Option<Lsn>,
 }
 
 impl Core {
@@ -336,6 +339,7 @@ impl Core {
             sync: Vec::new(),
             standbys: HashMap::new(),
             warned: false,
+            resigned: None,
         })
     }
 
@@ -356,9 +360,10 @@ impl Core {
 
     /// Whether the leader's lease has run out here, margin included.
     fn leader_expired(&self, now: Instant) -> bool {
-        self.granted.is_some_and(|t| {
-            now.saturating_duration_since(t) >= self.lease_time + self.lease_margin
-        })
+        self.resigned.is_some()
+            || self.granted.is_some_and(|t| {
+                now.saturating_duration_since(t) >= self.lease_time + self.lease_margin
+            })
     }
 
     fn eligible(&self, name: &str) -> bool {
@@ -410,10 +415,32 @@ impl Core {
         self.granted = Some(now);
         self.sync = sync.to_vec();
         self.warned = false;
+        self.resigned = None;
         Ok(Msg::Lease {
             epoch: self.state.epoch,
             time_ms: self.time_ms(),
         })
+    }
+
+    /// The leader gives its lease up at a clean shutdown: it writes
+    /// nothing any more, so there is no lease time and margin to wait
+    /// for. Its WAL ends at `flushed`, and `sync` are the standbys
+    /// commits waited for at the end; the one of them that has flushed
+    /// all of that WAL is promoted at its next heartbeat. Nothing is
+    /// written to the state file: the leader stays the leader until
+    /// then, and gets its lease back if it starts again first.
+    pub fn resign(&mut self, name: &str, epoch: u64, sync: &[String], flushed: Lsn) -> Msg {
+        if name == self.state.leader && epoch == self.state.epoch {
+            self.sync = sync.to_vec();
+            self.resigned = Some(flushed);
+            self.warned = false;
+            log(
+                "LOG",
+                None,
+                &format!("leader {name} of epoch {epoch} shut down, its WAL ends at {flushed}"),
+            );
+        }
+        self.leader_msg()
     }
 
     /// A standby's heartbeat on connection `conn`. Once the leader's
@@ -471,6 +498,23 @@ impl Core {
             }
             return Ok(self.leader_msg());
         }
+        if let Some(end) = self.resigned.filter(|&end| flushed < end) {
+            // Promoting it would lose the end of the old leader's WAL,
+            // and the old leader could not follow it.
+            if !self.warned {
+                self.warned = true;
+                log(
+                    "WARNING",
+                    None,
+                    &format!(
+                        "leader {} shut down with its WAL ending at {end}, but standby {name} \
+                         has flushed only up to {flushed}: not promoting it",
+                        self.state.leader
+                    ),
+                );
+            }
+            return Ok(self.leader_msg());
+        }
         let ahead = self.standbys.iter().any(|(&c, s)| {
             c != conn
                 && s.name != name
@@ -500,6 +544,7 @@ impl Core {
         self.granted = Some(now);
         self.sync.clear();
         self.warned = false;
+        self.resigned = None;
         self.standbys.remove(&conn);
         Ok(Msg::Promote {
             epoch: self.state.epoch,
@@ -753,6 +798,12 @@ fn serve(shared: &Shared, id: u64, mut stream: TcpStream) -> std::result::Result
             match &request {
                 Msg::Renew { name, epoch, sync } => core.renew(name, *epoch, sync, now),
                 Msg::Beat { name, flushed } => core.beat(id, name, *flushed, now),
+                Msg::Resign {
+                    name,
+                    epoch,
+                    sync,
+                    flushed,
+                } => Ok(core.resign(name, *epoch, sync, *flushed)),
                 other => return Err(ProtoError::Unexpected(other.tag_char())),
             }
         };
@@ -1117,6 +1168,33 @@ mod tests {
         );
         assert_eq!(w.beat(3, "b", Lsn(9), t0 + secs(30)).unwrap(), promote(2));
         assert_eq!(w.state().epoch, 2);
+    }
+
+    #[test]
+    fn a_resigned_leader_is_replaced_at_once_by_a_standby_with_all_its_wal() {
+        let t = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let mut w = Core::open(t.path(), &cfg(), t0).unwrap();
+        assert_eq!(w.renew("a", 0, &names(&["b", "c"]), t0).unwrap(), lease(1));
+        // Not the leader, or not its epoch: nothing changes.
+        assert_eq!(w.resign("b", 1, &[], Lsn(0)), leader(1, "a"));
+        assert_eq!(w.resign("a", 2, &[], Lsn(0)), leader(1, "a"));
+        assert_eq!(w.beat(1, "b", Lsn(90), t0).unwrap(), leader(1, "a"));
+
+        // The leader shuts down with its WAL ending at 100, naming only
+        // b: no waiting for the lease, but b is 10 bytes short and c is
+        // not synchronous any more.
+        assert_eq!(w.resign("a", 1, &names(&["b"]), Lsn(100)), leader(1, "a"));
+        assert_eq!(w.beat(1, "b", Lsn(90), t0).unwrap(), leader(1, "a"));
+        assert_eq!(w.beat(2, "c", Lsn(100), t0).unwrap(), leader(1, "a"));
+        assert_eq!(w.beat(1, "b", Lsn(100), t0).unwrap(), promote(2));
+        assert_eq!(w.renew("a", 1, &[], t0).unwrap(), leader(2, "b"));
+
+        // A leader that starts again before anyone took over leads on.
+        assert_eq!(w.renew("b", 2, &names(&["a"]), t0).unwrap(), lease(2));
+        assert_eq!(w.resign("b", 2, &names(&["a"]), Lsn(200)), leader(2, "b"));
+        assert_eq!(w.renew("b", 2, &names(&["a"]), t0).unwrap(), lease(2));
+        assert_eq!(w.beat(3, "a", Lsn(200), t0).unwrap(), leader(2, "b"));
     }
 
     #[test]

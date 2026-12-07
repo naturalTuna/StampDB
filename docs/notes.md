@@ -94,6 +94,37 @@ written there yet.
 - restore, initdb and make-standby do not ask the witness (they run on a
   cluster no server has open) and keep the control file's epoch.
 
+### Failover details (step 18, unit 4) — proposals for DESIGN
+
+Chosen while implementing r25; none contradicts it, but they are not
+written there yet.
+
+- A standby heartbeats every second (a constant, not a setting), and
+  only once it has reached its consistent point: a standby that could
+  not be promoted is not a candidate.
+- The promoted standby starts renewing the lease that came with the
+  Promote answer before it finishes replay, and records the new epoch in
+  the same control file write that ends standby mode. A crash before
+  that write leaves a standby that the witness orders to promote again;
+  a crash after it leaves a writer that asks for the lease of its epoch.
+- Resign (planned switchover): sent after the shutdown checkpoint and
+  after the senders have delivered the rest of the WAL. It carries the
+  end of the WAL, and the witness promotes only a synchronous standby
+  whose heartbeat reports a flush position at or past it. Reason: at a
+  shutdown, waiting commits are released without the standby's flush
+  (r24), and a standby without the end of the WAL could not be followed
+  by the old primary either. The sync list of the resign is the set at
+  the moment the renewals stop, before the senders disconnect.
+- The witness does not write the state file at a resign: the leader
+  stays on record until a standby is promoted, so a leader that is
+  started again first gets its lease back.
+- Degrading under a witness: the commit is released when a renewal that
+  reported the empty sync set has been answered. A standby that joins
+  the sync set is reported the same way but nothing waits for that
+  (until the witness knows, it would only not be promoted).
+- `tidemark promote` reads witness_address from tidemark.conf only; a
+  server that got it with -c ignores the promote file instead.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

@@ -2,7 +2,9 @@
 //! witness_address gets the writer lease from `tidemark witness` before
 //! it writes, records the epoch in its control file, keeps the lease
 //! renewed, refuses to start when another node leads, and aborts at its
-//! next write once the lease has run out.
+//! next write once the lease has run out. With a synchronous standby, the
+//! witness promotes it after the primary is killed and, without waiting
+//! for the lease, after the primary shuts down cleanly.
 //!
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
@@ -110,6 +112,12 @@ impl Proc {
         unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
         let status = self.child.wait().unwrap();
         assert!(status.success(), "{status}: {}", self.log_text());
+    }
+
+    /// SIGKILL: the process gets no chance to write anything.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
     }
 
     /// Waits for the process to end by itself.
@@ -335,5 +343,184 @@ fn a_primary_writes_only_under_the_witness_lease() {
     c.try_query("INSERT INTO t VALUES (-2)").unwrap();
     drop(c);
     primary.stop();
+    witness.stop();
+}
+
+fn tidemark(args: &[&str]) -> (bool, String) {
+    let o = Command::new(BIN).args(args).output().unwrap();
+    (
+        o.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        ),
+    )
+}
+
+#[test]
+fn the_witness_promotes_the_synchronous_standby() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = |n: &str| t.path().join(n);
+    let (wdir, a, b, bk) = (dir("witness"), dir("a"), dir("b"), dir("bk"));
+    std::fs::create_dir_all(&wdir).unwrap();
+    let secret = wdir.join("secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(tidemark(&["initdb", "-D", p(&a)]).0);
+
+    let wport = free_port();
+    let (aport, arepl, bport, brepl) = (free_port(), free_port(), free_port(), free_port());
+    let witness_opts = vec![
+        "secret_file=secret".to_owned(),
+        "lease_time=2s".to_owned(),
+        "lease_margin=200ms".to_owned(),
+    ];
+    // Both nodes carry the settings of both roles.
+    let opts = |name: &str, repl: u16, peer: u16| {
+        vec![
+            format!("witness_address=127.0.0.1:{wport}"),
+            format!("cluster_name={name}"),
+            format!("replication_secret_file={}", p(&secret)),
+            "max_wal_senders=2".to_owned(),
+            format!("replication_port={repl}"),
+            format!("primary_address=127.0.0.1:{peer}"),
+            "wal_retrieve_retry_interval=100ms".to_owned(),
+            format!("backup_directory={}", p(&bk)),
+        ]
+    };
+    let (aopts, bopts) = (opts("a", arepl, brepl), opts("b", brepl, arepl));
+    const READY: &str = "ready to accept connections";
+    let count = |c: &mut Client| c.one("SELECT count(*) FROM t");
+    let insert = |c: &mut Client, ids: std::ops::Range<i32>| {
+        for i in ids {
+            c.try_query(&format!("INSERT INTO t VALUES ({i})")).unwrap();
+        }
+    };
+
+    // a leads epoch 1, with b as its synchronous standby.
+    let mut witness = Proc::spawn("witness", &wdir, wport, &witness_opts);
+    let mut na = Proc::spawn("server", &a, aport, &aopts);
+    let mut c = Client::connect(aport);
+    c.try_query("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    insert(&mut c, 0..10);
+    c.try_query("SELECT label FROM tidemark_base_backup('b1')")
+        .unwrap();
+    let (ok, out) = tidemark(&["restore", "-B", p(&bk.join("b1")), "-D", p(&b), "--standby"]);
+    assert!(ok, "{out}");
+    let mut nb = Proc::spawn("server", &b, bport, &bopts);
+    nb.wait_log("consistent recovery state reached", 1);
+    na.wait_log("standby \"b\" has caught up", 1);
+
+    // The witness decides promotions: a manual one is refused by the
+    // command when the setting is in the file, and ignored by the server.
+    let conf = b.join("tidemark.conf");
+    let plain = std::fs::read_to_string(&conf).unwrap();
+    std::fs::write(
+        &conf,
+        format!(
+            "{plain}witness_address = '127.0.0.1:{wport}'\ncluster_name = 'b'\n\
+             replication_secret_file = '{}'\n",
+            p(&secret)
+        ),
+    )
+    .unwrap();
+    let (ok, out) = tidemark(&["promote", "-D", p(&b)]);
+    assert!(
+        !ok && out.contains("the witness decides promotions"),
+        "{out}"
+    );
+    std::fs::write(&conf, plain).unwrap();
+    std::fs::write(b.join("promote"), b"").unwrap();
+    nb.wait_log("promote request ignored", 1);
+    assert_eq!(epoch(&b), 1, "the epoch of the backup's source");
+
+    // The primary is killed: every commit it confirmed is on b, which
+    // the witness promotes once the lease and its margin have passed.
+    insert(&mut c, 10..40);
+    // The renewal that names b as synchronous has long gone out.
+    std::thread::sleep(Duration::from_millis(300));
+    drop(c);
+    let killed = Instant::now();
+    na.kill();
+    nb.wait_log("the witness orders this standby to lead epoch 2", 1);
+    assert!(
+        killed.elapsed() >= Duration::from_millis(1500),
+        "promoted {:?} after the kill, within the old lease",
+        killed.elapsed()
+    );
+    nb.wait_log(READY, 1);
+    assert_eq!(epoch(&b), 2);
+    let state = std::fs::read_to_string(wdir.join("witness.state")).unwrap();
+    assert!(state.contains("epoch 2\nleader b\n"), "{state}");
+    let mut c = Client::connect(bport);
+    assert_eq!(count(&mut c), "40");
+    // Alone, the new primary commits without a standby (degraded).
+    insert(&mut c, 40..50);
+
+    // The old primary cannot come back as a primary. It was killed, so
+    // it is made a standby from a new base backup.
+    let (ok, out) = tidemark(
+        &[
+            &["server", "-D", p(&a), "-c", &format!("port={aport}")][..],
+            &aopts
+                .iter()
+                .flat_map(|o| ["-c", o.as_str()])
+                .collect::<Vec<_>>(),
+        ]
+        .concat(),
+    );
+    assert!(
+        !ok && out.contains("the witness says \"b\" leads epoch 2"),
+        "{out}"
+    );
+    c.try_query("SELECT label FROM tidemark_base_backup('b2')")
+        .unwrap();
+    std::fs::remove_dir_all(&a).unwrap();
+    let (ok, out) = tidemark(&["restore", "-B", p(&bk.join("b2")), "-D", p(&a), "--standby"]);
+    assert!(ok, "{out}");
+    let mut na = Proc::spawn("server", &a, aport, &aopts);
+    nb.wait_log("standby \"a\" has caught up", 1);
+    insert(&mut c, 50..60);
+    std::thread::sleep(Duration::from_millis(300));
+
+    // A planned switchover: the primary shuts down cleanly and gives its
+    // lease up, and the witness promotes the standby that has all of its
+    // WAL, without waiting for the lease.
+    drop(c);
+    nb.stop();
+    let log = std::fs::read_to_string(b.with_extension("log")).unwrap();
+    assert!(
+        log.contains("gave the writer lease up at the witness"),
+        "{log}"
+    );
+    witness.wait_log("leader b of epoch 2 shut down", 1);
+    na.wait_log("the witness orders this standby to lead epoch 3", 1);
+    na.wait_log(READY, 2);
+    assert_eq!(epoch(&a), 3);
+    let mut c = Client::connect(aport);
+    assert_eq!(count(&mut c), "60");
+
+    // The old primary, shut down cleanly, follows as a standby.
+    let (ok, out) = tidemark(&["make-standby", "-D", p(&b)]);
+    assert!(ok, "{out}");
+    let nb = Proc::spawn("server", &b, bport, &bopts);
+    na.wait_log("standby \"b\" has caught up", 2);
+    insert(&mut c, 60..70);
+
+    // The standby goes away: the commit is let go once the witness
+    // knows that nobody is synchronous any more.
+    nb.stop();
+    let start = Instant::now();
+    insert(&mut c, 70..71);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    na.wait_log("replication is degraded to async", 1);
+    assert_eq!(count(&mut c), "71");
+    drop(c);
+    na.stop();
     witness.stop();
 }

@@ -33,8 +33,9 @@ use std::time::{Duration, Instant};
 use tidemark::backup::Archiver;
 use tidemark::buffer::{FlushControl, SingleModeFlush};
 use tidemark::cluster::node::{self, NodeError};
+use tidemark::cluster::node::{Heartbeats, Promotion};
 use tidemark::cluster::witness::{self, Witness, WitnessConfig};
-use tidemark::cluster::{FencedBackend, LeaseFlush, LeaseKeeper, WitnessClient};
+use tidemark::cluster::{FencedBackend, Lease, LeaseFlush, LeaseKeeper, WitnessClient};
 use tidemark::lock::WaitPolicy;
 use tidemark::replication::auth::read_secret_file;
 use tidemark::replication::receiver::{ReceiverConfig, WalReceiver};
@@ -329,6 +330,14 @@ fn install_signal_handlers() {
 /// file, and waits until the control file shows the finished promotion.
 fn promote(dir: &Path) -> Result<(), String> {
     const WAIT: Duration = Duration::from_secs(60);
+    if load_config(dir, &[])?.witness_address.is_some() {
+        return Err(format!(
+            "cannot promote: witness_address is set in {}, so the witness decides promotions \
+             (for a planned switchover stop the primary: the witness then promotes its \
+             synchronous standby)",
+            dir.join(CONFIG_FILE).display()
+        ));
+    }
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
     let control =
         || ControlFile::open(backend.clone(), Arc::new(FixedFence(FENCE))).map(|(_, data)| data);
@@ -409,18 +418,19 @@ fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
         // primary's new timeline, after which the standby starts again in
         // this process (DESIGN r22).
         let mut follow = None;
-        loop {
+        let held = loop {
             match standby(dir, backend.clone(), &cfg, follow)? {
                 StandbyRun::Stopped => return Ok(()),
-                StandbyRun::Promoted => break,
+                StandbyRun::Promoted(held) => break held,
                 StandbyRun::Switched(timeline) => follow = Some(timeline),
             }
-        }
+        };
+        // A promoted standby continues as a primary: its control file
+        // now asks for a recovery to the end of the WAL, which the normal
+        // start runs (DESIGN r22).
+        return primary(dir, backend, cfg, held);
     }
-    // A promoted standby continues here: its control file now asks for a
-    // recovery to the end of the WAL, which the normal start runs (DESIGN
-    // r22).
-    primary(dir, backend, cfg)
+    primary(dir, backend, cfg, None)
 }
 
 fn remove_promote_file(dir: &Path) -> Result<(), String> {
@@ -436,6 +446,8 @@ fn remove_promote_file(dir: &Path) -> Result<(), String> {
 enum StandbyEnd {
     Stop,
     Promote,
+    /// The witness ordered this standby to promote itself (DESIGN r25).
+    Elected(Promotion),
     /// The primary is on this newer timeline (with its history file).
     Switch(u32, String),
     Failed(String),
@@ -445,8 +457,9 @@ enum StandbyEnd {
 enum StandbyRun {
     /// Shut down.
     Stopped,
-    /// Standby mode has ended: start as a primary.
-    Promoted,
+    /// Standby mode has ended: start as a primary, under the lease that
+    /// came with the witness's order if that is what promoted it.
+    Promoted(Option<Held>),
     /// The primary's new timeline's history is in place: start as a
     /// standby again, which follows it.
     Switched(u32),
@@ -460,22 +473,17 @@ struct Writer {
     keeper: Option<LeaseKeeper>,
 }
 
-/// The storage and fencing token of a primary. Without witness_address
-/// that is the plain directory and a fixed token. With it (ha mode,
-/// DESIGN r25) the node first gets the writer lease from the witness,
-/// which may take until the witness is up, and from then on every write
-/// is checked against that lease. `None` if a signal ended the wait.
-fn writer(
-    dir: &Path,
-    backend: Arc<LocalDirBackend>,
-    cfg: &Config,
-) -> Result<Option<Writer>, String> {
+/// A writer lease that is being renewed.
+struct Held {
+    lease: Arc<Lease>,
+    keeper: LeaseKeeper,
+}
+
+/// This node's connection to the witness and its name there, in ha mode
+/// (witness_address set, DESIGN r25).
+fn witness_client(dir: &Path, cfg: &Config) -> Result<Option<(WitnessClient, String)>, String> {
     let Some(addr) = &cfg.witness_address else {
-        return Ok(Some(Writer {
-            backend,
-            flush: Arc::new(SingleModeFlush::new(FENCE)),
-            keeper: None,
-        }));
+        return Ok(None);
     };
     // Config::validate has checked both.
     let name = cfg
@@ -489,44 +497,89 @@ fn writer(
     let path = dir.join(file);
     let secret = read_secret_file(&path)
         .map_err(|e| format!("replication secret {}: {e}", path.display()))?;
-    let (_, data) = ControlFile::open(backend.clone(), Arc::new(FixedFence(FENCE)))
-        .map_err(|e| e.to_string())?;
-    install_signal_handlers();
-    log(
-        "LOG",
-        None,
-        &format!("asking the witness at {addr} for the writer lease as \"{name}\""),
-    );
-    let mut client = WitnessClient::new(addr, secret, Duration::from_secs(5));
-    let (lease, time) = match node::acquire(&mut client, &name, data.epoch, &STOP) {
-        Ok(granted) => granted,
-        Err(NodeError::Stopped) => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    let epoch = lease.epoch();
-    // Renewed from here on: recovery may take longer than one lease.
+    Ok(Some((
+        WitnessClient::new(addr, secret, Duration::from_secs(5)),
+        name,
+    )))
+}
+
+/// Starts renewing `lease`. A lease lost to another leader ends the
+/// process at once.
+fn hold(
+    client: WitnessClient,
+    name: String,
+    lease: Arc<Lease>,
+    time: Duration,
+) -> Result<Held, String> {
     let keeper = LeaseKeeper::start(client, name, lease.clone(), time, |reason| {
         log("FATAL", None, &format!("lost the writer lease: {reason}"));
         std::process::abort();
     })
     .map_err(|e| format!("lease keeper thread: {e}"))?;
+    Ok(Held { lease, keeper })
+}
+
+/// The storage and fencing token of a primary. Without witness_address
+/// that is the plain directory and a fixed token. With it (ha mode,
+/// DESIGN r25) every write is checked against the writer lease: the one
+/// a promotion ordered by the witness came with (`held`), or else one
+/// the node gets from the witness first, which may take until the
+/// witness is up. `None` if a signal ended that wait.
+fn writer(
+    dir: &Path,
+    backend: Arc<LocalDirBackend>,
+    cfg: &Config,
+    held: Option<Held>,
+) -> Result<Option<Writer>, String> {
+    let Some((mut client, name)) = witness_client(dir, cfg)? else {
+        return Ok(Some(Writer {
+            backend,
+            flush: Arc::new(SingleModeFlush::new(FENCE)),
+            keeper: None,
+        }));
+    };
+    let (_, data) = ControlFile::open(backend.clone(), Arc::new(FixedFence(FENCE)))
+        .map_err(|e| e.to_string())?;
+    let Held { lease, keeper } = match held {
+        Some(h) => h,
+        None => {
+            install_signal_handlers();
+            log(
+                "LOG",
+                None,
+                &format!(
+                    "asking the witness at {} for the writer lease as \"{name}\"",
+                    cfg.witness_address.as_deref().unwrap_or_default()
+                ),
+            );
+            let (lease, time) = match node::acquire(&mut client, &name, data.epoch, &STOP) {
+                Ok(granted) => granted,
+                Err(NodeError::Stopped) => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
+            log(
+                "LOG",
+                None,
+                &format!(
+                    "writer lease of epoch {} granted (lease time {} ms)",
+                    lease.epoch(),
+                    time.as_millis()
+                ),
+            );
+            // Renewed from here on: recovery may take longer than one
+            // lease.
+            hold(client, name, lease, time)?
+        }
+    };
     let fenced: Arc<dyn StorageBackend> = Arc::new(FencedBackend::new(backend, lease.clone()));
-    if epoch != data.epoch {
+    if lease.epoch() != data.epoch {
         // The first write under the lease: the epoch this node now leads.
         let fence: Arc<dyn FenceSource> = lease.clone();
         let (mut cf, mut data) =
             ControlFile::open(fenced.clone(), fence).map_err(|e| e.to_string())?;
-        data.epoch = epoch;
+        data.epoch = lease.epoch();
         cf.write(&data);
     }
-    log(
-        "LOG",
-        None,
-        &format!(
-            "writer lease of epoch {epoch} granted (lease time {} ms)",
-            time.as_millis()
-        ),
-    );
     Ok(Some(Writer {
         backend: fenced,
         flush: Arc::new(LeaseFlush(lease)),
@@ -534,12 +587,17 @@ fn writer(
     }))
 }
 
-fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(), String> {
+fn primary(
+    dir: &Path,
+    backend: Arc<LocalDirBackend>,
+    cfg: Config,
+    held: Option<Held>,
+) -> Result<(), String> {
     let Some(Writer {
         backend,
         flush,
         keeper,
-    }) = writer(dir, backend, &cfg)?
+    }) = writer(dir, backend, &cfg, held)?
     else {
         log("LOG", None, "stopped before the writer lease was granted");
         return Ok(());
@@ -615,6 +673,11 @@ fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
         // asks (DESIGN r24); a shutdown releases them.
         let sync = engine.wal().sync_rep();
         sync.release_on(&STOP);
+        if keeper.is_some() {
+            // A commit degraded to async waits until the witness knows
+            // that no standby is synchronous (DESIGN r25).
+            sync.require_ack();
+        }
         sync.configure(cfg.replication_mode, cfg.sync_timeout);
         log(
             "LOG",
@@ -625,8 +688,7 @@ fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
     if let Some(k) = &keeper {
         // Each renewal names the standbys commits wait for: the only
         // ones the witness promotes on its own (DESIGN r25).
-        let wal = engine.wal().clone();
-        k.report_sync(Box::new(move || wal.sync_rep().sync_standbys()));
+        k.report_sync(Box::new(engine.wal().clone()));
     }
     let server = Server::bind(db, cfg).map_err(|e| e.to_string())?;
     log("LOG", None, "ready to accept connections");
@@ -643,13 +705,29 @@ fn primary(dir: &Path, backend: Arc<LocalDirBackend>, cfg: Config) -> Result<(),
     engine
         .shutdown()
         .map_err(|e| format!("shutdown checkpoint: {e}"))?;
+    // Nothing is written after the shutdown checkpoint: the lease is not
+    // renewed any more. The synchronous standbys are taken while they
+    // are still connected.
+    let farewell = keeper.and_then(LeaseKeeper::finish);
     if let Some(s) = senders {
         // After the shutdown checkpoint, so that the standbys get it.
         s.stop();
     }
-    if let Some(k) = keeper {
-        // Nothing is written after this.
-        k.stop();
+    if let Some(f) = farewell {
+        // The witness need not wait for the lease to run out: it
+        // promotes a synchronous standby that has all of the WAL (a
+        // planned switchover, DESIGN r25).
+        match f.resign(engine.wal().flushed_lsn()) {
+            Ok(()) => log("LOG", None, "gave the writer lease up at the witness"),
+            Err(e) => log(
+                "WARNING",
+                None,
+                &format!(
+                    "could not tell the witness about the shutdown: {e} \
+                     (a standby is promoted once the lease has run out)"
+                ),
+            ),
+        }
     }
     log("LOG", None, "database system is shut down");
     Ok(())
@@ -732,6 +810,11 @@ fn standby(
     .map_err(|e| format!("WAL receiver: {e}"))?;
     install_signal_handlers();
     let server = Server::bind_standby(cfg.clone()).map_err(|e| e.to_string())?;
+    // In ha mode the witness decides promotions: the standby tells it
+    // that it is alive and how much WAL it has (DESIGN r25).
+    let mut witness = witness_client(dir, cfg)?;
+    let ha = witness.is_some();
+    let mut beats: Option<Heartbeats> = None;
     let promote_file = dir.join(PROMOTE_FILE);
     // Closes the listener: a signal, a promotion, or a replay failure.
     let halt = AtomicBool::new(false);
@@ -745,7 +828,21 @@ fn standby(
                     break StandbyEnd::Stop;
                 }
                 if promote_file.exists() {
-                    break StandbyEnd::Promote;
+                    if !ha {
+                        break StandbyEnd::Promote;
+                    }
+                    // The witness would not know the new leader, and
+                    // would refuse it the lease.
+                    log(
+                        "WARNING",
+                        None,
+                        "promote request ignored: with witness_address set the witness \
+                         decides promotions (stop the primary for a planned switchover)",
+                    );
+                    let _ = std::fs::remove_file(&promote_file);
+                }
+                if let Some(p) = beats.as_ref().and_then(Heartbeats::promotion) {
+                    break StandbyEnd::Elected(p);
                 }
                 if let Some((timeline, text)) = receiver.timeline_switch() {
                     break StandbyEnd::Switch(timeline, text);
@@ -759,6 +856,17 @@ fn standby(
                         None,
                         &format!("consistent recovery state reached at {at}"),
                     );
+                    // Only a standby that could be promoted is a
+                    // candidate at the witness.
+                    if let Some((client, name)) = witness.take() {
+                        let wal = standby.wal().clone();
+                        match Heartbeats::start(client, name, node::HEARTBEAT, move || {
+                            wal.flushed_lsn()
+                        }) {
+                            Ok(b) => beats = Some(b),
+                            Err(e) => break StandbyEnd::Failed(format!("heartbeat thread: {e}")),
+                        }
+                    }
                 }
                 if let Some(e) = standby.error() {
                     break StandbyEnd::Failed(e);
@@ -775,10 +883,43 @@ fn standby(
         r.map(|()| end)
     })
     .map_err(|e| e.to_string())?;
+    if let StandbyEnd::Elected(p) = end {
+        log(
+            "LOG",
+            None,
+            &format!(
+                "the witness orders this standby to lead epoch {} (lease time {} ms)",
+                p.epoch,
+                p.time.as_millis()
+            ),
+        );
+        let client = beats
+            .take()
+            .and_then(Heartbeats::stop)
+            .ok_or("the witness heartbeat thread failed")?;
+        // The lease that came with the order, renewed from here on: the
+        // rest of the replay may take longer than one lease.
+        let lease = Arc::new(Lease::new(p.epoch));
+        lease.grant(p.epoch, p.requested, p.time);
+        let name = cfg.cluster_name.clone().unwrap_or_default();
+        let held = hold(client, name, lease, p.time)?;
+        receiver.stop();
+        let at = standby
+            .promote(Some(p.epoch))
+            .map_err(|e| format!("promotion failed: {e}"))?;
+        drop(server);
+        log(
+            "LOG",
+            None,
+            &format!("standby mode ended, WAL replayed up to {at}"),
+        );
+        return Ok(StandbyRun::Promoted(Some(held)));
+    }
+    drop(beats);
     if matches!(end, StandbyEnd::Promote) {
         log("LOG", None, "received promote request");
         receiver.stop();
-        let promoted = standby.promote();
+        let promoted = standby.promote(None);
         // Also after a failure: the request is not kept for a restart.
         remove_promote_file(dir)?;
         let at = promoted.map_err(|e| format!("promotion failed: {e}"))?;
@@ -788,7 +929,7 @@ fn standby(
             None,
             &format!("standby mode ended, WAL replayed up to {at}"),
         );
-        return Ok(StandbyRun::Promoted);
+        return Ok(StandbyRun::Promoted(None));
     }
     if let StandbyEnd::Switch(timeline, text) = end {
         receiver.stop();
