@@ -4,6 +4,9 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r25 (2026-12-07)
+  - [수정] open_questions "다중 서버 공유 스토리지 방식과 스토리지 레벨 fencing 방식"의 결정 시점을 "18단계 전"에서 "실제 다중 서버 배포 전"으로 옮긴다 (답변: 추천 A). 18단계는 한 서버의 프로세스들로 epoch + lease와 witness를 구현하고, 스토리지 레벨 fencing은 fencing 토큰을 연결 지점으로 남긴다.
+  - [추가] fencing과 자동 전환(18단계) 세부: witness가 주는 lease, 쓰기 직전 검사와 abort, lease 시간, witness 프로세스와 상태 파일, 자동 승격 규칙(동기 상태였던 대기 사본만), 자체 failpoint. ha_and_backup_design [fencing과 자동 전환 세부] 참고. (답변: 추천)
 - r24 (2026-12-07)
   - [이동] open_questions "목표 RPO/RTO" → decisions [복제 모드] (답변: 추천 A). 기본 복제 모드는 sync(평상시 RPO 0, 대기 사본 장애 시 async로 강등해 쓰기 유지), RTO 목표는 30초 안팎. lease 시간은 18단계에서 이 목표로 정한다.
   - [추가] sync / sync_strict(17단계) 세부: 커밋 대기 위치, 따라잡은 대기 사본 중 하나의 flush 응답, sync의 강등(연결 종료 또는 sync_timeout)과 자동 복귀, sync_strict의 대기와 종료 시 해제, 설정 replication_mode·sync_timeout, pg_stat_replication sync_state. (답변: 추천)
@@ -496,6 +499,25 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 자동 전환의 판단은 두 노드가 아닌 별도의 witness가 한다 (split-brain 방지).
 - 승격 시 timeline ID를 증가시켜 WAL 이력의 분기점을 기록한다 (PG timeline과 동일).
 
+[fencing과 자동 전환 세부] (r25, 18단계)
+- 켜기: 노드 설정에 witness_address가 있으면 fencing과 자동 전환이 켜진다 (ha 설치 모드). 없으면 지금까지와 같다 (고정 토큰, 검사 없음, 수동 전환만).
+- lease의 권위는 witness다: 운영 노드는 witness에 갱신을 요청해 lease를 받는다. 2단계의 운영 노드와 대기 사본은 저장소를 공유하지 않으므로 공유 control 파일 대신 witness의 상태 파일이 현재 epoch와 leader를 갖는다. 각 노드는 자기 control 파일에 epoch를 기록한다.
+  한계: WAL에 epoch를 남기는 것은 공유 스토리지의 reader가 필요로 하는 3단계(22번)에서 추가한다.
+- lease 시간: lease_time(기본 10s), 갱신 주기는 그 1/3. 노드는 요청을 보낸 시각부터 lease_time만 유효하다고 보고, witness는 응답한 시각부터 lease_time + lease_margin(기본 2s, 시계 속도 오차 여유)이 지나야 다른 노드를 leader로 만든다. 단조 시계의 경과 시간만 쓰고 노드 사이의 벽시계는 비교하지 않는다.
+  근거: RTO 30초 목표(r24)에서 감지 12초 + 승격 수 초로 여유가 있다. 요청 시각 기준이라 노드 쪽이 항상 먼저 만료된다.
+- 쓰기 직전 검사: ha 모드의 저장소 backend(cluster::FencedBackend)는 모든 변경 연산(write, create, remove, truncate) 직전에 토큰의 epoch가 현재 epoch와 같은지, lease가 유효한지 검사하고, 아니면 프로세스를 abort한다 (FATAL 로그). sync와 읽기는 검사하지 않는다.
+  멈췄다 깨어난(kill -STOP/-CONT) 옛 운영 노드는 다음 쓰기에서 abort한다. 재기동한 옛 운영 노드는 기동 복구가 페이지를 쓰기 전에 lease를 받아야 하므로, witness가 다른 leader를 알려 주면 기동을 거부한다.
+- witness: `tidemark witness -D <dir>` 프로세스. 노드와는 복제 채널과 같은 프레임과 HMAC 인증(r16)으로 통신한다. 상태 파일(epoch, leader 이름)은 lease를 주거나 leader를 바꾸기 전에 fsync한다. leader가 없는 새 클러스터에서는 처음 요청한 운영 노드가 epoch 1의 leader가 된다. witness가 재시작하면 lease_time + lease_margin 동안은 기존 leader의 갱신만 받는다.
+  한계: witness는 하나다 (witness가 죽어 있으면 운영 노드는 lease가 만료될 때 멈춘다; witness 이중화는 범위 밖).
+- 자동 승격: leader의 lease가 witness 쪽에서 만료되면(마지막 응답 + lease_time + lease_margin), witness는 연결되어 있는 대기 사본 중 flush 위치가 가장 앞선 것을 골라 epoch + 1과 leader 변경을 상태 파일에 기록한 뒤 승격을 지시한다. 대기 사본은 16단계의 승격 절차를 같은 프로세스에서 실행하고 새 epoch를 control 파일에 기록한다.
+  대상은 leader가 마지막 갱신에서 동기 상태(r24의 따라잡은 대기 사본)라고 보고한 대기 사본뿐이다. 그런 대기 사본이 없으면 자동 승격하지 않고 로그만 남긴다. witness 설정 failover_allow_data_loss = on이면 이 조건을 끈다 (async 구성용).
+  근거: 강등된 구간의 커밋이 없는 대기 사본을 자동 승격하면 RPO 0 목표가 깨진다 (Data Guard fast-start failover가 동기화된 대기 사본에만 전환하는 것과 같음).
+  sync 모드의 운영 노드는 강등(r24)을 witness에 알리고 응답을 받은 뒤에 기다리던 커밋을 푼다 (Data Guard가 observer 확인 뒤 비동기화 상태로 가는 것과 같음). witness에 닿지 못하면 lease 만료가 먼저 온다.
+- 옛 운영 노드: 수동 전환과 같다. 정상 종료했으면 make-standby로, 죽었으면 새 베이스 백업으로 대기 사본을 만든다 (pg_rewind 없음).
+- failpoint: fail 크레이트 대신 자체 구현(cluster::failpoint)을 쓴다. 환경 변수 TIDEMARK_FAILPOINTS=`이름=동작;...`(동작: `abort`, `sleep:<ms>`, `wait:<파일>` — 그 파일이 있는 동안 멈춤)로 켜고, debug 빌드(debug_assertions)에만 들어간다.
+  근거: 통합 테스트는 서버 바이너리를 따로 띄우므로 프로세스 밖에서 켤 수 있어야 하고, `cargo test`가 만드는 dev 빌드에서 그대로 동작해야 한다. release 빌드에는 코드가 없다.
+  검사 직후 쓰기 직전의 지점(`fence-checked`)에서 멈춘 옛 운영 노드의 쓰기는 깨어난 뒤 그대로 나간다. 이 한계(TOCTOU)는 테스트로 재현해 문서화하고, 막는 것은 스토리지 레벨 fencing의 몫이다.
+
 [공유 스토리지에서 writer/reader 조율] (PolarDB for PostgreSQL 방식)
 - flush 제약: writer는 페이지 LSN이 모든 reader의 재생 완료 LSN 이하일 때만 해당 페이지를 디스크에 쓴다.
   근거: reader가 디스크에서 자신이 보는 시점보다 미래 상태의 페이지를 읽는 일을 원천 차단한다.
@@ -617,7 +639,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 목표 RPO/RTO. (답변: 추천 A) r24에서 decisions [복제 모드]로 이동.
 
 [미결]
-- 다중 서버 공유 스토리지 방식 (OCFS2, GFS2, 블록 디바이스 직접 관리 등)과 스토리지 레벨 fencing 방식: 추후. 18단계 전 결정.
+- 다중 서버 공유 스토리지 방식 (OCFS2, GFS2, 블록 디바이스 직접 관리 등)과 스토리지 레벨 fencing 방식: 추후. 실제 다중 서버 배포 전 결정 (r25; 18단계는 이 결정 없이 진행).
 </open_questions>
 
 <tasks>
