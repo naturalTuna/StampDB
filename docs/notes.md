@@ -24,6 +24,48 @@ moved into `DESIGN.md`.
     "reader lag limit" in `ha_and_backup_design`)?
 - Decide before step 20.
 
+### Witness protocol details (step 18, unit 2) — proposals for DESIGN
+
+Chosen while implementing r25; none contradicts it, but they are not
+written there yet.
+
+- lease_time and lease_margin are settings of the witness only. The
+  lease time travels in the grant (Lease / Promote), so a node cannot be
+  configured with a longer lease than the witness assumes. A node renews
+  every third of the granted time.
+- Every exchange is a request by a node and one answer. The witness
+  decides a promotion while answering a standby's heartbeat (Beat), so it
+  never connects to a node. "Connected standbys" are those whose last
+  heartbeat is at most lease_time old and whose connection is open. With
+  equal flush positions the first standby to ask is promoted.
+- The Promote answer carries the new leader's first lease, so the
+  promotion's own writes are covered.
+- A renewal is granted only for the leader's name at exactly the current
+  epoch. The leader's name with another epoch gets an error (a second
+  node under that name, or a foreign state file). Consequence: a first
+  leader that crashes after the grant but before recording epoch 1 in its
+  control file is locked out until the operator removes witness.state
+  (harmless in a new cluster). Unit 3 must record the epoch before using
+  the lease.
+- A cluster without a leader takes the first writer that asks; its epoch
+  is max(witness epoch, the node's epoch) + 1, so a lost witness
+  directory does not move epochs backwards.
+- A standby that carries the leader's name and heartbeats after the
+  leader's lease ran out is told to promote again at the same epoch (it
+  died between the promotion order and coming up as a writer). Other
+  standbys are not promoted in that case unless failover_allow_data_loss
+  is on, since the new leader never reported a sync set.
+- The sync set is not stored: after a witness restart no standby is
+  eligible until the leader has renewed once.
+- Node names: 1 to 63 bytes, no whitespace or control characters; they
+  must be unique in the cluster (cluster_name becomes mandatory with
+  witness_address, unit 3).
+- Manual promotion and planned switchover in ha mode (answered
+  2026-12-07: as recommended; to implement in units 3 and 4). A clean
+  primary shutdown sends a "resign" that expires its lease at once, the
+  witness then promotes the sync standby at its next heartbeat, and
+  `tidemark promote` is refused when witness_address is set.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

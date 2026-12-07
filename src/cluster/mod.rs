@@ -2,7 +2,11 @@
 //! check before every write to storage (fencing), failpoints for tests,
 //! and the witness that grants leases and decides automatic failover.
 
+pub mod client;
 pub mod failpoint;
 pub mod fence;
+pub mod witness;
 
+pub use client::{ClientError, Heartbeat, Renewal, WitnessClient};
 pub use fence::{FenceError, FencedBackend, Lease};
+pub use witness::{Witness, WitnessConfig};

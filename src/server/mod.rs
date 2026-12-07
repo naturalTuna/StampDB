@@ -199,8 +199,14 @@ fn listen_socket_addrs(cfg: &Config) -> io::Result<Vec<SocketAddr>> {
 /// The socket addresses of listen_addresses on `port` (the client port or
 /// the replication port).
 pub fn socket_addrs(cfg: &Config, port: u16) -> io::Result<Vec<SocketAddr>> {
+    resolve_addrs(&cfg.listen_addresses, port)
+}
+
+/// The socket addresses of `addresses` on `port` (`localhost`: loopback,
+/// `*`: all interfaces).
+pub fn resolve_addrs(addresses: &[String], port: u16) -> io::Result<Vec<SocketAddr>> {
     let mut out = Vec::new();
-    for a in &cfg.listen_addresses {
+    for a in addresses {
         let ips: Vec<IpAddr> = match a.as_str() {
             "localhost" => vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()],
             "*" => vec![Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()],

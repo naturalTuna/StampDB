@@ -417,7 +417,7 @@ impl Config {
 }
 
 /// One line of a settings file: `None` for blank and comment lines.
-fn parse_line(line: &str) -> std::result::Result<Option<(String, String)>, ()> {
+pub(crate) fn parse_line(line: &str) -> std::result::Result<Option<(String, String)>, ()> {
     let line = strip_comment(line);
     let line = line.trim();
     if line.is_empty() {
@@ -458,7 +458,7 @@ fn strip_comment(line: &str) -> &str {
 }
 
 /// A whole single-quoted string (`''` for a quote), unquoted.
-fn unquote(s: &str) -> Option<String> {
+pub(crate) fn unquote(s: &str) -> Option<String> {
     let inner = s.strip_prefix('\'')?.strip_suffix('\'')?;
     let mut out = String::new();
     let mut chars = inner.chars().peekable();
@@ -471,7 +471,7 @@ fn unquote(s: &str) -> Option<String> {
     Some(out)
 }
 
-fn list(v: &str) -> Vec<String> {
+pub(crate) fn list(v: &str) -> Vec<String> {
     v.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -479,7 +479,7 @@ fn list(v: &str) -> Vec<String> {
         .collect()
 }
 
-fn boolean(v: &str) -> Option<bool> {
+pub(crate) fn boolean(v: &str) -> Option<bool> {
     match v.to_ascii_lowercase().as_str() {
         "on" | "true" | "yes" | "1" => Some(true),
         "off" | "false" | "no" | "0" => Some(false),
@@ -511,7 +511,7 @@ fn memory(v: &str, unit: usize) -> Option<usize> {
 }
 
 /// A duration (a bare number is in units of `unit`).
-fn time(v: &str, unit: Duration) -> Option<Duration> {
+pub(crate) fn time(v: &str, unit: Duration) -> Option<Duration> {
     let (n, u) = number_unit(v)?;
     let n32 = u32::try_from(n).ok()?;
     Some(match u {

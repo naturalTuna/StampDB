@@ -80,6 +80,28 @@ pub enum Msg {
     Feedback { flushed: Lsn, replayed: Lsn },
     /// Either side, then the connection closes.
     Error { message: String },
+
+    // The witness channel (DESIGN r25): a node asks, the witness answers.
+    /// Writer → witness: renew (or first ask for) the writer lease of
+    /// `name` at `epoch`; `sync` names the standbys that commits wait
+    /// for right now (DESIGN r24), the only ones an automatic failover
+    /// may promote.
+    Renew {
+        name: String,
+        epoch: u64,
+        sync: Vec<String>,
+    },
+    /// Witness → writer: the lease of `epoch` holds for `time_ms` from
+    /// when the request was sent.
+    Lease { epoch: u64, time_ms: u64 },
+    /// Witness → node: who leads at which epoch (an empty name: nobody
+    /// yet). Refuses a renewal, and answers a standby's heartbeat.
+    Leader { epoch: u64, leader: String },
+    /// Standby → witness: alive, with the WAL flushed up to `flushed`.
+    Beat { name: String, flushed: Lsn },
+    /// Witness → standby, in answer to a heartbeat: promote yourself;
+    /// you lead `epoch` and hold its lease for `time_ms`.
+    Promote { epoch: u64, time_ms: u64 },
 }
 
 impl Msg {
@@ -94,6 +116,11 @@ impl Msg {
             Msg::Keepalive { .. } => b'K',
             Msg::Feedback { .. } => b'F',
             Msg::Error { .. } => b'E',
+            Msg::Renew { .. } => b'R',
+            Msg::Lease { .. } => b'L',
+            Msg::Leader { .. } => b'N',
+            Msg::Beat { .. } => b'B',
+            Msg::Promote { .. } => b'P',
         }
     }
 
@@ -137,6 +164,26 @@ impl Msg {
                 p.extend_from_slice(&replayed.0.to_be_bytes());
             }
             Msg::Error { message } => p.extend_from_slice(message.as_bytes()),
+            Msg::Renew { name, epoch, sync } => {
+                p.extend_from_slice(&epoch.to_be_bytes());
+                put_str(&mut p, name);
+                p.extend_from_slice(&(sync.len().min(usize::from(u16::MAX)) as u16).to_be_bytes());
+                for s in sync.iter().take(usize::from(u16::MAX)) {
+                    put_str(&mut p, s);
+                }
+            }
+            Msg::Lease { epoch, time_ms } | Msg::Promote { epoch, time_ms } => {
+                p.extend_from_slice(&epoch.to_be_bytes());
+                p.extend_from_slice(&time_ms.to_be_bytes());
+            }
+            Msg::Leader { epoch, leader } => {
+                p.extend_from_slice(&epoch.to_be_bytes());
+                p.extend_from_slice(leader.as_bytes());
+            }
+            Msg::Beat { name, flushed } => {
+                p.extend_from_slice(&flushed.0.to_be_bytes());
+                p.extend_from_slice(name.as_bytes());
+            }
         }
         p
     }
@@ -176,6 +223,32 @@ impl Msg {
             b'E' => Msg::Error {
                 message: c.rest_str()?,
             },
+            b'R' => {
+                let epoch = c.u64()?;
+                let name = c.short_str()?;
+                let n = c.u16()?;
+                let mut sync = Vec::new();
+                for _ in 0..n {
+                    sync.push(c.short_str()?);
+                }
+                Msg::Renew { name, epoch, sync }
+            }
+            b'L' => Msg::Lease {
+                epoch: c.u64()?,
+                time_ms: c.u64()?,
+            },
+            b'N' => Msg::Leader {
+                epoch: c.u64()?,
+                leader: c.rest_str()?,
+            },
+            b'B' => Msg::Beat {
+                flushed: Lsn(c.u64()?),
+                name: c.rest_str()?,
+            },
+            b'P' => Msg::Promote {
+                epoch: c.u64()?,
+                time_ms: c.u64()?,
+            },
             _ => return Err(ProtoError::Malformed("unknown tag")),
         };
         if !c.0.is_empty() {
@@ -183,6 +256,17 @@ impl Msg {
         }
         Ok(m)
     }
+}
+
+/// Appends a string with a 16-bit length (names; longer ones are cut at
+/// a character boundary).
+fn put_str(p: &mut Vec<u8>, s: &str) {
+    let mut n = s.len().min(usize::from(u16::MAX));
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    p.extend_from_slice(&(n as u16).to_be_bytes());
+    p.extend_from_slice(&s.as_bytes()[..n]);
 }
 
 struct Cursor<'a>(&'a [u8]);
@@ -201,6 +285,16 @@ impl Cursor<'_> {
         let mut a = [0u8; N];
         a.copy_from_slice(self.take(N)?);
         Ok(a)
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_be_bytes(self.array()?))
+    }
+
+    /// A string written by [`put_str`].
+    fn short_str(&mut self) -> Result<String> {
+        let n = usize::from(self.u16()?);
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| ProtoError::Malformed("bad UTF-8"))
     }
 
     fn u32(&mut self) -> Result<u32> {
@@ -284,6 +378,36 @@ mod tests {
             Msg::Error {
                 message: "nope".into(),
             },
+            Msg::Renew {
+                name: "node1".into(),
+                epoch: 3,
+                sync: vec!["node2".into(), "".into(), "노드3".into()],
+            },
+            Msg::Renew {
+                name: String::new(),
+                epoch: 0,
+                sync: Vec::new(),
+            },
+            Msg::Lease {
+                epoch: 3,
+                time_ms: 10_000,
+            },
+            Msg::Leader {
+                epoch: 4,
+                leader: "node2".into(),
+            },
+            Msg::Leader {
+                epoch: 0,
+                leader: String::new(),
+            },
+            Msg::Beat {
+                name: "node2".into(),
+                flushed: Lsn(0x2_0000_0000),
+            },
+            Msg::Promote {
+                epoch: 4,
+                time_ms: 10_000,
+            },
         ];
         let mut buf = Vec::new();
         for m in &msgs {
@@ -309,6 +433,14 @@ mod tests {
             frame(b'K', &[1, 2]),
             frame(b'K', &[0; 9]),
             frame(b'E', &[0xff]),
+            // A renewal whose name runs past the payload, and one that
+            // announces more standbys than it carries.
+            frame(b'R', &[0, 0, 0, 0, 0, 0, 0, 1, 0, 9, b'a']),
+            frame(
+                b'R',
+                &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, b'a', 0, 2, 0, 1, b'b'],
+            ),
+            frame(b'L', &[0; 15]),
         ] {
             assert!(
                 matches!(read_msg(&mut &f[..]), Err(ProtoError::Malformed(_))),

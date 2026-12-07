@@ -9,12 +9,17 @@
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>] --standby
 //! tidemark promote -D <dir>
 //! tidemark make-standby -D <dir> [--archive <dir>]
+//! tidemark witness -D <dir> [-c name=value]...
 //! ```
 //!
 //! `tidemark server` on a cluster made with `--standby` runs as a standby
 //! (DESIGN r19): it replays the WAL streamed from primary_address and
 //! refuses clients, until `tidemark promote` makes it a primary on a new
 //! timeline in the same process (DESIGN r22).
+//!
+//! `tidemark witness` is the process that grants the writer lease and
+//! decides automatic failover (DESIGN r25); its directory holds
+//! `witness.conf` and the state file, not a database.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use tidemark::backup::Archiver;
 use tidemark::buffer::SingleModeFlush;
+use tidemark::cluster::witness::{self, Witness, WitnessConfig};
 use tidemark::lock::WaitPolicy;
 use tidemark::replication::auth::read_secret_file;
 use tidemark::replication::receiver::{ReceiverConfig, WalReceiver};
@@ -62,6 +68,8 @@ usage:
   tidemark make-standby -D <dir> [--archive <dir>]
                                             make a cleanly shut down cluster a standby
                                             (the old primary after a switchover)
+  tidemark witness -D <dir> [-c name=value]...  run the witness (writer lease, automatic failover;
+                                            settings in <dir>/witness.conf)
   tidemark --version";
 
 /// Set by SIGINT / SIGTERM.
@@ -83,6 +91,7 @@ fn main() -> ExitCode {
             false => Err(format!("promote takes no -c options\n{USAGE}")),
         }),
         Some("make-standby") => make_standby(&args[1..]),
+        Some("witness") => parse_args(&args[1..]).and_then(|(dir, opts)| witness(&dir, &opts)),
         Some("--version" | "-V") => {
             println!("tidemark {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -246,6 +255,54 @@ fn load_config(dir: &Path, opts: &[String]) -> Result<Config, String> {
     }
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)
+}
+
+/// `tidemark witness` (DESIGN r25): serves leases until SIGINT/SIGTERM.
+/// The directory is created if missing, with a default `witness.conf`.
+fn witness(dir: &Path, opts: &[String]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let path = dir.join(witness::CONFIG_FILE);
+    let mut cfg = WitnessConfig::default();
+    if path.exists() {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        cfg.apply_file(&text)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    } else {
+        std::fs::write(&path, witness::DEFAULT_FILE)
+            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    }
+    for o in opts {
+        cfg.apply_option(o).map_err(|e| e.to_string())?;
+    }
+    let Some(file) = &cfg.secret_file else {
+        return Err("the witness requires secret_file".into());
+    };
+    let secret_path = dir.join(file);
+    let secret = read_secret_file(&secret_path)
+        .map_err(|e| format!("witness secret {}: {e}", secret_path.display()))?;
+    install_signal_handlers();
+    let w = Witness::start(dir, &cfg, secret).map_err(|e| format!("witness: {e}"))?;
+    log(
+        "LOG",
+        None,
+        &format!(
+            "witness ready: lease_time {} ms, lease_margin {} ms, failover_allow_data_loss {}",
+            cfg.lease_time.as_millis(),
+            cfg.lease_margin.as_millis(),
+            if cfg.failover_allow_data_loss {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+    );
+    while !STOP.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    w.stop();
+    log("LOG", None, "witness shut down");
+    Ok(())
 }
 
 fn install_signal_handlers() {

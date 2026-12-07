@@ -9,7 +9,7 @@
 | 전체 로드맵 22개 항목 중 완료 | 17개 (약 77%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 4개 (80%) |
-| 작업량 가중 추정 (전체) | 약 69% (18번 약 20% 반영) |
+| 작업량 가중 추정 (전체) | 약 70% (18번 약 40% 반영) |
 
 남은 큰 덩어리: 2단계 나머지(18번 fencing과 자동 전환)와 3단계(공유 스토리지 다중 reader).
 
@@ -58,7 +58,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 396개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 413개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -86,15 +86,16 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 남은 단위: 없음.
 
-## 진행 중: 2단계 18번 (epoch + lease fencing, failpoint 테스트, witness 자동 전환) — 약 20%
+## 진행 중: 2단계 18번 (epoch + lease fencing, failpoint 테스트, witness 자동 전환) — 약 40%
 
 결정은 DESIGN.md r25 (ha_and_backup_design [fencing과 자동 전환 세부]). 공유 스토리지 방식은 미결로 두고 진행한다(추천 A). CLAUDE.md의 현재 단계는 사용자가 18번으로 갱신한다.
 
 완료한 단위:
-- (이 커밋) cluster: 새 모듈 `cluster` — `fence::Lease`(epoch와 만료 시각, 요청 시각 기준의 단조 시계, FenceSource 구현), `fence::FencedBackend`(StorageBackend를 감싸 write/create/remove/truncate 직전에 epoch와 lease를 검사; 서버용은 abort, 테스트용은 `StorageError::Fenced` 반환), `failpoint`(TIDEMARK_FAILPOINTS=`이름=동작;...`, 동작 abort/sleep:ms/wait:파일, debug 빌드에만). 검사 직후의 failpoint `fence-checked`로 TOCTOU 창을 단위 테스트에서 재현. 아직 서버에는 연결하지 않았다.
+- `94f18f8` cluster: 새 모듈 `cluster` — `fence::Lease`(epoch와 만료 시각, 요청 시각 기준의 단조 시계, FenceSource 구현), `fence::FencedBackend`(StorageBackend를 감싸 write/create/remove/truncate 직전에 epoch와 lease를 검사; 서버용은 abort, 테스트용은 `StorageError::Fenced` 반환), `failpoint`(TIDEMARK_FAILPOINTS=`이름=동작;...`, 동작 abort/sleep:ms/wait:파일, debug 빌드에만). 검사 직후의 failpoint `fence-checked`로 TOCTOU 창을 단위 테스트에서 재현. 아직 서버에는 연결하지 않았다.
+
+- (이 커밋) cluster: witness — 복제 프레임에 메시지 5개 추가(Renew{name, epoch, sync 목록} → Lease{epoch, time} 또는 Leader{epoch, leader}; Beat{name, flushed} → Leader 또는 Promote{epoch, time}), `witness::Core`(시각을 인자로 받는 판단 로직: 첫 요청 노드가 leader, leader의 현재 epoch 갱신만 승인, lease + margin 뒤 동기 상태였던 대기 사본 중 flush가 가장 앞선 것을 승격, 재시작 뒤 lease + margin 대기, 승격 지시 뒤 대기 사본으로 돌아온 leader에게 다시 지시), 상태 파일 `witness.state`(임시 파일 → fsync → rename → 디렉터리 fsync, 응답 전에), `Witness`(리스너와 연결당 스레드, HMAC 인증, allowed_nodes), `tidemark witness -D <dir>`(witness.conf: listen_addresses, port 5434, secret_file, allowed_nodes, lease_time, lease_margin, failover_allow_data_loss), 노드 쪽 `WitnessClient`(renew/heartbeat, 요청을 보낸 시각을 함께 돌려줌, 실패 시 다음 요청에서 재접속). 테스트: Core 단위 11개, TCP 4개, tests/witness.rs(프로세스 재시작 뒤 상태 유지와 승격). 노드에는 아직 연결하지 않았다. 구현 중 정한 세부는 docs/notes.md "Witness protocol details".
 
 남은 단위:
-2. witness 프로토콜(갱신/승격 메시지, HMAC 인증 재사용)과 `tidemark witness -D <dir>`(상태 파일 epoch·leader, lease 부여, 재시작 뒤 대기 시간)
 3. 운영 노드 연결: witness_address 설정, control 파일의 epoch, 기동 복구 전에 lease 받기, 갱신 스레드, FencedBackend로 감싸기, 다른 leader면 기동 거부
 4. 대기 사본 heartbeat와 자동 승격(동기 상태였던 대기 사본만, failover_allow_data_loss), sync 강등 전 witness 확인
 5. 통합 테스트(kill -9 뒤 자동 승격, kill -STOP/-CONT 뒤 옛 운영 노드 abort, failpoint로 TOCTOU 재현)와 문서(SETUP.md)
