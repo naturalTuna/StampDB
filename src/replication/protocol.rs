@@ -68,6 +68,18 @@ pub enum Msg {
         lsn: Lsn,
         name: String,
     },
+    /// Reader → writer (shared storage, DESIGN: writer/reader
+    /// coordination): the reader named `name` follows the writer's WAL
+    /// in the shared storage on `timeline` and still reads records from
+    /// `needed` on. No WAL is sent on this connection: the writer
+    /// announces its flushed position with `Keepalive`, the reader
+    /// answers with `Feedback` (`flushed`: the oldest position it still
+    /// needs, `replayed`: how far it has taken the WAL in).
+    Attach {
+        timeline: u32,
+        needed: Lsn,
+        name: String,
+    },
     /// Primary → standby, in answer to a start request on an ancestor of
     /// its timeline (DESIGN r22): the primary's timeline and its history
     /// file. The standby switches to that timeline and connects again.
@@ -120,6 +132,7 @@ impl Msg {
             Msg::Auth { .. } => b'A',
             Msg::AuthOk { .. } => b'O',
             Msg::Start { .. } => b'S',
+            Msg::Attach { .. } => b'D',
             Msg::History { .. } => b'T',
             Msg::Wal { .. } => b'W',
             Msg::Keepalive { .. } => b'K',
@@ -158,6 +171,15 @@ impl Msg {
             } => {
                 p.extend_from_slice(&timeline.to_be_bytes());
                 p.extend_from_slice(&lsn.0.to_be_bytes());
+                p.extend_from_slice(name.as_bytes());
+            }
+            Msg::Attach {
+                timeline,
+                needed,
+                name,
+            } => {
+                p.extend_from_slice(&timeline.to_be_bytes());
+                p.extend_from_slice(&needed.0.to_be_bytes());
                 p.extend_from_slice(name.as_bytes());
             }
             Msg::History { timeline, content } => {
@@ -219,6 +241,11 @@ impl Msg {
             b'S' => Msg::Start {
                 timeline: c.u32()?,
                 lsn: Lsn(c.u64()?),
+                name: c.rest_str()?,
+            },
+            b'D' => Msg::Attach {
+                timeline: c.u32()?,
+                needed: Lsn(c.u64()?),
                 name: c.rest_str()?,
             },
             b'T' => Msg::History {
@@ -403,6 +430,11 @@ mod tests {
                 timeline: 2,
                 lsn: Lsn(0x1_0000_0020),
                 name: "standby1".into(),
+            },
+            Msg::Attach {
+                timeline: 2,
+                needed: Lsn(0x2_0000_0040),
+                name: "reader1".into(),
             },
             Msg::History {
                 timeline: 3,

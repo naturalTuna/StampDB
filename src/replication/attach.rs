@@ -1,0 +1,449 @@
+//! A reader node's connection to the writer (DESIGN: writer/reader
+//! coordination).
+//!
+//! The reader reads the WAL from the shared storage, so nothing is
+//! streamed here. The connection tells the reader how far the writer has
+//! flushed ([`Reader::notify_flushed`]), and tells the writer how far the
+//! reader has taken the WAL in and from where it still needs it: the
+//! writer keeps those WAL segments while the reader is connected, and
+//! (step 20) holds back page writes the reader is not ready for.
+//!
+//! A reader works without the connection (it looks at the WAL by itself),
+//! but then nothing keeps the writer from removing segments it needs.
+
+use std::io;
+use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
+
+use super::auth;
+use super::protocol::{Msg, ProtoError, read_msg, write_msg};
+use super::receiver::{ReceiverConfig, RecvError, connect};
+use crate::reader::Reader;
+use crate::server::log::log;
+use crate::storage::page::Lsn;
+
+/// How often the reader's positions are looked at for a report.
+const REPORT: Duration = Duration::from_millis(100);
+/// Longest wait for the rest of a message once its start has arrived,
+/// and for the authentication, when no timeout is configured.
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Default)]
+struct Shared {
+    stop: AtomicBool,
+    connected: AtomicBool,
+    /// The current connection, to wake a blocked read at stop.
+    stream: Mutex<Option<TcpStream>>,
+    /// Wakes the retry pause at stop.
+    pause: Mutex<()>,
+    pause_cv: Condvar,
+}
+
+/// The running connection of a reader to its writer.
+#[derive(Debug)]
+pub struct ReaderLink {
+    shared: Arc<Shared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ReaderLink {
+    /// Connects `reader` to the writer at `cfg.primary`, again whenever
+    /// the connection breaks.
+    pub fn start(reader: Arc<Reader>, cfg: ReceiverConfig) -> io::Result<Self> {
+        let shared = Arc::new(Shared::default());
+        let handle = {
+            let shared = shared.clone();
+            std::thread::Builder::new()
+                .name("reader-link".into())
+                .spawn(move || run(&reader, &cfg, &shared))?
+        };
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    /// Whether the writer is answering now.
+    pub fn connected(&self) -> bool {
+        self.shared.connected.load(Ordering::SeqCst)
+    }
+
+    /// Disconnects and ends the link.
+    pub fn stop(mut self) {
+        self.halt();
+    }
+
+    fn halt(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(s) = self.shared.stream.lock().as_ref() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        {
+            let _g = self.shared.pause.lock();
+            self.shared.pause_cv.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ReaderLink {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+fn run(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) {
+    let mut last_error = None;
+    while !shared.stop.load(Ordering::SeqCst) {
+        let r = session(reader, cfg, shared);
+        shared.connected.store(false, Ordering::SeqCst);
+        *shared.stream.lock() = None;
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        // Logged once per distinct failure, not on every retry.
+        let msg = match r {
+            Ok(()) => "the writer closed the connection".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        if last_error.as_ref() != Some(&msg) {
+            log(
+                "LOG",
+                None,
+                &format!("reader link: {msg}; retrying every {:?}", cfg.retry),
+            );
+            last_error = Some(msg);
+        }
+        let mut g = shared.pause.lock();
+        if !shared.stop.load(Ordering::SeqCst) {
+            shared.pause_cv.wait_for(&mut g, cfg.retry);
+        }
+    }
+}
+
+/// Whether a read ended because its timeout elapsed.
+fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// One connection: reports until it breaks.
+fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvError> {
+    let mut s = connect(cfg)?;
+    s.set_nodelay(true)?;
+    *shared.stream.lock() = Some(s.try_clone()?);
+    if shared.stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let whole = if cfg.timeout.is_zero() {
+        MESSAGE_TIMEOUT
+    } else {
+        cfg.timeout
+    };
+    s.set_read_timeout(Some(whole))?;
+    auth::connect(&mut s, &cfg.secret)?;
+    write_msg(
+        &mut s,
+        &Msg::Attach {
+            timeline: reader.timeline(),
+            needed: reader.needed(),
+            name: cfg.name.clone(),
+        },
+    )?;
+    let mut heard = Instant::now();
+    let mut reported: Option<(Lsn, Lsn)> = None;
+    loop {
+        // Wait for the start of a message only briefly, so that progress
+        // is reported between the writer's messages; a message that has
+        // started is read whole.
+        s.set_read_timeout(Some(REPORT))?;
+        let mut answer = false;
+        match s.peek(&mut [0u8; 1]) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                s.set_read_timeout(Some(whole))?;
+                match read_msg(&mut s)? {
+                    Msg::Keepalive { flushed } => {
+                        if !shared.connected.swap(true, Ordering::SeqCst) {
+                            log(
+                                "LOG",
+                                None,
+                                &format!(
+                                    "reader attached to the writer at {} on timeline {}",
+                                    cfg.primary,
+                                    reader.timeline()
+                                ),
+                            );
+                        }
+                        reader.notify_flushed(flushed);
+                        heard = Instant::now();
+                        // Every keepalive is answered: the writer
+                        // disconnects a silent reader.
+                        answer = true;
+                    }
+                    Msg::Error { message } => return Err(ProtoError::Remote(message).into()),
+                    other => return Err(ProtoError::Unexpected(other.tag_char()).into()),
+                }
+            }
+            Err(e) if timed_out(&e) => {
+                if !cfg.timeout.is_zero() && heard.elapsed() > cfg.timeout {
+                    return Err(RecvError::Other(
+                        "terminating the reader link due to timeout".into(),
+                    ));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if let Some(e) = reader.error() {
+            let _ = write_msg(
+                &mut s,
+                &Msg::Error {
+                    message: format!("reader replay failed: {e}"),
+                },
+            );
+            return Err(RecvError::Other(format!("reader replay failed: {e}")));
+        }
+        let now = (reader.needed(), reader.replayed());
+        if answer || reported != Some(now) {
+            write_msg(
+                &mut s,
+                &Msg::Feedback {
+                    flushed: now.0,
+                    replayed: now.1,
+                },
+            )?;
+            reported = Some(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::heap::HeapFile;
+    use crate::access::tuple::{TupleDesc, form_tuple};
+    use crate::buffer::SingleModeFlush;
+    use crate::replication::sender::{SenderConfig, SenderStatus, WalSenders};
+    use crate::storage::backend::{FenceToken, FileKey, FixedFence, RelFileId, StorageBackend};
+    use crate::storage::mem::MemBackend;
+    use crate::txn::{CommandId, Xid};
+    use crate::types::{DataType, Value};
+    use crate::wal::{Engine, SyncMode, WalConfig, initdb};
+
+    const FENCE: FenceToken = FenceToken::new(1);
+    const HEAP: RelFileId = RelFileId(100);
+    const SEG: u64 = 64 * 1024;
+    const SECRET: &[u8] = b"0123456789abcdef";
+
+    fn cfg() -> WalConfig {
+        WalConfig {
+            timeline: 1,
+            segment_size: SEG,
+        }
+    }
+
+    fn writer() -> (Arc<MemBackend>, Arc<Engine>) {
+        let mem = Arc::new(MemBackend::default());
+        initdb(mem.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
+        let e = Engine::start(
+            mem.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            256,
+        )
+        .unwrap();
+        e.create_relation(HEAP).unwrap();
+        e.wal().flush_all();
+        (mem, Arc::new(e))
+    }
+
+    fn insert(e: &Engine, n: i64) -> Lsn {
+        let desc = TupleDesc::new(vec![DataType::Int8, DataType::Text]).unwrap();
+        let heap = HeapFile::open(HEAP, e.pool().clone()).unwrap();
+        for i in 0..n {
+            let t = form_tuple(
+                &desc,
+                &[Value::Int8(i), Value::Text("w".repeat(300))],
+                Xid(7),
+                CommandId(0),
+            )
+            .unwrap();
+            heap.insert(&t).unwrap();
+        }
+        e.wal().flush_all();
+        e.wal().flushed_lsn()
+    }
+
+    fn senders(e: &Arc<Engine>) -> WalSenders {
+        WalSenders::start(
+            e,
+            SenderConfig {
+                addrs: vec!["127.0.0.1:0".parse().unwrap()],
+                secret: SECRET.to_vec(),
+                max_senders: 2,
+                allowed: Vec::new(),
+                timeout: Duration::from_secs(5),
+                keepalive: Duration::from_millis(100),
+            },
+        )
+        .unwrap()
+    }
+
+    fn link(r: &Arc<Reader>, ws: &WalSenders) -> ReaderLink {
+        ReaderLink::start(
+            r.clone(),
+            ReceiverConfig {
+                primary: ws.local_addrs()[0].to_string(),
+                secret: SECRET.to_vec(),
+                name: "r1".into(),
+                retry: Duration::from_millis(50),
+                timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap()
+    }
+
+    fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn rows(r: &Reader) -> usize {
+        let heap = HeapFile::open(HEAP, r.pool().clone()).unwrap();
+        heap.scan().unwrap().count()
+    }
+
+    fn status(ws: &WalSenders) -> Option<SenderStatus> {
+        ws.status().into_iter().find(|s| s.streaming)
+    }
+
+    fn segments(mem: &MemBackend) -> Vec<u64> {
+        let mut v: Vec<u64> = mem
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter_map(|k| match k {
+                FileKey::Wal { segno, .. } => Some(segno),
+                _ => None,
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn an_attached_reader_reports_its_progress_and_is_never_synchronous() {
+        let (mem, e) = writer();
+        e.wal()
+            .sync_rep()
+            .configure(SyncMode::Sync, Duration::from_secs(10));
+        let ws = senders(&e);
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 64).unwrap());
+        let l = link(&r, &ws);
+        wait_until("the reader to attach", || l.connected());
+
+        let end = insert(&e, 200);
+        wait_until("the writer to see the reader's replay", || {
+            status(&ws).is_some_and(|s| s.replayed == end)
+        });
+        let s = status(&ws).unwrap();
+        assert!(s.reader);
+        assert_eq!((s.name.as_str(), s.sent, s.flushed), ("r1", end, end));
+        // A reader stores no WAL: commits do not wait for it.
+        assert!(!s.sync);
+        assert!(e.wal().sync_rep().sync_standbys().is_empty());
+        assert_eq!(rows(&r), 200);
+
+        // The link comes back after the writer's senders restart.
+        ws.stop();
+        wait_until("the link to notice", || !l.connected());
+        l.stop();
+        assert_eq!(r.error(), None);
+    }
+
+    #[test]
+    fn the_writer_keeps_the_segments_a_reader_needs() {
+        let (mem, e) = writer();
+        let ws = senders(&e);
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 64).unwrap());
+        let needed = r.needed();
+        let l = link(&r, &ws);
+        wait_until("the reader to attach", || l.connected());
+
+        // Several segments of WAL, none checkpointed: the reader's index
+        // names records in all of them.
+        let end = insert(&e, 600);
+        assert!(e.wal().segno(end) >= 3);
+        wait_until("replay", || r.replayed() == end);
+        assert_eq!(r.needed(), needed);
+
+        // The checkpoint would remove them; the reader's hold keeps the
+        // ones it has not let go of. It lets go when it has taken in the
+        // checkpoint record (trim), and reports that.
+        let redo = e.checkpoint().unwrap();
+        wait_until("the trim", || r.needed() == redo);
+        wait_until("the report of it", || {
+            // The hold follows the report: the next checkpoint removes
+            // everything before the reader's trim point.
+            insert(&e, 1);
+            e.checkpoint().unwrap();
+            segments(&mem).first() >= Some(&e.wal().segno(redo))
+        });
+        let end = e.wal().flushed_lsn();
+        wait_until("replay", || r.replayed() == end);
+        assert!(rows(&r) > 600);
+        assert_eq!(r.error(), None);
+        l.stop();
+    }
+
+    #[test]
+    fn a_reader_on_another_timeline_or_too_far_behind_is_refused() {
+        let (_mem, e) = writer();
+        let ws = senders(&e);
+        let attach = |timeline: u32, needed: Lsn| -> String {
+            let mut s = TcpStream::connect(ws.local_addrs()[0]).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            auth::connect(&mut s, SECRET).unwrap();
+            write_msg(
+                &mut s,
+                &Msg::Attach {
+                    timeline,
+                    needed,
+                    name: "r1".into(),
+                },
+            )
+            .unwrap();
+            match read_msg(&mut s).unwrap() {
+                Msg::Error { message } => message,
+                other => format!("{other:?}"),
+            }
+        };
+        let start = e.control_data().redo;
+        assert_eq!(
+            attach(2, start),
+            "reader is on timeline 2, this server on timeline 1"
+        );
+        // The WAL moves on and its first segment is removed.
+        insert(&e, 600);
+        e.checkpoint().unwrap();
+        assert_eq!(
+            attach(1, start),
+            "requested WAL segment 0 has already been removed"
+        );
+        // From the current redo point it is welcome.
+        let ok = attach(1, e.control_data().redo);
+        assert!(ok.starts_with("Keepalive"), "{ok}");
+    }
+}

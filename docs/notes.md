@@ -68,6 +68,15 @@ Chosen by recommendation while implementing step 19; to be moved into
   timeline it started on (step 22); a reader that has not read a segment
   before the writer removes it stops advancing without noticing (hold in
   unit 4, lag limit in step 20).
+- Channel (unit 4): a reader sends `Attach{timeline, needed, name}`
+  instead of `Start`. The writer answers with `Keepalive{flushed}` when
+  its flushed position advances and when idle; the reader answers each
+  and also reports on its own when its positions change (checked every
+  100 ms): `Feedback{flushed: needed, replayed}`. A reader on another
+  timeline, or one that needs a removed segment, is refused. A reader
+  takes one of max_wal_senders. In pg_stat_replication it shows as a
+  row with state 'streaming', sync_state 'async', flush_lsn = replay_lsn
+  (open: a column or state value that tells readers from standbys).
 - A reader that finds a WAL segment it needs removed (it fell behind and
   lost its hold) stops with an error; a restart starts over from the
   control file's redo point. Step 20 adds the lag limit.

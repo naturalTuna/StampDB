@@ -75,6 +75,10 @@ pub struct SenderStatus {
     pub streaming: bool,
     /// Commits wait for this standby's flush (sync_state 'sync').
     pub sync: bool,
+    /// A reader node on the shared storage, not a standby: it gets no
+    /// WAL bytes and is never synchronous. Its `flushed` is its replay
+    /// position (it stores no WAL of its own), `sent` what it was told.
+    pub reader: bool,
 }
 
 #[derive(Debug, Error)]
@@ -110,6 +114,8 @@ struct Peer {
     closed: AtomicBool,
     /// Set once the start request was accepted.
     streaming: AtomicBool,
+    /// A reader node: `flushed` is the oldest position it still needs.
+    reader: AtomicBool,
     sync: Mutex<SyncState>,
 }
 
@@ -272,15 +278,24 @@ impl SenderStatusSource {
             .peers
             .lock()
             .iter()
-            .map(|(&id, p)| SenderStatus {
-                id,
-                name: p.name.lock().clone(),
-                peer: p.peer,
-                sent: Lsn(p.sent.load(Ordering::SeqCst)),
-                flushed: Lsn(p.flushed.load(Ordering::SeqCst)),
-                replayed: Lsn(p.replayed.load(Ordering::SeqCst)),
-                streaming: p.streaming.load(Ordering::SeqCst),
-                sync: self.0.engine.wal().sync_rep().is_sync(id),
+            .map(|(&id, p)| {
+                let reader = p.reader.load(Ordering::SeqCst);
+                let replayed = Lsn(p.replayed.load(Ordering::SeqCst));
+                SenderStatus {
+                    id,
+                    name: p.name.lock().clone(),
+                    peer: p.peer,
+                    sent: Lsn(p.sent.load(Ordering::SeqCst)),
+                    flushed: if reader {
+                        replayed
+                    } else {
+                        Lsn(p.flushed.load(Ordering::SeqCst))
+                    },
+                    replayed,
+                    streaming: p.streaming.load(Ordering::SeqCst),
+                    sync: self.0.engine.wal().sync_rep().is_sync(id),
+                    reader,
+                }
             })
             .collect();
         v.sort_by_key(|s| s.id);
@@ -372,6 +387,7 @@ fn spawn(shared: &Arc<Shared>, stream: TcpStream, peer: SocketAddr) -> io::Resul
                 last_reply: Mutex::new(Instant::now()),
                 closed: AtomicBool::new(false),
                 streaming: AtomicBool::new(false),
+                reader: AtomicBool::new(false),
                 sync: Mutex::new(SyncState::default()),
             }),
         );
@@ -413,6 +429,14 @@ fn serve(shared: &Arc<Shared>, id: u64, mut stream: TcpStream) -> Result<(), Sen
     stream.set_read_timeout(Some(STARTUP_TIMEOUT))?;
     auth::accept(&mut stream, &shared.cfg.secret)?;
     let (timeline, start, name) = match read_msg(&mut stream)? {
+        Msg::Attach {
+            timeline,
+            needed,
+            name,
+        } => {
+            stream.set_read_timeout(None)?;
+            return serve_reader(shared, id, &peer, stream, timeline, needed, name);
+        }
         Msg::Start {
             timeline,
             lsn,
@@ -522,6 +546,118 @@ fn serve(shared: &Arc<Shared>, id: u64, mut stream: TcpStream) -> Result<(), Sen
     r
 }
 
+/// Serves a reader node of the shared storage (DESIGN: writer/reader
+/// coordination): keeps the WAL segments from the oldest position the
+/// reader needs, and tells it the flushed position as it advances. The
+/// reader reads the WAL from the shared storage itself; it never counts
+/// as a synchronous standby.
+fn serve_reader(
+    shared: &Arc<Shared>,
+    id: u64,
+    peer: &Arc<Peer>,
+    mut stream: TcpStream,
+    timeline: u32,
+    needed: Lsn,
+    name: String,
+) -> Result<(), SendError> {
+    let wal = shared.engine.wal().clone();
+    *peer.name.lock() = name.clone();
+    peer.reader.store(true, Ordering::SeqCst);
+    let refuse = |stream: &mut TcpStream, msg: String| -> SendError {
+        let _ = write_msg(
+            stream,
+            &Msg::Error {
+                message: msg.clone(),
+            },
+        );
+        SendError::Refused(msg)
+    };
+    let ours = wal.config().timeline;
+    if timeline != ours {
+        return Err(refuse(
+            &mut stream,
+            format!("reader is on timeline {timeline}, this server on timeline {ours}"),
+        ));
+    }
+    // Hold first, then check, so that a checkpoint cannot remove the
+    // segment in between.
+    wal.hold(id, Some(wal.segno(needed)));
+    if needed <= wal.flushed_lsn() && wal.read_flushed(needed, 0)?.is_none() {
+        return Err(refuse(
+            &mut stream,
+            format!(
+                "requested WAL segment {} has already been removed",
+                wal.segno(needed)
+            ),
+        ));
+    }
+    peer.flushed.store(needed.0, Ordering::SeqCst);
+    peer.streaming.store(true, Ordering::SeqCst);
+    log(
+        "LOG",
+        None,
+        &format!(
+            "reader \"{name}\" at {} attached on timeline {ours}, needs the WAL from {needed}",
+            peer.peer
+        ),
+    );
+
+    let feedback = {
+        let (peer, wal, mut rs) = (peer.clone(), wal.clone(), stream.try_clone()?);
+        std::thread::Builder::new()
+            .name(format!("walsender-{id}-feedback"))
+            .spawn(move || read_feedback(&mut rs, &peer, &wal, id))?
+    };
+    let r = notify_reader(shared, peer, &mut stream);
+    peer.closed.store(true, Ordering::SeqCst);
+    let _ = stream.shutdown(Shutdown::Both);
+    let _ = feedback.join();
+    r
+}
+
+/// Tells a reader the flushed position when it advances, and when idle.
+fn notify_reader(shared: &Shared, peer: &Peer, s: &mut TcpStream) -> Result<(), SendError> {
+    let wal = shared.engine.wal();
+    let cfg = &shared.cfg;
+    let mut last_send: Option<Instant> = None;
+    loop {
+        if peer.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if shared.stop.load(Ordering::SeqCst) {
+            write_msg(
+                s,
+                &Msg::Keepalive {
+                    flushed: wal.flushed_lsn(),
+                },
+            )?;
+            let _ = write_msg(
+                s,
+                &Msg::Error {
+                    message: "the primary is shutting down".into(),
+                },
+            );
+            return Ok(());
+        }
+        if !cfg.timeout.is_zero() && peer.last_reply.lock().elapsed() > cfg.timeout {
+            let _ = write_msg(
+                s,
+                &Msg::Error {
+                    message: "terminating WAL sender due to replication timeout".into(),
+                },
+            );
+            return Err(SendError::Refused("reader timed out".into()));
+        }
+        let told = Lsn(peer.sent.load(Ordering::SeqCst));
+        let flushed = wal.wait_flushed(told, POLL);
+        if flushed > told || last_send.is_none_or(|t| t.elapsed() >= cfg.keepalive) {
+            write_msg(s, &Msg::Keepalive { flushed })?;
+            peer.sent.store(flushed.0, Ordering::SeqCst);
+            last_send = Some(Instant::now());
+        }
+    }
+}
+
 /// Reads the standby's feedback until the connection closes.
 fn read_feedback(s: &mut TcpStream, peer: &Peer, wal: &crate::wal::Wal, id: u64) {
     loop {
@@ -533,7 +669,9 @@ fn read_feedback(s: &mut TcpStream, peer: &Peer, wal: &crate::wal::Wal, id: u64)
                 if flushed.0 > prev && wal.segno(flushed) > wal.segno(Lsn(prev)) {
                     wal.hold(id, Some(wal.segno(flushed)));
                 }
-                sync_progress(wal.sync_rep(), id, peer, None);
+                if !peer.reader.load(Ordering::SeqCst) {
+                    sync_progress(wal.sync_rep(), id, peer, None);
+                }
             }
             Ok(Msg::Error { message }) => {
                 log(

@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 19번 단위 3 완료)
+마지막 갱신: 2026-12-09 (3단계 19번 단위 4 완료)
 
 ## 진행률
 
@@ -17,12 +17,12 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **3단계 19번(reader 노드) 진행 중: 5개 단위 중 3개 완료.** 설계는 `docs/notes.md` "Reader node design (step 19)"(추천대로 정함, DESIGN 반영 대기).
+1. **3단계 19번(reader 노드) 진행 중: 5개 단위 중 4개 완료.** 설계는 `docs/notes.md` "Reader node design (step 19)"(추천대로 정함, DESIGN 반영 대기).
    - (완료) 단위 1: 페이지별 WAL 인덱스 `reader::WalIndex`, 페이지 단위 재생 `reader::redo_for_page`, 복구·대기 사본과 공유하는 `access::redo_page`.
    - (완료) 단위 2: 읽기 전용 버퍼 풀(`BufferPool::with_source`, `PageSource`, `apply_if_resident`; dirty 표시와 extend는 동작하지 않음), `reader::LazyReplay`(풀에 없는 페이지는 fetch 때 rebuild 레코드 또는 디스크 + 인덱스의 레코드로 만들고, 풀에 있는 페이지는 레코드가 올 때 바로 적용), 체크섬 불일치 시 재읽기, trim과의 경쟁 검출, `wal::RecordFetcher`(LSN으로 레코드 하나 읽기).
    - (완료) 단위 3: `reader::Reader`(src/reader/node.rs) — control 파일을 쓰지 않고 읽어(`ControlFile::read`) redo부터 WAL을 인덱싱하고, 따라가기 스레드가 새 레코드를 반영한다. 체크포인트 레코드에서 인덱스를 trim한다. `notify_flushed`(writer의 flush 위치 통지), `replayed`, `needed`(writer가 보존해야 할 가장 오래된 LSN), `wait_replayed`. 통지가 없으면 50ms마다 WAL 끝을 직접 확인한다.
-   - (다음) 단위 4: 복제 채널 — Start에 역할 추가, reader용 sender(WAL 바이트 없이 flush 위치만 전달, 동기 대상·자동 승격 대상 아님, `needed`의 세그먼트부터 hold), reader 쪽 위치 수신기(`Reader::notify_flushed` 호출, `replayed`와 `needed` 보고). pg_stat_replication에 reader가 어떻게 보일지도 정한다.
-   - 단위 5: 서버 — `tidemark server --role=reader`(설정 파일 분리는 notes의 제안 참고), 클라이언트는 57P03 거절, 프로세스 통합 테스트.
+   - (완료) 단위 4: 복제 채널의 reader 역할 — `Msg::Attach{timeline, needed, name}`, sender의 reader 모드(`serve_reader`: WAL 바이트 없이 flush 위치만 Keepalive로 알림, `needed`의 세그먼트부터 hold, 동기 대상 아님), reader 쪽 `replication::attach::ReaderLink`(통지를 `Reader::notify_flushed`로 넘기고 `needed`/`replayed`를 Feedback으로 보고, 끊기면 재접속). `SenderStatus.reader`.
+   - (다음) 단위 5: 서버 — `tidemark server --role=reader`(설정 파일 분리는 notes의 제안 참고), 클라이언트는 57P03 거절, 프로세스 통합 테스트.
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 19번으로 갱신 (아직 16번으로 적혀 있다).
 3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에 있다. 사용자가 지시하면 DESIGN.md r26으로 옮긴다 (decisions는 지시 없이 고치지 않는다).
 4. 20번 전에 결정할 것: `docs/notes.md` "Buffer pool: no victim because every flush was deferred (ha mode)".
@@ -72,14 +72,14 @@ src/sql       error(SQLSTATE), datum(텍스트 입출력), expr(식 평가), bin
               writer(행 쓰기: 제약, 인덱스, FK와 연쇄 동작), ri(FK 검사와 키 잠금), autovacuum(백그라운드 스레드), sysviews(pg_stat_*, pg_locks), settings(SET/SHOW), activity(세션 목록), params(프로토콜 파라미터)
 src/wal       record, log(WAL 쓰기/읽기), control, recovery(Engine, initdb, checkpoint, 아카이브 복구), archive(아카이브 디렉터리), background
 src/backup    archiver(아카이브 스레드), base(베이스 백업), restore(복원 준비와 목표 해석)
-src/replication protocol(복제 프레임), auth(HMAC 상호 인증, 비밀 파일), sender(WAL sender, pg_stat_replication 상태), receiver(WAL 수신기)
+src/replication protocol(복제 프레임), auth(HMAC 상호 인증, 비밀 파일), sender(WAL sender, reader 모드, pg_stat_replication 상태), receiver(WAL 수신기), attach(reader의 writer 연결)
 src/cluster   fence(Lease, FencedBackend, LeaseFlush), failpoint, witness(판단 로직, 상태 파일, 리스너), client(WitnessClient), node(lease 받기, 갱신 스레드)
 tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 격리 수준 시나리오, vacuum, 카탈로그, SQL 크래시, 베이스 백업, PITR(바이너리),
               sqllogictest(tests/slt/*.slt, 기대값은 PostgreSQL 18 C locale이 생성; docs/SETUP.md)
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 439개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 442개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 

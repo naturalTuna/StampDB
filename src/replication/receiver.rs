@@ -53,7 +53,7 @@ pub struct ReceiverConfig {
 }
 
 #[derive(Debug, Error)]
-enum RecvError {
+pub(super) enum RecvError {
     #[error(transparent)]
     Proto(#[from] ProtoError),
 
@@ -186,7 +186,7 @@ fn run(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) {
     }
 }
 
-fn connect(cfg: &ReceiverConfig) -> Result<TcpStream, RecvError> {
+pub(super) fn connect(cfg: &ReceiverConfig) -> Result<TcpStream, RecvError> {
     let mut last = None;
     for a in cfg.primary.to_socket_addrs()? {
         match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
