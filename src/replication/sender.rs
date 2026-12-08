@@ -34,6 +34,11 @@ use crate::server::log::log;
 use crate::storage::page::Lsn;
 use crate::wal::{Engine, SyncRep, WalError};
 
+/// What an excluded reader is told before it is disconnected (DESIGN:
+/// reader lag limit). The reader must start over: pages newer than its
+/// replay position may be on disk from now on.
+pub const EXCLUDED: &str = "the reader is excluded: it fell too far behind the writer";
+
 /// How often idle threads check for shutdown and closed connections.
 const POLL: Duration = Duration::from_millis(50);
 /// Longest wait for the standby's authentication and start request.
@@ -401,6 +406,7 @@ fn spawn(shared: &Arc<Shared>, stream: TcpStream, peer: SocketAddr) -> io::Resul
             }
             s.engine.wal().hold(id, None);
             s.engine.wal().sync_rep().leave(id);
+            s.engine.wal().readers().leave(id);
             if let Some(p) = s.peers.lock().remove(&id) {
                 let _ = p.stream.shutdown(Shutdown::Both);
             }
@@ -593,6 +599,10 @@ fn serve_reader(
     }
     peer.flushed.store(needed.0, Ordering::SeqCst);
     peer.streaming.store(true, Ordering::SeqCst);
+    // From here on no page newer than the reader's replay position is
+    // written (DESIGN: flush constraint). It has replayed at least up to
+    // where its index starts.
+    wal.readers().join(id, &name, needed);
     log(
         "LOG",
         None,
@@ -608,7 +618,7 @@ fn serve_reader(
             .name(format!("walsender-{id}-feedback"))
             .spawn(move || read_feedback(&mut rs, &peer, &wal, id))?
     };
-    let r = notify_reader(shared, peer, &mut stream);
+    let r = notify_reader(shared, id, peer, &mut stream);
     peer.closed.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
     let _ = feedback.join();
@@ -616,7 +626,12 @@ fn serve_reader(
 }
 
 /// Tells a reader the flushed position when it advances, and when idle.
-fn notify_reader(shared: &Shared, peer: &Peer, s: &mut TcpStream) -> Result<(), SendError> {
+fn notify_reader(
+    shared: &Shared,
+    id: u64,
+    peer: &Peer,
+    s: &mut TcpStream,
+) -> Result<(), SendError> {
     let wal = shared.engine.wal();
     let cfg = &shared.cfg;
     let mut last_send: Option<Instant> = None;
@@ -648,6 +663,15 @@ fn notify_reader(shared: &Shared, peer: &Peer, s: &mut TcpStream) -> Result<(), 
             );
             return Err(SendError::Refused("reader timed out".into()));
         }
+        if wal.readers().is_excluded(id) {
+            let _ = write_msg(
+                s,
+                &Msg::Error {
+                    message: EXCLUDED.into(),
+                },
+            );
+            return Err(SendError::Refused("reader excluded".into()));
+        }
         let told = Lsn(peer.sent.load(Ordering::SeqCst));
         let flushed = wal.wait_flushed(told, POLL);
         if flushed > told || last_send.is_none_or(|t| t.elapsed() >= cfg.keepalive) {
@@ -669,7 +693,10 @@ fn read_feedback(s: &mut TcpStream, peer: &Peer, wal: &crate::wal::Wal, id: u64)
                 if flushed.0 > prev && wal.segno(flushed) > wal.segno(Lsn(prev)) {
                     wal.hold(id, Some(wal.segno(flushed)));
                 }
-                if !peer.reader.load(Ordering::SeqCst) {
+                if peer.reader.load(Ordering::SeqCst) {
+                    // The flush constraint follows the reader's replay.
+                    wal.readers().report(id, replayed, wal.flushed_lsn());
+                } else {
                     sync_progress(wal.sync_rep(), id, peer, None);
                 }
             }

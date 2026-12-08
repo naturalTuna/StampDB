@@ -6,23 +6,37 @@ moved into `DESIGN.md`.
 
 ## Open
 
-### Buffer pool: no victim because every flush was deferred (ha mode)
+### Flush constraint and reader lag limit (step 20) — proposals for DESIGN
 
-- Where: `BufferPool::get_victim` (src/buffer/pool.rs).
-- Current behavior: when `FlushControl::may_flush` refuses, the frame is
-  skipped and counts as unusable in the clock-sweep. After `n` consecutive
-  unusable frames, `BufferError::Exhausted` is returned (PostgreSQL's
-  `StrategyGetBuffer` give-up rule).
-- Single mode: `SingleModeFlush` never defers, so Exhausted only comes from
-  pins. This behavior is kept.
-- ha mode (flush constraint, step 20): deferral happens when a page's LSN is
-  ahead of some reader's replay LSN. Open question: on "no victim because of
-  deferral", should the writer
-  - (a) return Exhausted (current),
-  - (b) wait for readers to catch up (needs a wait bound / timeout policy), or
-  - (c) drop the lagging reader from the cluster and retry (ties into the
-    "reader lag limit" in `ha_and_backup_design`)?
-- Decide before step 20.
+Chosen by recommendation while implementing step 20; to be moved into
+`DESIGN.md` when the user says so. This settles the earlier open item
+"Buffer pool: no victim because every flush was deferred (ha mode)":
+of (a) Exhausted, (b) wait, (c) drop the lagging reader, the choice is
+(b) for a bounded time, then (c).
+
+- Constraint (unit 1): the writer writes a page only if its LSN is at or
+  below the smallest replay position among the attached readers
+  (`wal::ReaderSet`, owned by the WAL like `SyncRep`, fed by the readers'
+  senders, checked in `BufferPool::flush_frame`). Without readers it is
+  one atomic load. bgwriter passes simply skip deferred pages.
+- A write that must happen waits: an eviction whose victim is deferred
+  flushes the WAL up to the page's LSN (readers can only replay flushed
+  WAL) and waits for the readers; a checkpoint waits for them to reach
+  the flushed position and writes again (up to 20 rounds).
+- Lag limit: readers still behind after `reader_flush_timeout` (default
+  5s) are excluded, so the wait is bounded. A reader more than
+  `reader_max_lag` bytes of WAL behind is excluded as soon as it reports
+  (0: no limit). An excluded reader no longer counts; its sender sends an
+  error and disconnects it.
+  Why not Exhausted: the session would fail for a reason it cannot act
+  on, while the reader is typically milliseconds behind.
+- The reader reports its positions within 10 ms of a change (was 100 ms
+  in step 19), since evictions wait for it.
+- Scope: the constraint holds while a reader is attached. A reader that
+  attaches (or re-attaches) may meet pages written before that, up to the
+  writer's flushed position at the time: it is safe once it has replayed
+  up to that position. Unit 2 makes the reader track this; an excluded or
+  disconnected reader is not safe until then.
 
 ### Reader node design (step 19) — proposals for DESIGN
 
@@ -72,7 +86,7 @@ Chosen by recommendation while implementing step 19; to be moved into
   instead of `Start`. The writer answers with `Keepalive{flushed}` when
   its flushed position advances and when idle; the reader answers each
   and also reports on its own when its positions change (checked every
-  100 ms): `Feedback{flushed: needed, replayed}`. A reader on another
+  10 ms since step 20): `Feedback{flushed: needed, replayed}`. A reader on another
   timeline, or one that needs a removed segment, is refused. A reader
   takes one of max_wal_senders. In pg_stat_replication it shows as a
   row with state 'streaming', sync_state 'async', flush_lsn = replay_lsn

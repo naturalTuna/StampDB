@@ -22,6 +22,7 @@
 //! in the middle of a write fails its checksum and is read again.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::index::WalIndex;
@@ -59,6 +60,8 @@ pub struct LazyReplay {
     disk: DiskManager,
     index: WalIndex,
     records: RecordFetcher,
+    /// Pages found on disk newer than the replay position.
+    future_reads: AtomicU64,
 }
 
 impl LazyReplay {
@@ -74,11 +77,20 @@ impl LazyReplay {
             disk: DiskManager::new(backend.clone()),
             index: WalIndex::new(start),
             records: RecordFetcher::new(backend, cfg, history)?,
+            future_reads: AtomicU64::new(0),
         })
     }
 
     pub fn index(&self) -> &WalIndex {
         &self.index
+    }
+
+    /// How many pages were read from disk with an LSN past the replay
+    /// position at that time. The writer's flush constraint keeps this
+    /// at zero for an attached reader; such a page is still usable (it
+    /// only shows the reader a later state early).
+    pub fn future_reads(&self) -> u64 {
+        self.future_reads.load(Ordering::Relaxed)
     }
 
     /// Takes in the next record of the WAL, stored at `start..end`:
@@ -144,6 +156,11 @@ impl PageSource for LazyReplay {
                 page.fill(0);
             } else {
                 self.read_disk(tag, page)?;
+                // The position is read after the page: replay only moves
+                // forward, so a page past it was written ahead of it.
+                if page_lsn(page) > self.index.indexed() {
+                    self.future_reads.fetch_add(1, Ordering::Relaxed);
+                }
                 pending = self.index.pending(tag, Some(page_lsn(page)));
                 if pending.floor != floor {
                     // A trim ran while the disk was read: the copy may

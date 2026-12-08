@@ -157,6 +157,9 @@ pub fn initdb(
     Ok(())
 }
 
+/// How often a checkpoint writes again after waiting for readers.
+const CHECKPOINT_ROUNDS: usize = 20;
+
 /// Options of [`Engine::start_with`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StartOptions {
@@ -485,9 +488,22 @@ impl Engine {
     pub fn checkpoint_control(&self) -> Result<ControlData> {
         let _serial = self.checkpoint_lock.lock();
         let redo = self.wal.begin_checkpoint();
-        let stats = self.pool.write_all()?;
-        if stats.deferred > 0 {
-            return Err(RecoveryError::CheckpointDeferred(stats.deferred));
+        // Pages newer than what a reader on the shared storage has
+        // replayed are deferred: wait for the readers (those that stay
+        // behind are excluded) and write again. Pages dirtied meanwhile
+        // may need another round.
+        let mut rounds = 0;
+        loop {
+            let stats = self.pool.write_all()?;
+            if stats.deferred == 0 {
+                break;
+            }
+            rounds += 1;
+            if rounds > CHECKPOINT_ROUNDS || self.wal.readers().count() == 0 {
+                return Err(RecoveryError::CheckpointDeferred(stats.deferred));
+            }
+            self.wal.flush_all();
+            self.wal.readers().wait_for(self.wal.flushed_lsn());
         }
         if let Err(e) = self.pool.sync_pending() {
             fatal("data file fsync failed during checkpoint", &e);

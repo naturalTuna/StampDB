@@ -494,10 +494,9 @@ impl BufferPool {
             if dirty {
                 match self.flush_frame(fid) {
                     Ok(FlushOutcome::Written | FlushOutcome::Clean) => {}
+                    Ok(FlushOutcome::Deferred) if self.wait_for_readers(fid)? => {}
                     Ok(FlushOutcome::Deferred) => {
-                        // Single mode never defers. In ha mode, whether to
-                        // wait or drop lagging readers instead is open
-                        // (docs/notes.md).
+                        // Deferred by the flush control itself.
                         self.unpin(fid);
                         tries -= 1;
                         if tries == 0 {
@@ -513,6 +512,27 @@ impl BufferPool {
             }
             return Ok((fid, tag));
         }
+    }
+
+    /// A victim's write was deferred: if readers on the shared storage
+    /// hold it back, waits for them (those that stay behind are
+    /// excluded, so the wait is bounded) and writes the page. Returns
+    /// whether the frame is clean now.
+    fn wait_for_readers(&self, fid: FrameId) -> Result<bool> {
+        let Some(wal) = &self.wal else {
+            return Ok(false);
+        };
+        let lsn = page_lsn(&self.frame(fid).content.read());
+        if wal.readers().may_flush(lsn) {
+            return Ok(false);
+        }
+        // The readers can only replay WAL that is flushed.
+        wal.flush_to(lsn);
+        wal.readers().wait_for(lsn);
+        Ok(matches!(
+            self.flush_frame(fid)?,
+            FlushOutcome::Written | FlushOutcome::Clean
+        ))
     }
 
     /// Takes a frame from the free list, pinned.
@@ -616,6 +636,13 @@ impl BufferPool {
             }
         };
         if !self.control.may_flush(tag, page_lsn(&page)) {
+            return Ok(FlushOutcome::Deferred);
+        }
+        // The flush constraint of shared storage: no page newer than
+        // what every attached reader has replayed.
+        if let Some(wal) = &self.wal
+            && !wal.readers().may_flush(page_lsn(&page))
+        {
             return Ok(FlushOutcome::Deferred);
         }
         let mut copy = AlignedBuf::new(PAGE_SIZE)?;

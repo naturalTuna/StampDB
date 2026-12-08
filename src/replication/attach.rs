@@ -28,7 +28,7 @@ use crate::server::log::log;
 use crate::storage::page::Lsn;
 
 /// How often the reader's positions are looked at for a report.
-const REPORT: Duration = Duration::from_millis(100);
+const REPORT: Duration = Duration::from_millis(10);
 /// Longest wait for the rest of a message once its start has arrived,
 /// and for the authentication, when no timeout is configured.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -445,5 +445,130 @@ mod tests {
         // From the current redo point it is welcome.
         let ok = attach(1, e.control_data().redo);
         assert!(ok.starts_with("Keepalive"), "{ok}");
+    }
+
+    /// A writer with a pool of `frames` pages.
+    fn small_writer(frames: usize) -> (Arc<MemBackend>, Arc<Engine>) {
+        let mem = Arc::new(MemBackend::default());
+        initdb(mem.clone(), Arc::new(FixedFence(FENCE)), cfg()).unwrap();
+        let e = Engine::start(
+            mem.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            frames,
+        )
+        .unwrap();
+        e.create_relation(HEAP).unwrap();
+        e.wal().flush_all();
+        (mem, Arc::new(e))
+    }
+
+    /// The highest page LSN in the heap file on disk.
+    fn max_disk_lsn(mem: &Arc<MemBackend>) -> Lsn {
+        use crate::storage::disk::DiskManager;
+        use crate::storage::page::{BlockNumber, PAGE_SIZE, page_lsn};
+        let disk = DiskManager::new(mem.clone());
+        let mut buf = crate::storage::AlignedBuf::new(PAGE_SIZE).unwrap();
+        (0..disk.nblocks(HEAP).unwrap())
+            .map(|b| {
+                disk.read_page(HEAP, BlockNumber(b), &mut buf).unwrap();
+                page_lsn(&buf)
+            })
+            .max()
+            .unwrap_or(Lsn(0))
+    }
+
+    #[test]
+    fn no_page_newer_than_a_readers_replay_reaches_the_disk() {
+        // 16 frames: the inserts below need to evict dirty pages.
+        let (mem, e) = small_writer(16);
+        let readers = e.wal().readers();
+        readers.configure(Duration::from_millis(600), 0);
+        // A reader that attached at `at` and replays nothing more.
+        let at = e.wal().flushed_lsn();
+        readers.join(77, "stuck", at);
+
+        let w = {
+            let e = e.clone();
+            std::thread::spawn(move || insert(&e, 400))
+        };
+        std::thread::sleep(Duration::from_millis(250));
+        // The writer is waiting for the reader: nothing past its replay
+        // position is on disk, however much the writer has logged.
+        assert!(!w.is_finished());
+        assert!(e.wal().insert_lsn() > at);
+        assert!(max_disk_lsn(&mem) <= at);
+        assert!(!readers.is_excluded(77));
+
+        // The reader does not move: it is excluded and the writer goes
+        // on without it.
+        let end = w.join().unwrap();
+        assert!(readers.is_excluded(77));
+        assert_eq!(readers.count(), 0);
+        assert!(max_disk_lsn(&mem) > at);
+        e.checkpoint().unwrap();
+        assert!(end > at);
+    }
+
+    #[test]
+    fn a_checkpoint_waits_for_the_readers() {
+        let (_mem, e) = small_writer(256);
+        let readers = e.wal().readers();
+        readers.join(77, "slow", e.wal().flushed_lsn());
+        insert(&e, 50);
+        let t = {
+            let e = e.clone();
+            std::thread::spawn(move || {
+                // Replays in steps, a little behind the writer.
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    let flushed = e.wal().flushed_lsn();
+                    e.wal().readers().report(77, flushed, flushed);
+                }
+            })
+        };
+        let start = Instant::now();
+        e.checkpoint().unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        assert!(!readers.is_excluded(77));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn an_attached_reader_never_reads_a_page_from_its_future() {
+        let (mem, e) = small_writer(16);
+        let ws = senders(&e);
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 16).unwrap());
+        let l = link(&r, &ws);
+        wait_until("the reader to attach", || e.wal().readers().count() == 1);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let w = {
+            let (e, done) = (e.clone(), done.clone());
+            std::thread::spawn(move || {
+                for _ in 0..8 {
+                    insert(&e, 150);
+                    e.checkpoint().unwrap();
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        // Scans with a small pool: pages come from disk again and again
+        // while the writer evicts and checkpoints.
+        let mut scans = 0;
+        while !done.load(Ordering::SeqCst) {
+            rows(&r);
+            scans += 1;
+        }
+        w.join().unwrap();
+        assert!(scans > 0);
+        let end = e.wal().flushed_lsn();
+        wait_until("replay", || r.replayed() == end);
+        assert_eq!(rows(&r), 1200);
+        assert_eq!(r.future_reads(), 0);
+        // The reader kept up: it was not excluded.
+        assert_eq!(e.wal().readers().count(), 1);
+        assert_eq!(r.error(), None);
+        l.stop();
     }
 }

@@ -145,6 +145,7 @@ pub struct Wal {
     flushed_cv: Condvar,
     /// Commits wait here for a standby's flush (DESIGN r24).
     sync: super::SyncRep,
+    readers: super::ReaderSet,
 }
 
 impl Wal {
@@ -276,6 +277,7 @@ impl Wal {
             }),
             flushed_cv: Condvar::new(),
             sync: super::SyncRep::default(),
+            readers: super::ReaderSet::default(),
         }
     }
 
@@ -283,6 +285,13 @@ impl Wal {
     /// on by commits.
     pub fn sync_rep(&self) -> &super::SyncRep {
         &self.sync
+    }
+
+    /// The reader nodes attached to this writer (shared storage) and the
+    /// flush constraint they impose: fed by the WAL senders, consulted
+    /// before every page write.
+    pub fn readers(&self) -> &super::ReaderSet {
+        &self.readers
     }
 
     /// Uses `history` (of the current timeline) to find older segments

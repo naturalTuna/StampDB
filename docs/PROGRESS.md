@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 19번 완료)
+마지막 갱신: 2026-12-09 (3단계 20번 단위 1 완료)
 
 ## 진행률
 
@@ -18,10 +18,12 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. 다음 단계는 **3단계 20번: writer의 flush 제약 + reader 지연 한도 관리**. 아직 시작하지 않았다. 먼저 `docs/notes.md`의 "Buffer pool: no victim because every flush was deferred (ha mode)"를 결정해야 한다(추천안을 정해 notes에 적고 진행). 재료는 이미 있다: writer의 sender가 reader마다 `replayed`를 알고(`SenderStatus.reader`), 버퍼 풀은 `FlushControl::may_flush(tag, page_lsn)`으로 flush를 보류할 수 있다. 19번의 설계와 한계는 `docs/notes.md` "Reader node design (step 19)"와 아래 "완료: 3단계 19번".
+1. **3단계 20번(flush 제약 + reader 지연 한도) 진행 중: 2개 단위 중 1개 완료.** 설계는 `docs/notes.md` "Flush constraint and reader lag limit (step 20)"(추천대로 정함: 막힌 flush는 한도까지 기다린 뒤 뒤처진 reader를 제외).
+   - (완료) 단위 1: `wal::ReaderSet`(Wal이 소유; reader별 재생 위치, 최소값 이하 LSN의 페이지만 flush 허용, `wait_for`가 `reader_flush_timeout` 뒤 뒤처진 reader 제외, `reader_max_lag` 바이트 초과 시 보고 시점에 제외), 버퍼 풀의 flush 검사와 victim 대기(`wait_for_readers`), 체크포인트의 대기 후 재시도, sender의 join/report/leave와 제외된 reader 끊기(`sender::EXCLUDED`), reader 보고 주기 10ms, `Reader::future_reads`(재생 위치보다 새로운 디스크 페이지를 읽은 횟수).
+   - (다음) 단위 2: 설정 `reader_flush_timeout`, `reader_max_lag`를 tidemark.conf로 노출하고 서버에서 `ReaderSet::configure` 호출. reader 쪽: 제외 통지(`EXCLUDED`)를 받으면 프로세스를 FATAL로 끝내거나 처음부터 다시 시작. 붙은 직후와 다시 붙은 뒤 "안전 지점"(붙을 때 writer의 flush 위치까지 재생) 추적 — 21번에서 질의를 받을 조건. 프로세스 통합 테스트(kill -STOP으로 얼린 reader가 한도 뒤 제외되고 writer는 계속 진행). SETUP.md 갱신.
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 20번으로 갱신 (아직 16번으로 적혀 있다).
 3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
-4. 20번 전에 결정할 것: `docs/notes.md` "Buffer pool: no victim because every flush was deferred (ha mode)".
+4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. 확인할 것: 2026-12-07에 `cargo test` 전체 실행 중 단위 테스트 1개가 한 번 실패했으나 이름을 남기지 못했고, 이후 단위 12회·전체 2회는 통과했다. `cluster::node`의 keeper 테스트 lease를 300ms에서 1s로 늘렸지만 원인이었는지는 모른다. 다시 실패하면 출력을 파일로 남겨 테스트를 특정한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
 
@@ -75,7 +77,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 443개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 450개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -180,7 +182,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - 백업·PITR(r16): 베이스 백업은 서버 쪽 디렉터리에만 쓴다(네트워크 백업은 15단계 이후), 한 번에 하나. pg_current_wal_lsn()·pg_switch_wal()은 pg_lsn이 없어 text. `SELECT tidemark_base_backup('x')`는 PG의 레코드 한 컬럼 대신 세 컬럼. 아카이브 복구 중 세그먼트는 아카이브를 우선한다. 아카이브 정리(오래된 세그먼트 삭제)는 운영자가 한다. `--archive` 없이 복원한 두 클러스터는 같은 timeline이 될 수 있다 (같은 아카이브에 쓰면 r17로 검출만 함).
 - WAL: insert lock 하나, flush 시 버퍼 복사, 메모리 버퍼 상한 없음.
 - 버퍼 풀 크기 검사는 세션당 16 pin 추정에 기댄다 (측정한 상한 아님; B+Tree insert는 레벨당 약 2개 pin).
-- ha 모드에서 모든 victim의 flush가 보류될 때의 동작: 미결 (`docs/notes.md`, 20단계 전 결정).
+- (20번에서 해소) ha 모드에서 모든 victim의 flush가 보류될 때의 동작.
 - 관측성: 자체 stderr 로그(r15). tracing 도입 여부는 open_questions에 남아 있다.
 - 복제(r19~r21): async만 (sync는 17단계). 전송은 암호화하지 않는다. 슬롯 없음: 끊긴 대기 사본의 세그먼트는 보존하지 않고, 실행 중인 대기 사본은 아카이브로 출처를 바꾸지 않는다(재시작 필요). 대기 사본은 읽기 질의를 받지 않는다(hot standby는 3단계). 대기 사본 쪽 아카이브·연쇄 복제 없음. restartpoint 동안 재생이 멈춘다. pg_stat_replication의 LSN은 text이고 sender는 pg_stat_activity에 없다.
 - 서버(r15): trust만, SSL 없음(거절), 프로토콜 3.0만. CancelRequest는 효과 없음(실행 중 문장 중단 불가, statement_timeout은 0만). COPY 없음. pg_catalog 없음(psql `\d`, JDBC 메타데이터 조회 불가). extended query도 Execute마다 자동 커밋(PG는 Sync까지 묵시적 트랜잭션). Bind마다 다시 바인딩·계획(계획 캐시 없음). 파라미터 타입은 추론하지 않음(ParameterDescription은 지정 없으면 text). 완료된 포털 재실행은 EmptyQueryResponse. 남은 행이 정확히 max_rows면 PG와 달리 바로 CommandComplete.

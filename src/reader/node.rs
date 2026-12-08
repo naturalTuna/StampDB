@@ -228,6 +228,12 @@ impl Reader {
         self.replay.index().entries()
     }
 
+    /// Pages found on disk newer than the replay position (see
+    /// [`LazyReplay::future_reads`]).
+    pub fn future_reads(&self) -> u64 {
+        self.replay.future_reads()
+    }
+
     /// Why following the WAL stopped, if it failed.
     pub fn error(&self) -> Option<String> {
         self.shared.progress.lock().error.clone()
