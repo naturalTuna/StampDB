@@ -22,12 +22,12 @@ use super::control::{ControlData, ControlFile, DbState, RecoveryTarget};
 use super::log::{Wal, WalConfig, WalReader, xlog_info};
 use super::record::{Record, RmgrId};
 use super::{WalError, fatal};
-use crate::access::{RedoError, redo_block};
+use crate::access::{RedoError, redo_page};
 use crate::buffer::{BufferError, BufferPool, BufferTag, FlushControl};
 use crate::storage::StorageError;
 use crate::storage::backend::{FenceSource, FileKey, RelFileId, StorageBackend};
 use crate::storage::disk::DiskManager;
-use crate::storage::page::{Lsn, page_lsn, set_page_lsn};
+use crate::storage::page::Lsn;
 use crate::txn::{LocalTxnManager, TxnError, Xid};
 
 /// First OID handed out for user objects; lower ones are reserved for the
@@ -600,15 +600,9 @@ fn apply(
             pool.fetch(tag)?
         };
         let mut page = pin.write();
-        if let Some(img) = &b.image {
-            page.copy_from_slice(img);
-        } else if b.will_init || page_lsn(&page) < end {
-            redo_block(rec, idx, &mut page)?;
-        } else {
-            continue;
+        if redo_page(rec, idx, end, &mut page)? {
+            page.mark_dirty();
         }
-        set_page_lsn(&mut page, end);
-        page.mark_dirty();
     }
     Ok(())
 }

@@ -6,6 +6,7 @@ pub mod buffer;
 pub mod catalog;
 pub mod cluster;
 pub mod lock;
+pub mod reader;
 pub mod replication;
 pub mod server;
 pub mod sql;

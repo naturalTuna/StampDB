@@ -24,6 +24,42 @@ moved into `DESIGN.md`.
     "reader lag limit" in `ha_and_backup_design`)?
 - Decide before step 20.
 
+### Reader node design (step 19) — proposals for DESIGN
+
+Chosen by recommendation while implementing step 19; to be moved into
+`DESIGN.md` (next rN) when the user says so.
+
+- Where the WAL comes from: the reader reads the WAL from the shared
+  storage (the writer's own segment files). The replication channel only
+  carries positions: the writer's flushed LSN to the reader, and the
+  reader's replay position and the oldest LSN it still needs back
+  (PolarDB's way; an Aurora-style byte stream would send what the shared
+  storage already has and need private storage on the reader).
+  The start request gets a role, so that a reader is never a synchronous
+  standby or a failover candidate, and its sender holds WAL segments from
+  the oldest LSN the reader needs.
+- The reader never writes to the shared storage: no data pages (its pool
+  never has dirty pages), no WAL, no control file. It reads the control
+  file to find the redo point to start from.
+- Index (`reader::WalIndex`, unit 1): page → start LSNs of the records
+  that changed it. A record with a full page image or a page
+  initialization replaces the page's earlier entries. Records are read
+  again from the WAL when a page is used.
+- Trimming: when the reader indexes a checkpoint record, entries before
+  its redo point go (the disk covers them), after the reader has caught
+  up or dropped its in-memory copies of the pages concerned. A page read
+  from disk during a trim is detected by the trim point changing and is
+  read again.
+- A reader that finds a WAL segment it needs removed (it fell behind and
+  lost its hold) stops with an error; a restart starts over from the
+  control file's redo point. Step 20 adds the lag limit.
+- Until step 20 (flush constraint) the reader can read a page from disk
+  that is newer than its replay position; until step 21 (running-xacts
+  and snapshots) it serves no queries (57P03 like a standby).
+- Open for the server unit: the reader shares the data directory, so it
+  cannot share `tidemark.conf` (port, role). Proposal: `tidemark server
+  -D <shared dir> --role=reader --config <file>`.
+
 ### Witness protocol details (step 18, unit 2) — proposals for DESIGN
 
 Chosen while implementing r25; none contradicts it, but they are not
