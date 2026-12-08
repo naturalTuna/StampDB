@@ -241,13 +241,7 @@ impl ControlFile {
         backend: Arc<dyn StorageBackend>,
         fence: Arc<dyn FenceSource>,
     ) -> Result<(Self, ControlData)> {
-        let mut buf = AlignedBuf::new(2 * IO_ALIGN)?;
-        backend.read_at(FileKey::Control, 0, &mut buf)?;
-        let best = [&buf[..IO_ALIGN], &buf[IO_ALIGN..]]
-            .into_iter()
-            .filter_map(ControlData::decode)
-            .max_by_key(|(seq, _)| *seq)
-            .ok_or(WalError::ControlCorrupt)?;
+        let best = Self::newest(backend.as_ref())?;
         Ok((
             Self {
                 backend,
@@ -256,6 +250,25 @@ impl ControlFile {
             },
             best.1,
         ))
+    }
+
+    /// The newest valid block and its sequence number.
+    fn newest(backend: &dyn StorageBackend) -> Result<(u64, ControlData)> {
+        let mut buf = AlignedBuf::new(2 * IO_ALIGN)?;
+        backend.read_at(FileKey::Control, 0, &mut buf)?;
+        [&buf[..IO_ALIGN], &buf[IO_ALIGN..]]
+            .into_iter()
+            .filter_map(ControlData::decode)
+            .max_by_key(|(seq, _)| *seq)
+            .ok_or(WalError::ControlCorrupt)
+    }
+
+    /// Reads the current contents without a handle to update them (a
+    /// reader node looking at the writer's control file). The writer
+    /// replaces the older of the two blocks, so a block caught in the
+    /// middle of a write leaves the previous contents readable.
+    pub fn read(backend: &dyn StorageBackend) -> Result<ControlData> {
+        Ok(Self::newest(backend)?.1)
     }
 
     /// Durably replaces the contents by writing the other block. Aborts the

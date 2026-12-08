@@ -58,6 +58,16 @@ Chosen by recommendation while implementing step 19; to be moved into
   a trim is detected by the trim point changing and is read again.
 - A page that fails its checksum is read again (50 times, 2 ms apart)
   before the error is reported.
+- Following (unit 3): the reader takes a record once it reads it with a
+  valid checksum and chain, also before the writer announces it as
+  flushed. Without an announcement it looks at the WAL every 50 ms.
+- Known gaps until later steps: a relation whose creating WAL the reader
+  has not seen yet shows as zeroed blocks on disk (the reader's catalog
+  does not know it yet either); a dropped relation whose buffer is pinned
+  fails replay (query conflicts, step 21); the reader stays on the
+  timeline it started on (step 22); a reader that has not read a segment
+  before the writer removes it stops advancing without noticing (hold in
+  unit 4, lag limit in step 20).
 - A reader that finds a WAL segment it needs removed (it fell behind and
   lost its hold) stops with an error; a restart starts over from the
   control file's redo point. Step 20 adds the lag limit.

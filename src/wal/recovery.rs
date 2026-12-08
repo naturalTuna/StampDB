@@ -736,11 +736,11 @@ fn checkpoint_record(redo: Lsn) -> Record {
     rec
 }
 
-pub(super) fn is_checkpoint(rec: &Record) -> bool {
+pub(crate) fn is_checkpoint(rec: &Record) -> bool {
     rec.rmgr == RmgrId::Xlog && rec.info == xlog_info::CHECKPOINT
 }
 
-pub(super) fn checkpoint_redo(rec: &Record) -> Option<Lsn> {
+pub(crate) fn checkpoint_redo(rec: &Record) -> Option<Lsn> {
     let b: [u8; 8] = rec.main.as_slice().try_into().ok()?;
     Some(Lsn(u64::from_le_bytes(b)))
 }

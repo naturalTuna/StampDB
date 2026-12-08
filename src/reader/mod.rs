@@ -9,9 +9,11 @@
 //! records arrive ([`LazyReplay`]). Pages are never written back.
 
 pub mod index;
+pub mod node;
 pub mod replay;
 
 pub use index::{Pending, WalIndex};
+pub use node::Reader;
 pub use replay::{LazyReplay, NeverFlush, ReaderError};
 
 use crate::access::{RedoError, redo_page};
