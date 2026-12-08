@@ -1,30 +1,26 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 19번 단위 4 완료)
+마지막 갱신: 2026-12-09 (3단계 19번 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
-| 전체 로드맵 22개 항목 중 완료 | 18개 (약 82%) |
+| 전체 로드맵 22개 항목 중 완료 | 19개 (약 86%) |
+| 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 1개 (25%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
-| 작업량 가중 추정 (전체) | 약 73% |
+| 작업량 가중 추정 (전체) | 약 79% |
 
-남은 큰 덩어리: 3단계(공유 스토리지 다중 reader, 19~22번).
+남은 큰 덩어리: 3단계의 20~22번(flush 제약과 지연 한도, reader 스냅샷, reader 승격).
 
 ## 다음에 이어서 할 일 (재개 지점)
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **3단계 19번(reader 노드) 진행 중: 5개 단위 중 4개 완료.** 설계는 `docs/notes.md` "Reader node design (step 19)"(추천대로 정함, DESIGN 반영 대기).
-   - (완료) 단위 1: 페이지별 WAL 인덱스 `reader::WalIndex`, 페이지 단위 재생 `reader::redo_for_page`, 복구·대기 사본과 공유하는 `access::redo_page`.
-   - (완료) 단위 2: 읽기 전용 버퍼 풀(`BufferPool::with_source`, `PageSource`, `apply_if_resident`; dirty 표시와 extend는 동작하지 않음), `reader::LazyReplay`(풀에 없는 페이지는 fetch 때 rebuild 레코드 또는 디스크 + 인덱스의 레코드로 만들고, 풀에 있는 페이지는 레코드가 올 때 바로 적용), 체크섬 불일치 시 재읽기, trim과의 경쟁 검출, `wal::RecordFetcher`(LSN으로 레코드 하나 읽기).
-   - (완료) 단위 3: `reader::Reader`(src/reader/node.rs) — control 파일을 쓰지 않고 읽어(`ControlFile::read`) redo부터 WAL을 인덱싱하고, 따라가기 스레드가 새 레코드를 반영한다. 체크포인트 레코드에서 인덱스를 trim한다. `notify_flushed`(writer의 flush 위치 통지), `replayed`, `needed`(writer가 보존해야 할 가장 오래된 LSN), `wait_replayed`. 통지가 없으면 50ms마다 WAL 끝을 직접 확인한다.
-   - (완료) 단위 4: 복제 채널의 reader 역할 — `Msg::Attach{timeline, needed, name}`, sender의 reader 모드(`serve_reader`: WAL 바이트 없이 flush 위치만 Keepalive로 알림, `needed`의 세그먼트부터 hold, 동기 대상 아님), reader 쪽 `replication::attach::ReaderLink`(통지를 `Reader::notify_flushed`로 넘기고 `needed`/`replayed`를 Feedback으로 보고, 끊기면 재접속). `SenderStatus.reader`.
-   - (다음) 단위 5: 서버 — `tidemark server --role=reader`(설정 파일 분리는 notes의 제안 참고), 클라이언트는 57P03 거절, 프로세스 통합 테스트.
-2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 19번으로 갱신 (아직 16번으로 적혀 있다).
-3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에 있다. 사용자가 지시하면 DESIGN.md r26으로 옮긴다 (decisions는 지시 없이 고치지 않는다).
+1. 다음 단계는 **3단계 20번: writer의 flush 제약 + reader 지연 한도 관리**. 아직 시작하지 않았다. 먼저 `docs/notes.md`의 "Buffer pool: no victim because every flush was deferred (ha mode)"를 결정해야 한다(추천안을 정해 notes에 적고 진행). 재료는 이미 있다: writer의 sender가 reader마다 `replayed`를 알고(`SenderStatus.reader`), 버퍼 풀은 `FlushControl::may_flush(tag, page_lsn)`으로 flush를 보류할 수 있다. 19번의 설계와 한계는 `docs/notes.md` "Reader node design (step 19)"와 아래 "완료: 3단계 19번".
+2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 20번으로 갱신 (아직 16번으로 적혀 있다).
+3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
 4. 20번 전에 결정할 것: `docs/notes.md` "Buffer pool: no victim because every flush was deferred (ha mode)".
 5. 확인할 것: 2026-12-07에 `cargo test` 전체 실행 중 단위 테스트 1개가 한 번 실패했으나 이름을 남기지 못했고, 이후 단위 12회·전체 2회는 통과했다. `cluster::node`의 keeper 테스트 lease를 300ms에서 1s로 늘렸지만 원인이었는지는 모른다. 다시 실패하면 출력을 파일로 남겨 테스트를 특정한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
@@ -62,7 +58,7 @@ src/buffer    버퍼 풀, PinGuard, FlushControl
 src/types     데이터 타입과 직렬화 (varlena)
 src/access    tuple(튜플 형식), heap(MVCC DML 포함), btree(key/page/tree), visibility, redo 분기
 src/txn       Xid/TxnId, ProcArray, Snapshot, CLOG, LocalTxnManager, Transaction(RC/SI)
-src/reader    reader 노드: index(페이지별 WAL 인덱스), replay(LazyReplay: 읽기 전용 풀의 페이지 소스와 레코드 반영), node(Reader: WAL 따라가기 스레드), redo_for_page — 19번 진행 중
+src/reader    reader 노드(공유 스토리지): index(페이지별 WAL 인덱스), replay(LazyReplay: 읽기 전용 풀의 페이지 소스와 레코드 반영), node(Reader: WAL 따라가기 스레드), redo_for_page
 src/lock      lock manager (PG 8모드, FIFO, xid 대기, deadlock 검출, lock_timeout)
 src/stats     테이블 통계 (메모리 카운터, 트랜잭션별 집계 반영, vacuum 결과)
 src/vacuum    수동 VACUUM 진입점 (prune → 인덱스 bulk delete → UNUSED → 빈 leaf 삭제)
@@ -79,7 +75,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 442개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 443개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -126,7 +122,21 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 
+## 완료: 3단계 19번 (reader 노드: WAL 인덱스 + 지연 재생)
+
+설계는 `docs/notes.md` "Reader node design (step 19)" (추천대로 정함, DESIGN 반영 대기). reader는 공유 스토리지의 WAL을 직접 읽고 복제 채널로는 위치만 주고받는다(PolarDB 방식).
+
+- `1f498ed` reader: `reader::WalIndex`(페이지 → 레코드 시작 LSN 목록; full page image나 초기화 레코드가 앞선 항목을 대체; 체크포인트 redo로 trim), `reader::redo_for_page`, 복구·대기 사본과 공유하는 `access::redo_page`.
+- `2ca651c` reader: 읽기 전용 버퍼 풀(`BufferPool::with_source`, `PageSource`, `apply_if_resident`; dirty 표시와 extend는 동작하지 않음), `reader::LazyReplay`(풀에 없는 페이지는 fetch 때 rebuild 레코드 또는 디스크 + 인덱스의 레코드로 만들고, 풀에 있는 페이지는 레코드가 올 때 따라가기 스레드가 바로 적용), 체크섬 불일치 재읽기(2ms × 50), trim 경쟁 검출(`Pending::floor`), `wal::RecordFetcher`.
+- `63fc7cb` reader: `reader::Reader` — `ControlFile::read`로 redo를 찾아 WAL 인덱싱, 따라가기 스레드, 체크포인트 레코드에서 trim, `notify_flushed`/`replayed`/`needed`/`wait_replayed`.
+- `75d305a` replication: `Msg::Attach`, sender의 reader 모드(`serve_reader`: flush 위치만 알림, `needed`부터 세그먼트 hold, 동기 대상 아님), `replication::attach::ReaderLink`.
+- (이 문서와 같은 커밋) server: `tidemark server -D <공유 디렉터리> --role reader --config <파일>`. 클라이언트는 57P03으로 거절(스냅샷은 21번). tests/standby.rs에 두 프로세스 시나리오(같은 디렉터리의 writer와 reader, writer kill -9 후 재기동, reader 재시작, writer 정상 종료 후 재기동).
+
+남은 단위: 없음.
+
 ## 이전 단계에서 넘어온 한계와 미결 사항
+
+- reader(19번): 질의를 받지 않는다(21번). flush 제약이 없어 자기 재생 위치보다 새로운 페이지를 디스크에서 읽을 수 있다(20번). 시작한 timeline에 머문다(22번). 삭제된 relation의 버퍼가 pin되어 있으면 재생이 실패한다(질의 충돌, 21번). writer에 붙지 않은(primary_address 없음, 또는 끊긴) reader가 필요한 WAL 세그먼트는 보존되지 않는다: 인덱스가 가리키는 레코드가 지워졌으면 그 페이지 load가 오류이고, 아직 읽지 않은 세그먼트가 지워졌으면 알아채지 못하고 멈춘다(재시작하면 새 redo부터 다시 시작; 지연 한도는 20번). reader도 max_wal_senders 한 자리를 쓴다. pg_stat_replication에서 대기 사본과 구분되는 컬럼이 없다(application_name으로 구분). `--role`은 writer와 reader만 받는다(대기 사본은 control 파일이 정한다).
 
 - (6단계에서 해소) 미커밋 행 비가시, 커밋 flush 후 hint, 동시 delete/update 보호.
 - B+Tree 엔트리에는 가시성 정보가 없다: 인덱스 스캔은 heap에서 다시 확인해야 한다 (`fetch_visible`). unique 검사는 10단계.

@@ -241,6 +241,30 @@ replication_secret_file = 'repl.secret'   # witness의 secret_file과 같은 내
 - 한계: lease는 "검사 → 프로세스 정지 → 쓰기" 사이의 창을 막지 못한다 (tests/fencing.rs가 failpoint로 재현). 2단계에서는 노드마다 저장소가 따로라 피해가 없지만, 공유 스토리지에서는 스토리지 레벨 fencing이 필요하다. 아카이브와 베이스 백업 디렉토리 쓰기는 검사하지 않는다.
 - failpoint(debug 빌드만): `TIDEMARK_FAILPOINTS='이름=동작;...'`, 동작은 `abort`, `sleep:<ms>`, `wait:<파일>`(그 파일이 있는 동안 멈춤). 지점: `fence-checked`(fence 검사 직후, 쓰기 직전), `lease-lost`(lease를 잃은 뒤 abort 직전).
 
+## reader 노드 (공유 스토리지, 3단계 19번)
+
+reader는 writer가 돌고 있는 **같은 데이터 디렉터리**에서 뜨는 별도 프로세스다. 그 디렉터리에 아무것도 쓰지 않고 writer의 WAL을 따라간다. 디렉터리의 `tidemark.conf`는 writer의 것이므로 reader 설정은 따로 둔다.
+
+```sh
+# writer (tidemark.conf): 복제 포트를 연다
+max_wal_senders = 2
+replication_secret_file = 'repl.secret'
+
+# reader 설정 파일 (예: ~/reader1.conf)
+port = 5442
+primary_address = 'localhost:5433'        # writer의 복제 포트
+replication_secret_file = 'repl.secret'   # 데이터 디렉터리 기준 경로 (또는 절대 경로)
+cluster_name = 'reader1'
+
+./target/release/tidemark server -D ~/data --role reader --config ~/reader1.conf
+```
+
+- 로그: `reader indexed the WAL from X to Y`, `reader attached to the writer`. writer 쪽은 `reader "reader1" ... attached`, `pg_stat_replication`에 한 행(state streaming, sync_state async, replay_lsn이 reader의 재생 위치).
+- 아직 질의는 받지 않는다: 접속하면 57P03으로 거절한다 (스냅샷은 21번).
+- reader는 동기 복제 대상이 아니고 자동 승격 대상도 아니다. max_wal_senders 한 자리를 쓴다.
+- writer는 붙어 있는 reader가 필요하다고 보고한 지점부터 WAL 세그먼트를 지우지 않는다. writer가 재시작해도 reader는 그대로 두면 다시 붙는다.
+- 한계: writer의 페이지 쓰기를 reader에 맞춰 늦추는 flush 제약은 20번이다. reader는 시작한 timeline에 머문다.
+
 ## Claude Code로 이어서 작업하기
 
 1. 저장소 루트에서 Claude Code를 실행한다. `CLAUDE.md`가 자동으로 읽힌다.

@@ -83,9 +83,15 @@ Chosen by recommendation while implementing step 19; to be moved into
 - Until step 20 (flush constraint) the reader can read a page from disk
   that is newer than its replay position; until step 21 (running-xacts
   and snapshots) it serves no queries (57P03 like a standby).
-- Open for the server unit: the reader shares the data directory, so it
-  cannot share `tidemark.conf` (port, role). Proposal: `tidemark server
-  -D <shared dir> --role=reader --config <file>`.
+- Server (unit 5): `tidemark server -D <shared dir> --role reader
+  [--config <file>] [-c name=value]...`. The directory's `tidemark.conf`
+  is the writer's, so the reader's settings (port, primary_address,
+  cluster_name, replication_secret_file) come from `--config`; without
+  it the directory's file is read and `-c` must override what differs.
+  `--role` takes `writer` (default) or `reader`; a standby is still
+  chosen by the control file. Without primary_address the reader runs
+  unattached, with a warning. A reader on a standby's directory is
+  refused.
 
 ### Witness protocol details (step 18, unit 2) — proposals for DESIGN
 

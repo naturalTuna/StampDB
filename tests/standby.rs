@@ -85,6 +85,33 @@ impl Server {
         s
     }
 
+    /// A reader node on the data directory of a running writer, with its
+    /// own settings file; its stderr goes to `<data>.reader.log`.
+    fn spawn_reader(data: &Path, config: &Path, port: u16) -> Self {
+        let log = data.with_extension("reader.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        let child = Command::new(BIN)
+            .args(["server", "-D", p(data), "--role", "reader"])
+            .args(["--config", p(config)])
+            .stderr(file)
+            .spawn()
+            .unwrap();
+        let mut s = Self { child, port, log };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            if let Some(status) = s.child.try_wait().unwrap() {
+                panic!("reader exited with {status}: {}", s.log_text());
+            }
+            assert!(Instant::now() < deadline, "reader did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        s
+    }
+
     fn client(&self) -> Client {
         Client::connect(self.port)
     }
@@ -1129,4 +1156,108 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
     insert(&mut c, 161..170);
     drop(c);
     primary.stop();
+}
+
+/// The reader's row in the writer's pg_stat_replication, once it has
+/// taken in all of the writer's WAL.
+fn wait_reader_caught_up(c: &mut Client) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = c.query(
+            "SELECT application_name, state, sync_state, replay_lsn = pg_current_wal_lsn() \
+             FROM pg_stat_replication",
+        );
+        if let Some(row) = r.first()
+            && row[3] == "t"
+        {
+            return row.clone();
+        }
+        assert!(Instant::now() < deadline, "reader did not catch up: {r:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A writer and a reader node as two processes on one data directory
+/// (DESIGN: shared storage, developed on one server): the reader attaches
+/// to the writer, follows its WAL across a crash and restart of the
+/// writer and a restart of its own, refuses clients, and leaves the
+/// directory to the writer.
+#[test]
+fn a_reader_node_follows_the_writer_on_its_directory() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = t.path().join("shared");
+    let secret = t.path().join("repl.secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+
+    let (wport, rport, qport) = (free_port(), free_port(), free_port());
+    let writer_opts = vec![
+        "max_wal_senders=2".to_owned(),
+        format!("replication_port={rport}"),
+        format!("replication_secret_file={}", p(&secret)),
+        // Commits must not wait for a reader: it stores no WAL.
+        "replication_mode=sync".to_owned(),
+    ];
+    // The reader's own settings: the directory's tidemark.conf is the
+    // writer's.
+    let conf = t.path().join("reader.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "port = {qport}\n\
+             listen_addresses = '127.0.0.1'\n\
+             primary_address = '127.0.0.1:{rport}'\n\
+             replication_secret_file = '{}'\n\
+             cluster_name = 'r1'\n\
+             wal_retrieve_retry_interval = 100ms\n",
+            p(&secret)
+        ),
+    )
+    .unwrap();
+
+    let writer = Server::spawn(&data, wport, &writer_opts);
+    let mut c = writer.client();
+    c.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    insert(&mut c, 0..300);
+
+    let mut reader = Server::spawn_reader(&data, &conf, qport);
+    reader.wait_log("reader attached to the writer");
+    // No snapshots on a reader yet: clients are turned away.
+    assert_eq!(Client::refused(qport).0, "57P03");
+    let row = wait_reader_caught_up(&mut c);
+    assert_eq!(row[..3], ["r1", "streaming", "async"]);
+    // With only a reader attached, a sync writer commits without
+    // waiting (degraded, no standby).
+    insert(&mut c, 300..600);
+    wait_reader_caught_up(&mut c);
+
+    // The writer is killed and recovers; the reader stays up and
+    // attaches again.
+    drop(c);
+    writer.kill();
+    let writer = Server::spawn(&data, wport, &writer_opts);
+    let mut c = writer.client();
+    assert_eq!(c.one("SELECT count(*) FROM t"), "600");
+    insert(&mut c, 600..900);
+    wait_reader_caught_up(&mut c);
+    assert!(reader.child.try_wait().unwrap().is_none(), "reader is up");
+
+    // The reader restarts and starts over from the writer's checkpoint.
+    let log = reader.stop();
+    assert!(log.contains("reader node is shut down"), "{log}");
+    insert(&mut c, 900..1000);
+    let reader = Server::spawn_reader(&data, &conf, qport);
+    wait_reader_caught_up(&mut c);
+
+    // The writer shuts down cleanly with the reader attached, and the
+    // directory is intact for its next start.
+    drop(c);
+    writer.stop();
+    let writer = Server::spawn(&data, wport, &writer_opts);
+    let mut c = writer.client();
+    assert_eq!(c.one("SELECT count(*) FROM t"), "1000");
+    wait_reader_caught_up(&mut c);
+    let log = reader.stop();
+    assert!(!log.contains("FATAL"), "{log}");
 }

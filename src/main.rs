@@ -3,6 +3,7 @@
 //! ```text
 //! tidemark initdb -D <dir>
 //! tidemark server -D <dir> [-c name=value]...
+//! tidemark server -D <dir> --role reader [--config <file>] [-c name=value]...
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>]
 //!              [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS']
 //!              [--target-timeline N|latest]
@@ -16,6 +17,15 @@
 //! (DESIGN r19): it replays the WAL streamed from primary_address and
 //! refuses clients, until `tidemark promote` makes it a primary on a new
 //! timeline in the same process (DESIGN r22).
+//!
+//! `tidemark server --role reader` runs a reader node on the data
+//! directory a writer is running on (shared storage, DESIGN: writer/reader
+//! coordination): it writes nothing there, follows the writer's WAL, and
+//! attaches to the writer at primary_address so that the writer keeps the
+//! WAL it needs. Its settings (port, primary_address, cluster_name) come
+//! from `--config <file>` instead of the directory's tidemark.conf, which
+//! is the writer's. Until snapshots exist on readers (step 21) it refuses
+//! clients like a standby.
 //!
 //! `tidemark witness` is the process that grants the writer lease and
 //! decides automatic failover (DESIGN r25); its directory holds
@@ -37,6 +47,8 @@ use tidemark::cluster::node::{Heartbeats, Promotion};
 use tidemark::cluster::witness::{self, Witness, WitnessConfig};
 use tidemark::cluster::{FencedBackend, Lease, LeaseFlush, LeaseKeeper, WitnessClient};
 use tidemark::lock::WaitPolicy;
+use tidemark::reader::Reader;
+use tidemark::replication::attach::ReaderLink;
 use tidemark::replication::auth::read_secret_file;
 use tidemark::replication::receiver::{ReceiverConfig, WalReceiver};
 use tidemark::replication::sender::{SenderConfig, WalSenders};
@@ -60,6 +72,10 @@ const USAGE: &str = "\
 usage:
   tidemark initdb -D <dir>                      create a database cluster
   tidemark server -D <dir> [-c name=value]...   run the server
+  tidemark server -D <dir> --role reader [--config <file>] [-c name=value]...
+                                            run a reader node on a running writer's
+                                            directory (settings from <file>, not from
+                                            the directory's tidemark.conf)
   tidemark restore -B <backup> -D <dir> [--archive <dir>]
        [--target-lsn X/Y | --target-xid N | --target-time 'YYYY-MM-DD HH:MM:SS[.ffffff]']
        [--target-timeline N|latest]
@@ -90,7 +106,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("initdb") => parse_args(&args[1..]).and_then(|(dir, _)| initdb(&dir)),
-        Some("server") => parse_args(&args[1..]).and_then(|(dir, opts)| server(&dir, &opts)),
+        Some("server") => server_args(&args[1..]).and_then(|a| match a.role {
+            Role::Writer => server(&a.dir, &a.config, &a.opts),
+            Role::Reader => reader(&a.dir, &a.config, &a.opts),
+        }),
         Some("restore") => restore(&args[1..]),
         Some("promote") => parse_args(&args[1..]).and_then(|(dir, opts)| match opts.is_empty() {
             true => promote(&dir),
@@ -111,6 +130,67 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What `tidemark server` runs as. A standby is not chosen here: the
+/// control file says so (DESIGN r19).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Writer,
+    Reader,
+}
+
+/// The arguments of `tidemark server`.
+struct ServerArgs {
+    dir: PathBuf,
+    opts: Vec<String>,
+    role: Role,
+    /// The settings file; by default the data directory's.
+    config: PathBuf,
+}
+
+fn parse_role(v: &str) -> Result<Role, String> {
+    match v {
+        "writer" => Ok(Role::Writer),
+        "reader" => Ok(Role::Reader),
+        other => Err(format!(
+            "unknown role \"{other}\" (writer or reader)\n{USAGE}"
+        )),
+    }
+}
+
+/// `-D <dir>`, `--role`, `--config` and the `-c` options.
+fn server_args(args: &[String]) -> Result<ServerArgs, String> {
+    let (mut dir, mut config, mut role) = (None, None, Role::Writer);
+    let mut opts = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-D" => dir = it.next().map(PathBuf::from),
+            "-c" => opts.push(it.next().ok_or("-c needs name=value")?.clone()),
+            "--role" => role = parse_role(it.next().ok_or("--role needs a role")?)?,
+            "--config" => {
+                config = Some(PathBuf::from(it.next().ok_or("--config needs a file")?));
+            }
+            other => match other.strip_prefix("--role=") {
+                Some(v) => role = parse_role(v)?,
+                None => return Err(format!("unexpected argument \"{other}\"\n{USAGE}")),
+            },
+        }
+    }
+    let dir = dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?;
+    if let Some(c) = &config
+        && !c.exists()
+    {
+        return Err(format!("settings file {} does not exist", c.display()));
+    }
+    let config = config.unwrap_or_else(|| dir.join(CONFIG_FILE));
+    Ok(ServerArgs {
+        dir,
+        opts,
+        role,
+        config,
+    })
 }
 
 /// `-D <dir>` and the `-c` options.
@@ -196,7 +276,7 @@ fn restore(args: &[String]) -> Result<(), String> {
         None,
         &format!("backup copied into {}, starting recovery", dir.display()),
     );
-    let cfg = load_config(&dir, &[])?;
+    let cfg = load_config(&dir.join(CONFIG_FILE), &[])?;
     let backend = Arc::new(LocalDirBackend::open(&dir).map_err(|e| e.to_string())?);
     let engine = Engine::start(
         backend,
@@ -247,11 +327,10 @@ fn initdb(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load_config(dir: &Path, opts: &[String]) -> Result<Config, String> {
+fn load_config(path: &Path, opts: &[String]) -> Result<Config, String> {
     let mut cfg = Config::default();
-    let path = dir.join(CONFIG_FILE);
     if path.exists() {
-        let text = std::fs::read_to_string(&path)
+        let text = std::fs::read_to_string(path)
             .map_err(|e| format!("could not read {}: {e}", path.display()))?;
         cfg.apply_file(&text)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -330,7 +409,10 @@ fn install_signal_handlers() {
 /// file, and waits until the control file shows the finished promotion.
 fn promote(dir: &Path) -> Result<(), String> {
     const WAIT: Duration = Duration::from_secs(60);
-    if load_config(dir, &[])?.witness_address.is_some() {
+    if load_config(&dir.join(CONFIG_FILE), &[])?
+        .witness_address
+        .is_some()
+    {
         return Err(format!(
             "cannot promote: witness_address is set in {}, so the witness decides promotions \
              (for a planned switchover stop the primary: the witness then promotes its \
@@ -405,8 +487,104 @@ fn make_standby(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn server(dir: &Path, opts: &[String]) -> Result<(), String> {
-    let cfg = load_config(dir, opts)?;
+/// `tidemark server --role reader` (DESIGN: writer/reader coordination):
+/// follows the WAL of the writer running on `dir` without writing there,
+/// until SIGINT/SIGTERM or a replay failure.
+fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
+    let cfg = load_config(config, opts)?;
+    let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
+    let is_standby = Standby::requested(backend.clone(), Arc::new(FixedFence(FENCE)))
+        .map_err(|e| e.to_string())?;
+    if is_standby {
+        return Err(format!(
+            "the cluster in {} is a standby: a reader node runs on a writer's data directory",
+            dir.display()
+        ));
+    }
+    log("LOG", None, "starting as a reader node");
+    let reader = Arc::new(
+        Reader::start(backend, WalConfig::default(), cfg.shared_buffers)
+            .map_err(|e| format!("reader: {e}"))?,
+    );
+    let link = match &cfg.primary_address {
+        Some(primary) => {
+            let file = cfg
+                .replication_secret_file
+                .as_ref()
+                .ok_or("primary_address requires replication_secret_file")?;
+            let path = dir.join(file);
+            let secret = read_secret_file(&path)
+                .map_err(|e| format!("replication secret {}: {e}", path.display()))?;
+            Some(
+                ReaderLink::start(
+                    reader.clone(),
+                    ReceiverConfig {
+                        primary: primary.clone(),
+                        secret,
+                        name: cfg
+                            .cluster_name
+                            .clone()
+                            .unwrap_or_else(|| "reader".to_owned()),
+                        retry: cfg.wal_retrieve_retry_interval,
+                        timeout: cfg.wal_receiver_timeout,
+                    },
+                )
+                .map_err(|e| format!("reader link: {e}"))?,
+            )
+        }
+        None => {
+            log(
+                "WARNING",
+                None,
+                "primary_address is not set: the writer does not know this reader and may \
+                 remove WAL it still needs",
+            );
+            None
+        }
+    };
+    install_signal_handlers();
+    // Clients are refused until readers have snapshots (step 21).
+    let server = Server::bind_standby(cfg).map_err(|e| e.to_string())?;
+    let halt = AtomicBool::new(false);
+    let failed = std::thread::scope(|s| {
+        let watcher = s.spawn(|| {
+            let failed = loop {
+                if STOP.load(Ordering::SeqCst) || halt.load(Ordering::SeqCst) {
+                    break None;
+                }
+                if let Some(e) = reader.error() {
+                    break Some(e);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            halt.store(true, Ordering::SeqCst);
+            failed
+        });
+        let r = server.run(&halt);
+        halt.store(true, Ordering::SeqCst);
+        let failed = watcher.join().unwrap_or(None);
+        r.map(|()| failed)
+    })
+    .map_err(|e| e.to_string())?;
+    log("LOG", None, "shutting down");
+    if let Some(l) = link {
+        l.stop();
+    }
+    let at = reader.replayed();
+    drop(reader);
+    if let Some(e) = failed {
+        return Err(format!("reader replay failed: {e}"));
+    }
+    log(
+        "LOG",
+        None,
+        &format!("reader node is shut down, WAL followed up to {at}"),
+    );
+    Ok(())
+}
+
+fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
+    let cfg = load_config(config, opts)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
     // A promote file from before this start is stale (PostgreSQL removes
     // its promote signal file at startup as well).
