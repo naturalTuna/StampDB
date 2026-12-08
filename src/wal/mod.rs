@@ -15,7 +15,7 @@ use crate::storage::StorageError;
 pub use archive::ArchiveDir;
 pub use background::{Background, BackgroundConfig};
 pub use control::{ControlData, ControlFile, DbState};
-pub use log::{Wal, WalConfig, WalReader};
+pub use log::{RecordFetcher, Wal, WalConfig, WalReader};
 pub use recovery::{Engine, RecoveryError, RecoveryInfo, StartOptions, initdb};
 pub use standby::Standby;
 pub use syncrep::{SyncMode, SyncRep, SyncWait};

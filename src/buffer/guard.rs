@@ -99,6 +99,10 @@ impl PageMut<'_> {
     /// Marks the page dirty so it is written back before eviction
     /// (PostgreSQL's `MarkBufferDirty`).
     pub fn mark_dirty(&self) {
+        if self.pool.read_only() {
+            // A reader node's page: never written back.
+            return;
+        }
         // Latch order: content lock (held) -> header lock.
         self.frame.hdr.lock().dirty = true;
     }
@@ -117,6 +121,9 @@ impl PageMut<'_> {
     /// the flush constraint sees the change. Aborts the process if the WAL
     /// insert fails, since the page is already modified.
     pub fn mark_dirty_hint(&mut self) {
+        if self.pool.read_only() {
+            return;
+        }
         if let Some(wal) = self.pool.wal() {
             match wal.log_hint_fpi(self.tag.rel, self.tag.blk, &self.guard) {
                 Ok(Some(lsn)) => set_page_lsn(&mut self.guard, lsn),

@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-08 (3단계 19번 단위 1 완료)
+마지막 갱신: 2026-12-09 (3단계 19번 단위 2 완료)
 
 ## 진행률
 
@@ -17,10 +17,10 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **3단계 19번(reader 노드) 진행 중: 5개 단위 중 1개 완료.** 설계는 `docs/notes.md` "Reader node design (step 19)"(추천대로 정함, DESIGN 반영 대기).
+1. **3단계 19번(reader 노드) 진행 중: 5개 단위 중 2개 완료.** 설계는 `docs/notes.md` "Reader node design (step 19)"(추천대로 정함, DESIGN 반영 대기).
    - (완료) 단위 1: 페이지별 WAL 인덱스 `reader::WalIndex`, 페이지 단위 재생 `reader::redo_for_page`, 복구·대기 사본과 공유하는 `access::redo_page`.
-   - (다음) 단위 2: 버퍼 풀의 읽기 전용 모드 — 페이지를 fetch할 때 인덱스로 따라잡기(디스크 또는 rebuild 레코드에서 시작), 체크섬 불일치 시 재읽기, dirty로 만들지 않음, trim과의 경쟁은 `Pending::floor`로 검출.
-   - 단위 3: `Reader` 엔진 — control 파일을 읽기 전용으로 읽어 redo부터 WAL 인덱싱, 따라가기 스레드, 체크포인트 레코드에서 trim, 삭제된 relation의 버퍼 폐기. writer(Engine)와 같은 MemBackend를 쓰는 테스트.
+   - (완료) 단위 2: 읽기 전용 버퍼 풀(`BufferPool::with_source`, `PageSource`, `apply_if_resident`; dirty 표시와 extend는 동작하지 않음), `reader::LazyReplay`(풀에 없는 페이지는 fetch 때 rebuild 레코드 또는 디스크 + 인덱스의 레코드로 만들고, 풀에 있는 페이지는 레코드가 올 때 바로 적용), 체크섬 불일치 시 재읽기, trim과의 경쟁 검출, `wal::RecordFetcher`(LSN으로 레코드 하나 읽기).
+   - (다음) 단위 3: `Reader` 엔진 — control 파일을 읽기 전용으로 읽어(쓰는 중인 블록은 재시도) redo부터 WAL 인덱싱, 따라가기 스레드(`LazyReplay::record` 호출), 체크포인트 레코드에서 `WalIndex::trim`, 재생 위치와 필요한 가장 오래된 LSN(trim 지점) 노출. writer(Engine)와 같은 MemBackend를 쓰는 테스트. 삭제된 relation의 버퍼가 pin되어 있으면 지금은 오류다(질의와의 충돌 처리는 21번).
    - 단위 4: 복제 채널 — Start에 역할 추가, reader용 sender(위치만 전달, 동기 대상 아님, 세그먼트 hold), reader 쪽 위치 수신기.
    - 단위 5: 서버 — `tidemark server --role=reader`(설정 파일 분리는 notes의 제안 참고), 클라이언트는 57P03 거절, 프로세스 통합 테스트.
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 19번으로 갱신 (아직 16번으로 적혀 있다).
@@ -62,7 +62,7 @@ src/buffer    버퍼 풀, PinGuard, FlushControl
 src/types     데이터 타입과 직렬화 (varlena)
 src/access    tuple(튜플 형식), heap(MVCC DML 포함), btree(key/page/tree), visibility, redo 분기
 src/txn       Xid/TxnId, ProcArray, Snapshot, CLOG, LocalTxnManager, Transaction(RC/SI)
-src/reader    reader 노드: index(페이지별 WAL 인덱스), redo_for_page(지연 재생의 페이지 단위 적용) — 19번 진행 중
+src/reader    reader 노드: index(페이지별 WAL 인덱스), replay(LazyReplay: 읽기 전용 풀의 페이지 소스와 레코드 반영), redo_for_page — 19번 진행 중
 src/lock      lock manager (PG 8모드, FIFO, xid 대기, deadlock 검출, lock_timeout)
 src/stats     테이블 통계 (메모리 카운터, 트랜잭션별 집계 반영, vacuum 결과)
 src/vacuum    수동 VACUUM 진입점 (prune → 인덱스 bulk delete → UNUSED → 빈 leaf 삭제)
@@ -79,7 +79,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 430개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 435개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 

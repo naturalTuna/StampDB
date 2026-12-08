@@ -3,14 +3,16 @@
 //! it (DESIGN: writer/reader coordination, PolarDB for PostgreSQL's way).
 //!
 //! A reader does not replay WAL eagerly. It records, per page, where in
-//! the WAL the page was changed ([`WalIndex`]), and brings a page up to
-//! date only when the page is used: the copy it has (from disk, or
-//! already in its buffer pool) plus the records the index names for it
-//! ([`redo_for_page`]). Pages it has caught up are never written back.
+//! the WAL the page was changed ([`WalIndex`]). A page it does not hold
+//! is built when it is used: the disk copy plus the records the index
+//! names for it. A page it holds in its buffer pool is replayed as the
+//! records arrive ([`LazyReplay`]). Pages are never written back.
 
 pub mod index;
+pub mod replay;
 
 pub use index::{Pending, WalIndex};
+pub use replay::{LazyReplay, NeverFlush, ReaderError};
 
 use crate::access::{RedoError, redo_page};
 use crate::buffer::BufferTag;

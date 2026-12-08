@@ -18,6 +18,14 @@ pub enum BufferError {
     #[error("buffer of relation {rel} block {blk} is pinned")]
     Pinned { rel: u32, blk: u32 },
 
+    /// A read-only pool (a reader node's) was asked to change the storage.
+    #[error("the buffer pool is read-only")]
+    ReadOnly,
+
+    /// A reader node could not bring a page up to its replay position.
+    #[error("page of relation {rel} block {blk} could not be replayed: {reason}")]
+    Replay { rel: u32, blk: u32, reason: String },
+
     /// The pool must have at least one frame.
     #[error("buffer pool size must be at least 1")]
     InvalidPoolSize,

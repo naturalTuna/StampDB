@@ -115,6 +115,8 @@ pub struct BufferPool {
     wal: Option<Arc<Wal>>,
     /// Free space of heap blocks (advisory, in memory).
     fsm: super::fsm::FreeSpaceMap,
+    /// A read-only pool's pages come from here instead of the disk.
+    source: Option<Arc<dyn super::PageSource>>,
 }
 
 impl BufferPool {
@@ -147,7 +149,44 @@ impl BufferPool {
             control,
             wal: None,
             fsm: super::fsm::FreeSpaceMap::default(),
+            source: None,
         })
+    }
+
+    /// Makes the pool read-only (a reader node's): pages are loaded from
+    /// `source`, marking a page dirty does nothing, and nothing is ever
+    /// written. Changes made to a page in memory (replay by
+    /// [`BufferPool::apply_if_resident`], hint bits) last until the page
+    /// is evicted.
+    pub fn with_source(mut self, source: Arc<dyn super::PageSource>) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Whether the pool never writes (see [`BufferPool::with_source`]).
+    pub fn read_only(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Runs `f` on the page `tag` under its exclusive content lock if the
+    /// page is resident (waiting for a load in progress); `None` if it is
+    /// not. The page is not marked dirty.
+    ///
+    /// A reader node replays a record on the pages it holds this way; the
+    /// pages it does not hold are replayed when they are loaded. The
+    /// caller must hold no content lock.
+    pub fn apply_if_resident<T>(
+        &self,
+        tag: BufferTag,
+        f: impl FnOnce(&mut [u8]) -> T,
+    ) -> Option<T> {
+        let fid = self.pin_resident(tag, false)?;
+        let out = self.wait_until_loaded(fid, tag).then(|| {
+            let mut page = self.frame(fid).content.write();
+            f(&mut page)
+        });
+        self.unpin(fid);
+        out
     }
 
     /// Attaches the WAL: pages are written only after the WAL is flushed up
@@ -197,6 +236,9 @@ impl BufferPool {
     /// `ExtendBufferedRel`). The caller initializes the page and marks it
     /// dirty.
     pub fn extend(&self, rel: RelFileId) -> Result<(BlockNumber, PinGuard<'_>)> {
+        if self.read_only() {
+            return Err(BufferError::ReadOnly);
+        }
         let blk = self.disk.extend(rel, self.control.fence_token())?;
         let pin = self.pin_or_load(BufferTag { rel, blk }, Fill::Zero)?;
         Ok((blk, pin))
@@ -516,9 +558,13 @@ impl BufferPool {
         let frame = self.frame(fid);
         let res = {
             let mut page = frame.content.write();
-            match fill {
-                Fill::Read => self.disk.read_page(tag.rel, tag.blk, &mut page),
-                Fill::Zero => {
+            match (fill, &self.source) {
+                (Fill::Read, Some(source)) => source.load(tag, &mut page),
+                (Fill::Read, None) => self
+                    .disk
+                    .read_page(tag.rel, tag.blk, &mut page)
+                    .map_err(BufferError::from),
+                (Fill::Zero, _) => {
                     page.fill(0);
                     Ok(())
                 }
@@ -547,7 +593,7 @@ impl BufferPool {
                 }
                 frame.io_done.notify_all();
                 self.unpin(fid);
-                Err(e.into())
+                Err(e)
             }
         }
     }

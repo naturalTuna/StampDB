@@ -45,11 +45,19 @@ Chosen by recommendation while implementing step 19; to be moved into
   that changed it. A record with a full page image or a page
   initialization replaces the page's earlier entries. Records are read
   again from the WAL when a page is used.
+- Resident pages (unit 2): a record is applied right away to those of
+  its pages the reader's buffer pool holds, by the thread that follows
+  the WAL; only pages not in the pool are replayed lazily, when they are
+  loaded. So a fetch never takes a page's exclusive lock to catch up
+  (no lock-order hazard with queries holding other pages), and a page
+  seen through the pool is never older than the replay position.
+- The reader's pool is read-only: marking dirty does nothing (hint bits
+  set in memory are lost at eviction), extending is an error.
 - Trimming: when the reader indexes a checkpoint record, entries before
-  its redo point go (the disk covers them), after the reader has caught
-  up or dropped its in-memory copies of the pages concerned. A page read
-  from disk during a trim is detected by the trim point changing and is
-  read again.
+  its redo point go (the disk covers them). A page read from disk during
+  a trim is detected by the trim point changing and is read again.
+- A page that fails its checksum is read again (50 times, 2 ms apart)
+  before the error is reported.
 - A reader that finds a WAL segment it needs removed (it fell behind and
   lost its hold) stops with an error; a restart starts over from the
   control file's redo point. Step 20 adds the lag limit.

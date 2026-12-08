@@ -43,3 +43,16 @@ impl FenceSource for SingleModeFlush {
         self.fence
     }
 }
+
+/// Where the pages of a read-only pool come from (a reader node,
+/// DESIGN: lazy replay). The pool calls [`PageSource::load`] instead of
+/// reading the disk itself; the source hands back the page as of the
+/// reader's replay position.
+///
+/// A pool with a source never writes: its pages are never dirty and
+/// relations cannot be extended through it.
+pub trait PageSource: Send + Sync + fmt::Debug {
+    /// Fills `page` (`PAGE_SIZE` bytes, I/O aligned) with the contents of
+    /// `tag`.
+    fn load(&self, tag: BufferTag, page: &mut [u8]) -> super::Result<()>;
+}

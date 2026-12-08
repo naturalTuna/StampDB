@@ -16,10 +16,9 @@
 //! The index is trimmed when the reader sees a checkpoint record: the
 //! writer wrote every change before that checkpoint's redo point to disk
 //! before logging the record, so entries before it are covered by the
-//! disk. Pages the reader holds in memory must be caught up (or dropped)
-//! before the trim, since they would silently lack those records
-//! afterwards; [`WalIndex::pages_before`] lists them. A page being read
-//! from disk while a trim runs is caught by [`Pending::floor`].
+//! disk. The reader's in-memory pages are kept current as records
+//! arrive, so they lose nothing. A page being read from disk while a
+//! trim runs is caught by [`Pending::floor`].
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -142,17 +141,6 @@ impl WalIndex {
             rebuilds: log.rebuilds && from == 0 && !log.lsns.is_empty(),
             floor: g.floor,
         }
-    }
-
-    /// Pages with entries before `redo`: copies of them in memory must be
-    /// caught up or discarded before [`WalIndex::trim`]`(redo)`.
-    pub fn pages_before(&self, redo: Lsn) -> Vec<BufferTag> {
-        let g = self.inner.read();
-        g.pages
-            .iter()
-            .filter(|(_, log)| log.lsns.first().is_some_and(|s| *s < redo))
-            .map(|(tag, _)| *tag)
-            .collect()
     }
 
     /// Drops the entries before `redo`, the redo point of a checkpoint
@@ -292,9 +280,6 @@ mod tests {
         ix.add(Lsn(200), Lsn(260), &rec(&[(a, false), (c, true)]));
         assert_eq!(ix.floor(), Lsn(100));
 
-        let mut before = ix.pages_before(Lsn(200));
-        before.sort_by_key(|t| (t.rel.0, t.blk.0));
-        assert_eq!(before, vec![a, b]);
         assert_eq!(ix.trim(Lsn(200)), 3);
         assert_eq!(ix.floor(), Lsn(200));
         // The rest of `a` no longer starts with its rebuilding record.
@@ -309,7 +294,6 @@ mod tests {
         // Trimming to an older point does nothing.
         assert_eq!(ix.trim(Lsn(150)), 0);
         assert_eq!(ix.floor(), Lsn(200));
-        assert!(ix.pages_before(Lsn(200)).is_empty());
     }
 
     #[test]
@@ -473,13 +457,11 @@ mod tests {
         assert_same_pages(&e, &mut lazy);
 
         // A checkpoint: the disk covers what precedes its redo point.
-        // The reader catches up its copies, then trims.
+        // The reader's copies are current, so it trims.
         let redo = e.checkpoint().unwrap();
         load(&e, 900..1000);
         lazy.index_new_wal();
-        for t in lazy.index.pages_before(redo) {
-            lazy.page(t);
-        }
+        assert_same_pages(&e, &mut lazy);
         let entries = lazy.index.entries();
         assert!(lazy.index.trim(redo) > 600);
         assert!(lazy.index.entries() < entries);

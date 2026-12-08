@@ -917,6 +917,76 @@ impl WalReader {
     }
 }
 
+/// Random access to single records of a WAL that someone else writes: a
+/// reader node's lazy replay reads the records its index names
+/// (DESIGN: lazy replay). Each call reads just the blocks the record
+/// occupies.
+#[derive(Debug)]
+pub struct RecordFetcher {
+    backend: Arc<dyn StorageBackend>,
+    cfg: WalConfig,
+    history: super::TimelineHistory,
+}
+
+impl RecordFetcher {
+    pub fn new(
+        backend: Arc<dyn StorageBackend>,
+        cfg: WalConfig,
+        history: super::TimelineHistory,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        Ok(Self {
+            backend,
+            cfg,
+            history,
+        })
+    }
+
+    /// The record that starts at `lsn` and where it ends, or `None` if
+    /// there is no valid record there (its segment was removed, or the
+    /// bytes are not a record).
+    pub fn fetch(&self, lsn: Lsn) -> Result<Option<(Lsn, Record)>> {
+        let Some(header) = self.read(lsn.0, HEADER_SIZE)? else {
+            return Ok(None);
+        };
+        let Some(len) = record::peek_len(&header) else {
+            return Ok(None);
+        };
+        let Some(bytes) = self.read(lsn.0, len)? else {
+            return Ok(None);
+        };
+        Ok(record::decode(&bytes)
+            .ok()
+            .map(|d| (Lsn(lsn.0 + len as u64), d.record)))
+    }
+
+    /// Reads `len` bytes at `lsn`, or `None` if a segment is missing.
+    fn read(&self, lsn: u64, len: usize) -> Result<Option<Vec<u8>>> {
+        let seg = self.cfg.segment_size;
+        let mut out = Vec::with_capacity(len);
+        let mut pos = lsn;
+        while out.len() < len {
+            let segno = pos / seg;
+            let off = pos % seg;
+            let n = ((len - out.len()) as u64).min(seg - off);
+            let first = off - off % BLOCK;
+            let last = (off + n).next_multiple_of(BLOCK);
+            let mut buf = AlignedBuf::new((last - first) as usize)?;
+            let key = history_key(&self.history, seg, segno);
+            match self.backend.read_at(key, first, &mut buf) {
+                Ok(()) => {}
+                Err(e) if is_not_found(&e) => return Ok(None),
+                Err(crate::storage::StorageError::ShortRead { .. }) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            }
+            let at = (off - first) as usize;
+            out.extend_from_slice(&buf[at..at + n as usize]);
+            pos += n;
+        }
+        Ok(Some(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
