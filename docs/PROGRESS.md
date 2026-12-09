@@ -1,13 +1,13 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (24번 묵시적 트랜잭션 완료)
+마지막 갱신: 2026-12-09 (25번 진행 중: 1/5 단위)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
-| 로드맵 이후 항목(23~29번) 7개 중 완료 | 2개 (23번 NUMERIC, 24번 묵시적 트랜잭션) |
+| 로드맵 이후 항목(23~29번) 7개 중 완료 | 2개 (23번 NUMERIC, 24번 묵시적 트랜잭션); 25번 1/5 단위 |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -26,6 +26,19 @@
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
+
+## 진행 중: 25번 (SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙)
+
+설계는 docs/notes.md "Step 25 design" (추천대로 정함; DESIGN [인증과 접속] 반영은 사용자 확인 뒤).
+
+완료한 단위:
+- auth: 새 모듈 `auth` — `base64`(RFC 4648, 정규형만 받음), `scram`(PBKDF2-HMAC-SHA256, PG 형식 verifier `SCRAM-SHA-256$iter:salt$StoredKey:ServerKey`의 생성·파싱, 서버 쪽 교환 `ServerExchange`(gs2 `n`/`y`만, `p`는 거절, authzid 거절, mock 교환), 테스트·도구용 `Client`), `random_bytes`(/dev/urandom). 테스트: RFC 7677 벡터(서버·클라이언트), PG 18이 만든 verifier와 같은 값, 틀린 비밀번호·mock·변조된 메시지.
+
+남은 단위:
+2. catalog: sys_user(rel 1260, usename unique 인덱스 2676), initdb의 부트스트랩 superuser(oid 10, `--username`, `--pwfile`), 조회·생성·변경·삭제 API.
+3. sql: CREATE/ALTER/DROP ROLE|USER, superuser 검사(42501), 자기 비밀번호 변경, 베이스 백업·pg_switch_wal의 superuser 요구.
+4. server: access.conf(첫 일치, mtime이 바뀌면 다시 읽음)로 allowed_clients 대체, startup의 trust/scram/reject, 28000/28P01, is_superuser 보고, initdb `--auth`, 통합 테스트(자체 SCRAM 클라이언트).
+5. 실제 psql 확인, docs/SETUP.md, DESIGN 반영 제안.
 
 ## 완료한 단계
 
