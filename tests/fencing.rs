@@ -103,6 +103,33 @@ impl Proc {
         s
     }
 
+    /// A reader node on the shared data directory `dir`, with its own
+    /// settings file; its stderr is appended to `<conf>.log`.
+    fn spawn_reader(dir: &Path, conf: &Path, port: u16) -> Self {
+        let log = conf.with_extension("log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        let child = Command::new(BIN)
+            .args(["server", "-D", p(dir), "--role", "reader"])
+            .args(["--config", p(conf)])
+            .stderr(file)
+            .spawn()
+            .unwrap();
+        let mut s = Self { child, log };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            if let Some(status) = s.child.try_wait().unwrap() {
+                panic!("reader exited with {status}: {}", s.log_text());
+            }
+            assert!(Instant::now() < deadline, "reader did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        s
+    }
+
     fn log_text(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
@@ -176,7 +203,25 @@ struct Client {
 
 impl Client {
     fn connect(port: u16) -> Self {
-        let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        Self::try_connect(port).unwrap()
+    }
+
+    /// Connects once the server at `port` accepts sessions (a reader
+    /// turns clients away until it has caught up with its writer, and a
+    /// promoted reader's listener is closed for a moment).
+    fn connect_when_ready(port: u16) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match Self::try_connect(port) {
+                Ok(c) => return c,
+                Err(e) => assert!(Instant::now() < deadline, "no session at {port}: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn try_connect(port: u16) -> Result<Self, String> {
+        let s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
         s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let mut ctx = DecodeContext::default();
         ctx.protocol_version = ProtocolVersion::PROTOCOL3_0;
@@ -189,9 +234,9 @@ impl Client {
         st.protocol_number_major = 3;
         st.protocol_number_minor = 0;
         st.parameters = BTreeMap::from([("user".into(), "tester".into())]);
-        c.send(F::Startup(st)).unwrap();
-        c.until_ready().unwrap();
-        c
+        c.send(F::Startup(st))?;
+        c.until_ready()?;
+        Ok(c)
     }
 
     fn send(&mut self, m: F) -> Result<(), String> {
@@ -735,5 +780,152 @@ fn a_write_that_passed_the_fence_check_lands_after_the_lease_is_lost() {
     drop((c, cb));
     alone.stop();
     b.stop();
+    witness.stop();
+}
+
+/// Step 22: a reader on the writer's shared directory takes over when
+/// the writer is killed. It becomes the writer in the same process, by
+/// the crash recovery of that directory, at the next epoch and on the
+/// same timeline; the old writer may not write there any more and joins
+/// again as a reader.
+#[test]
+fn a_reader_takes_over_the_shared_storage_after_the_writer_is_killed() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = |n: &str| t.path().join(n);
+    let (wdir, shared) = (dir("witness"), dir("shared"));
+    std::fs::create_dir_all(&wdir).unwrap();
+    let secret = wdir.join("secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(tidemark(&["initdb", "-D", p(&shared)]).0);
+    let wport = free_port();
+    let (aport, arepl, rport, rrepl) = (free_port(), free_port(), free_port(), free_port());
+    // Every node has the settings of a writer: any of them may lead.
+    let conf = |name: &str, port: u16, repl: u16, peer: u16| {
+        let path = dir(&format!("{name}.conf"));
+        std::fs::write(
+            &path,
+            format!(
+                "port = {port}\n\
+                 listen_addresses = '127.0.0.1'\n\
+                 witness_address = '127.0.0.1:{wport}'\n\
+                 cluster_name = '{name}'\n\
+                 replication_secret_file = '{}'\n\
+                 max_wal_senders = 2\n\
+                 replication_port = {repl}\n\
+                 primary_address = '127.0.0.1:{peer}'\n\
+                 wal_retrieve_retry_interval = 100ms\n",
+                p(&secret)
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let (aconf, rconf) = (
+        conf("a", aport, arepl, rrepl),
+        conf("r", rport, rrepl, arepl),
+    );
+    let witness = Proc::spawn(
+        "witness",
+        &wdir,
+        wport,
+        &[
+            "secret_file=secret".to_owned(),
+            "lease_time=2s".to_owned(),
+            "lease_margin=200ms".to_owned(),
+        ],
+    );
+    let writer = |conf: &Path| {
+        Command::new(BIN)
+            .args(["server", "-D", p(&shared), "--config", p(conf)])
+            .stderr(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(conf.with_extension("log"))
+                    .unwrap(),
+            )
+            .spawn()
+            .unwrap()
+    };
+    let mut a = Proc {
+        child: writer(&aconf),
+        log: aconf.with_extension("log"),
+    };
+    a.wait_log(READY, 1);
+    assert_eq!(epoch(&shared), 1);
+    let mut ca = Client::connect(aport);
+    ca.try_query("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    for i in 0..10 {
+        ca.try_query(&format!("INSERT INTO t VALUES ({i})"))
+            .unwrap();
+    }
+
+    let mut r = Proc::spawn_reader(&shared, &rconf, rport);
+    r.wait_log("reader attached to the writer", 1);
+    let mut cr = Client::connect_when_ready(rport);
+    assert_eq!(cr.one("SELECT count(*) FROM t"), "10");
+    assert!(cr.try_query("INSERT INTO t VALUES (50)").is_err());
+
+    // A transaction that never commits, with its rows in the WAL.
+    ca.try_query("BEGIN").unwrap();
+    for i in 100..200 {
+        ca.try_query(&format!("INSERT INTO t VALUES ({i})"))
+            .unwrap();
+    }
+    ca.try_query("SELECT pg_switch_wal()").unwrap();
+    let killed = Instant::now();
+    a.kill();
+
+    r.wait_log("the witness orders this reader to lead epoch 2", 1);
+    // The witness counts lease_time + lease_margin (2.2 s) from the
+    // writer's last renewal, at most a third of a lease before the kill.
+    assert!(
+        killed.elapsed() >= Duration::from_millis(1300),
+        "promoted before the old lease and its margin ran out"
+    );
+    r.wait_log("starting as the writer", 1);
+    r.wait_log(READY, 1);
+    assert!(
+        cr.try_query("SELECT 1").is_err(),
+        "a reader session survived"
+    );
+    assert_eq!(epoch(&shared), 2);
+    let mut cw = Client::connect_when_ready(rport);
+    assert_eq!(cw.one("SELECT count(*) FROM t"), "10");
+    for i in 10..20 {
+        cw.try_query(&format!("INSERT INTO t VALUES ({i})"))
+            .unwrap();
+    }
+    assert_eq!(cw.one("SELECT count(*) FROM t"), "20");
+    let log = r.log_text();
+    assert!(!log.contains("new timeline"), "{log}");
+
+    // The old writer may not write to the shared storage any more.
+    let out = Command::new(BIN)
+        .args(["server", "-D", p(&shared), "--config", p(&aconf)])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("the witness says \"r\" leads epoch 2"),
+        "{err}"
+    );
+    assert_eq!(cw.one("SELECT count(*) FROM t"), "20");
+
+    // It joins again as a reader of the new writer.
+    let mut a = Proc::spawn_reader(&shared, &aconf, aport);
+    a.wait_log("reader attached to the writer", 1);
+    let mut ca = Client::connect_when_ready(aport);
+    cw.try_query("INSERT INTO t VALUES (20)").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ca.one("SELECT count(*) FROM t") != "21" {
+        assert!(Instant::now() < deadline, "the new reader does not follow");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop((ca, cw));
+    a.stop();
+    r.stop();
     witness.stop();
 }

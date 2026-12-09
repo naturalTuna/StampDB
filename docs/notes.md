@@ -59,6 +59,14 @@ surviving instance).
   The role travels in the heartbeat: `Beat{name, flushed, reader}`.
   A clean shutdown of the writer (resign) hands over to a reader at
   once, like to a synchronous standby (r25).
+- The promoted reader (unit 3): it confirms the order with a renewal
+  before it writes anything (a failure ends the process; the witness
+  orders it or another candidate again), then starts the lease keeper,
+  ends its sessions and listener, and runs the writer start with the
+  settings it has as a reader. So every node of a shared-storage
+  cluster carries a writer's settings (max_wal_senders,
+  replication_port) in its own settings file. Sessions of the reader are
+  disconnected (PolarDB keeps them; here the process starts over).
 - Finding the new writer (unit 4): primary_address takes a list; a
   reader or standby tries the addresses in turn (libpq's multi-host
   connection strings; no address registry at the witness).

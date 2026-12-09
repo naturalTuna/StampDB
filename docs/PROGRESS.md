@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 22번 단위 2)
+마지막 갱신: 2026-12-09 (3단계 22번 단위 3)
 
 ## 진행률
 
@@ -18,7 +18,7 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **3단계 22번(writer 장애 시 reader 승격, fencing 적용) 진행 중: 단위 2/5 완료, 다음은 단위 3(reader 프로세스의 heartbeat와 같은 프로세스 승격, kill -9 프로세스 테스트).** 설계와 단위 나눔은 `docs/notes.md` "Reader promotion (step 22)"(추천대로 정함, DESIGN 반영 대기 r30), 단위별 상태는 아래 "진행 중: 3단계 22번".
+1. **3단계 22번(writer 장애 시 reader 승격, fencing 적용) 진행 중: 단위 3/5 완료, 다음은 단위 4(다른 reader와 대기 사본이 새 writer를 따라감: primary_address 목록, 붙을 때 epoch 검사, 얼었다 깨어난 옛 writer 테스트).** 설계와 단위 나눔은 `docs/notes.md` "Reader promotion (step 22)"(추천대로 정함, DESIGN 반영 대기 r30), 단위별 상태는 아래 "진행 중: 3단계 22번".
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 22번으로 갱신 (아직 16번으로 적혀 있다).
 3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에, 20번의 것이 "Flush constraint and reader lag limit (step 20)"에, 21번의 것이 "Reader snapshots and xmin feedback (step 21)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번), r28(20번), r29(21번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
@@ -165,9 +165,11 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 - 단위 1 `22cb52d` wal/reader: EPOCH 레코드(Xlog rmgr info 4, main data = epoch u64 LE, redo 없음, `wal::record_epoch`). `StartOptions::epoch`가 있으면(ha 모드: 서버가 lease의 epoch를 넘김) `Engine::start_with`가 복구 뒤, 복구 종료 체크포인트 전에 매 기동마다 기록하고 control 파일의 epoch도 그 체크포인트로 기록한다. reader는 본 것 중 가장 높은 writer epoch를 유지한다(`Reader::writer_epoch`: 기동 때 control 파일 값, 이후 EPOCH 레코드). 테스트: recovery 1개(lease 없으면 무기록, 매 기동 기록, redo 지점 앞, control 파일), reader 1개(control 파일과 WAL에서 배움).
 
-- 단위 2 (이 문서와 같은 커밋) cluster/replication: `Msg::Beat`에 `reader`(공유 스토리지의 reader). `Core::reader_beat`: lease와 margin이 지나면 처음 요청한 reader를 승격한다(sync 목록·WAL 위치 무관, resign 뒤에는 즉시). 대기 사본은 lease 시간 안에 heartbeat한 reader가 있으면 승격되지 않는다. reader를 승격할 때는 옛 leader의 sync 목록을 그 reader의 첫 갱신까지 유지한다(스토리지 고장으로 reader가 갱신 전에 실패하면 lease 만료 뒤 sync 대기 사본이 승격). `WitnessClient::reader_heartbeat`, `Heartbeats::start_reader`. 테스트: witness 3개(reader 우선, reader가 사라진 뒤의 대기 사본과 갱신 전후 차이, resign 뒤 즉시), node 1개(TCP로 reader가 sync 대기 사본보다 먼저 지시받음), 프로토콜 roundtrip 확장.
+- 단위 2 `51eb377` cluster/replication: `Msg::Beat`에 `reader`(공유 스토리지의 reader). `Core::reader_beat`: lease와 margin이 지나면 처음 요청한 reader를 승격한다(sync 목록·WAL 위치 무관, resign 뒤에는 즉시). 대기 사본은 lease 시간 안에 heartbeat한 reader가 있으면 승격되지 않는다. reader를 승격할 때는 옛 leader의 sync 목록을 그 reader의 첫 갱신까지 유지한다(스토리지 고장으로 reader가 갱신 전에 실패하면 lease 만료 뒤 sync 대기 사본이 승격). `WitnessClient::reader_heartbeat`, `Heartbeats::start_reader`. 테스트: witness 3개(reader 우선, reader가 사라진 뒤의 대기 사본과 갱신 전후 차이, resign 뒤 즉시), node 1개(TCP로 reader가 sync 대기 사본보다 먼저 지시받음), 프로토콜 roundtrip 확장.
 
-남은 단위: (3) reader 프로세스: heartbeat, 승격 지시를 받으면 첫 갱신을 보낸 뒤 같은 프로세스에서 writer로 기동, kill -9 프로세스 테스트. (4) 다른 reader와 대기 사본이 새 writer를 따라감(primary_address 목록, 붙을 때 epoch 검사), 얼었다 깨어난 옛 writer 테스트. (5) 문서(SETUP, 한계).
+- 단위 3 (이 문서와 같은 커밋) main: witness_address가 있는 reader 프로세스는 기동 때부터 `Heartbeats::start_reader`로 heartbeat한다. 승격 지시를 받으면(재생·link 실패보다 먼저 확인) 첫 갱신을 보내 확인받고(실패하면 승격 실패로 종료), lease 갱신 스레드를 시작한 뒤 link·세션·listener·reader를 내리고 같은 프로세스에서 `primary()`로 기동한다(공유 디렉터리의 크래시 복구, 같은 timeline, reader의 설정 파일 그대로; control 파일 epoch와 EPOCH 레코드 기록). reader의 세션은 끊긴다. 테스트: tests/fencing.rs 1개(witness + writer + reader 세 프로세스: 미커밋 트랜잭션을 남긴 writer를 kill -9 → lease와 margin 뒤 reader가 epoch 2의 writer가 됨, 커밋된 행만 보이고 쓰기 가능, 새 timeline 없음, 옛 writer의 writer 기동은 거절, 옛 writer가 reader로 다시 붙어 새 writer를 따라감).
+
+남은 단위: (4) 다른 reader와 대기 사본이 새 writer를 따라감(primary_address 목록, 붙을 때 epoch 검사), 얼었다 깨어난 옛 writer 테스트. (5) 문서(SETUP, 한계).
 
 ## 이전 단계에서 넘어온 한계와 미결 사항
 

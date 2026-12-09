@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 
 use tidemark::backup::Archiver;
 use tidemark::buffer::{FlushControl, SingleModeFlush};
+use tidemark::cluster::client::Renewal;
 use tidemark::cluster::node::{self, NodeError};
 use tidemark::cluster::node::{Heartbeats, Promotion};
 use tidemark::cluster::witness::{self, Witness, WitnessConfig};
@@ -545,6 +546,17 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         }
     };
     install_signal_handlers();
+    // In ha mode the reader is a candidate to take over from the writer
+    // (step 22). From its start: a promotion recovers the shared storage
+    // like a writer restart and uses nothing of the reader's state.
+    let mut beats = match witness_client(dir, &cfg)? {
+        Some((client, name)) => Some(
+            Heartbeats::start_reader(client, name, node::HEARTBEAT)
+                .map_err(|e| format!("heartbeat thread: {e}"))?,
+        ),
+        None => None,
+    };
+    let writer_cfg = cfg.clone();
     // Read-only sessions; clients are turned away (57P03) until the
     // reader is attached, has caught up, and has snapshots.
     let db = Database::open_reader(
@@ -563,29 +575,98 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     .map_err(|e| format!("reader: {e}"))?;
     let server = Server::bind(db.clone(), cfg).map_err(|e| e.to_string())?;
     let halt = AtomicBool::new(false);
-    let failed = std::thread::scope(|s| {
+    let end = std::thread::scope(|s| {
         let watcher = s.spawn(|| {
-            let failed = loop {
+            let end = loop {
                 if STOP.load(Ordering::SeqCst) || halt.load(Ordering::SeqCst) {
-                    break None;
+                    break ReaderEnd::Stop;
+                }
+                // Before the failures: a reader that lost the writer is
+                // exactly the one that may be told to take over.
+                if let Some(p) = beats.as_ref().and_then(Heartbeats::promotion) {
+                    break ReaderEnd::Elected(p);
                 }
                 if let Some(e) = reader.error() {
-                    break Some(format!("reader replay failed: {e}"));
+                    break ReaderEnd::Failed(format!("reader replay failed: {e}"));
                 }
                 if let Some(e) = link.as_ref().and_then(ReaderLink::failed) {
-                    break Some(format!("reader cannot follow the writer: {e}"));
+                    break ReaderEnd::Failed(format!("reader cannot follow the writer: {e}"));
                 }
                 std::thread::sleep(Duration::from_millis(100));
             };
             halt.store(true, Ordering::SeqCst);
-            failed
+            end
         });
         let r = server.run(&halt);
         halt.store(true, Ordering::SeqCst);
-        let failed = watcher.join().unwrap_or(None);
-        r.map(|()| failed)
+        let end = watcher.join().unwrap_or(ReaderEnd::Stop);
+        r.map(|()| end)
     })
     .map_err(|e| e.to_string())?;
+    if let ReaderEnd::Elected(p) = end {
+        log(
+            "LOG",
+            None,
+            &format!(
+                "the witness orders this reader to lead epoch {} (lease time {} ms)",
+                p.epoch,
+                p.time.as_millis()
+            ),
+        );
+        let mut client = beats
+            .take()
+            .and_then(Heartbeats::stop)
+            .ok_or("the witness heartbeat thread failed")?;
+        let name = writer_cfg.cluster_name.clone().unwrap_or_default();
+        let lease = Arc::new(Lease::new(p.epoch));
+        lease.grant(p.epoch, p.requested, p.time);
+        // The first renewal, before anything is written: from here on
+        // the witness no longer counts the old writer's synchronous
+        // standbys as having every commit.
+        match client.renew(&name, p.epoch, &[]) {
+            Ok(Renewal::Granted {
+                epoch,
+                requested,
+                time,
+            }) if epoch == p.epoch => lease.grant(epoch, requested, time),
+            Ok(Renewal::Granted { epoch, .. }) => {
+                return Err(format!(
+                    "promotion failed: the witness answered with a lease of epoch {epoch}"
+                ));
+            }
+            Ok(Renewal::NotLeader { epoch, leader }) => {
+                return Err(format!(
+                    "promotion failed: \"{leader}\" leads epoch {epoch} now"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "promotion failed: could not confirm the lease at the witness: {e}"
+                ));
+            }
+        }
+        // Renewed from here on: the recovery may take longer than one
+        // lease.
+        let held = hold(client, name, lease, p.time)?;
+        if let Some(l) = link {
+            l.stop();
+        }
+        let at = reader.replayed();
+        // Ends the reader's sessions and closes its listener.
+        drop(server);
+        drop(db);
+        drop(reader);
+        log(
+            "LOG",
+            None,
+            &format!("reader mode ended, WAL followed up to {at}; starting as the writer"),
+        );
+        // The normal start: crash recovery of the shared storage, on the
+        // same timeline, with this node's settings.
+        let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
+        return primary(dir, backend, writer_cfg, Some(held));
+    }
+    drop(beats);
     log("LOG", None, "shutting down");
     if let Some(l) = link {
         l.stop();
@@ -594,7 +675,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     drop(server);
     drop(db);
     drop(reader);
-    if let Some(e) = failed {
+    if let ReaderEnd::Failed(e) = end {
         return Err(e);
     }
     log(
@@ -640,6 +721,14 @@ fn remove_promote_file(dir: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("could not remove {}: {e}", file.display())),
     }
+}
+
+/// Why a reader's run ends.
+enum ReaderEnd {
+    Stop,
+    /// The witness ordered this reader to take over as the writer.
+    Elected(Promotion),
+    Failed(String),
 }
 
 /// Why a standby's run ends.
