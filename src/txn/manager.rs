@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use super::clog::Clog;
-use super::{ProcArray, Result, Snapshot, TransactionManager, TxnError, TxnId, Xid, XidStatus};
+use super::{
+    ProcArray, Result, RunningXacts, Snapshot, TransactionManager, TxnError, TxnId, Xid, XidStatus,
+};
 use crate::buffer::BufferPool;
 use crate::storage::backend::RelFileId;
 
@@ -33,6 +35,15 @@ impl LocalTxnManager {
 
     pub fn is_running(&self, xid: Xid) -> bool {
         self.procs.is_running(xid)
+    }
+
+    /// The transactions running now, for the running-transactions record.
+    pub fn running_xacts(&self) -> RunningXacts {
+        let snap = self.procs.snapshot();
+        RunningXacts {
+            next_xid: snap.xmax,
+            xids: snap.running,
+        }
     }
 
     fn finish(&self, xid: Xid, committed: bool, drop: &[RelFileId]) -> Result<()> {

@@ -11,11 +11,13 @@
 pub mod clog;
 mod manager;
 mod procarray;
+mod running;
 mod snapshot;
 mod transaction;
 
 pub use manager::LocalTxnManager;
 pub use procarray::ProcArray;
+pub use running::{RunningXacts, is_running_xacts};
 pub use snapshot::Snapshot;
 pub use transaction::{Isolation, Transaction, TransactionError};
 

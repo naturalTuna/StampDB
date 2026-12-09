@@ -50,6 +50,9 @@ pub mod xact_info {
     pub const ABORT: u8 = 1;
     /// Block 0 (will-init): a new, all-in-progress CLOG page.
     pub const ZERO_PAGE: u8 = 2;
+    /// No block: the transactions running on the writer (see
+    /// [`crate::txn::RunningXacts`]). Nothing to redo.
+    pub const RUNNING_XACTS: u8 = 3;
 }
 
 /// Errors from the commit log.

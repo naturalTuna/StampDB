@@ -194,6 +194,8 @@ pub struct Engine {
     control: Mutex<(ControlFile, ControlData)>,
     /// Serializes checkpoints.
     checkpoint_lock: Mutex<()>,
+    /// Insert position right after the last running-transactions record.
+    running_logged: AtomicU64,
     recovered: Option<RecoveryInfo>,
 }
 
@@ -409,6 +411,7 @@ impl Engine {
             }),
             control: Mutex::new((cf, data)),
             checkpoint_lock: Mutex::new(()),
+            running_logged: AtomicU64::new(0),
             recovered,
         };
         // End-of-recovery checkpoint: every replayed page is on disk now.
@@ -478,6 +481,21 @@ impl Engine {
         Ok(())
     }
 
+    /// Logs the transactions running now (PostgreSQL's LogStandbySnapshot),
+    /// so a reader following the WAL can build snapshots. Returns the
+    /// record's end.
+    pub fn log_running_xacts(&self) -> Result<Lsn> {
+        let (_, end) = self.wal.insert(&self.txn.running_xacts().to_record())?;
+        self.running_logged.fetch_max(end.0, Ordering::SeqCst);
+        Ok(end)
+    }
+
+    /// Whether WAL was written since the last running-transactions record
+    /// (a new one would say something new).
+    pub fn running_xacts_stale(&self) -> bool {
+        self.wal.insert_lsn().0 != self.running_logged.load(Ordering::SeqCst)
+    }
+
     /// Runs a checkpoint and returns its redo point.
     pub fn checkpoint(&self) -> Result<Lsn> {
         Ok(self.checkpoint_control()?.redo)
@@ -488,6 +506,9 @@ impl Engine {
     pub fn checkpoint_control(&self) -> Result<ControlData> {
         let _serial = self.checkpoint_lock.lock();
         let redo = self.wal.begin_checkpoint();
+        // At the redo point, where a reader starting from this checkpoint
+        // begins: it has a snapshot as soon as it has read this.
+        self.log_running_xacts()?;
         // Pages newer than what a reader on the shared storage has
         // replayed are deferred: wait for the readers (those that stay
         // behind are excluded) and write again. Pages dirtied meanwhile
@@ -813,6 +834,48 @@ mod tests {
         TupleDesc::new(vec![DataType::Int8, DataType::Text]).unwrap()
     }
 
+    /// The running-transactions record at `lsn`.
+    fn running_at(mem: &Arc<MemBackend>, lsn: Lsn) -> crate::txn::RunningXacts {
+        let mut rd = WalReader::new(mem.clone(), cfg(), lsn, None).unwrap();
+        let (start, _, d) = rd.next_record().unwrap().unwrap();
+        assert_eq!(start, lsn);
+        crate::txn::RunningXacts::from_record(&d.record).unwrap()
+    }
+
+    #[test]
+    fn a_checkpoint_logs_the_running_transactions_at_its_redo_point() {
+        use crate::txn::{TransactionManager, XidStatus};
+        let mem = fresh();
+        let (a, b, c) = {
+            let e = start(&mem, 32);
+            let tm = e.txn();
+            let a = tm.assign_xid().unwrap();
+            let b = tm.assign_xid().unwrap();
+            let c = tm.assign_xid().unwrap();
+            tm.commit(b).unwrap();
+            let redo = e.checkpoint().unwrap();
+            let r = running_at(&mem, redo);
+            assert_eq!((r.next_xid, r.oldest()), (c.next(), a));
+            assert_eq!(r.xids, [a, c], "b has finished");
+            assert!(e.running_xacts_stale(), "the checkpoint record follows");
+            let end = e.log_running_xacts().unwrap();
+            assert_eq!(end, e.wal().insert_lsn());
+            assert!(!e.running_xacts_stale());
+            tm.commit(c).unwrap();
+            assert!(e.running_xacts_stale());
+            (a, b, c)
+        };
+        // Recovery reads over the records; the checkpoint that ends it
+        // says that nothing runs any more.
+        let e = start(&mem, 32);
+        let r = running_at(&mem, e.control_data().redo);
+        assert_eq!(r.next_xid, c.next());
+        assert!(r.xids.is_empty());
+        assert_eq!(e.txn().status(a).unwrap(), XidStatus::Aborted);
+        assert_eq!(e.txn().status(b).unwrap(), XidStatus::Committed);
+        assert_eq!(e.txn().status(c).unwrap(), XidStatus::Committed);
+    }
+
     fn key(id: i64) -> Vec<u8> {
         let mut k = Vec::new();
         encode_key(&[DataType::Int8], &[Value::Int8(id)], &mut k).unwrap();
@@ -1026,6 +1089,7 @@ mod tests {
                 checkpoint_wal_bytes: 64 * 1024,
                 bgwriter_delay: Duration::from_millis(5),
                 bgwriter_max_pages: 8,
+                running_xacts_interval: Duration::from_millis(10),
             },
         )
         .unwrap();

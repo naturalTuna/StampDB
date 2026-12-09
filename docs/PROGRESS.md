@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 20번 완료)
+마지막 갱신: 2026-12-09 (3단계 21번 진행 중, 단위 1/5)
 
 ## 진행률
 
@@ -18,7 +18,7 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **다음은 3단계 21번(running-xacts 기록과 reader 스냅샷, xmin 피드백).** 새 기능이므로 설계(자료구조, PG hot standby·PolarDB와의 비교, 선택지)를 먼저 `docs/notes.md`에 적고 시작한다. 20번에서 넘어온 조건: 질의는 `Reader::is_safe()`인 reader에서만 받고, 읽은 페이지의 LSN이 스냅샷의 재생 위치보다 새로우면 오류로 처리한다(얼었다 깨어난 reader; `Reader::future_reads`). 삭제된 relation의 버퍼 pin과 재생의 충돌도 21번이다.
+1. **3단계 21번(running-xacts 기록과 reader 스냅샷, xmin 피드백) 진행 중: 단위 1/5 완료.** 설계와 단위 나눔은 `docs/notes.md` "Reader snapshots and xmin feedback (step 21)". 다음은 단위 2(reader의 known xids와 reader용 TransactionManager), 이어서 단위 3(reader에서 SQL 읽기 전용 실행과 클라이언트 접속), 단위 4(xmin 피드백, reader 부착 시 running-xacts 기록), 단위 5(충돌 처리와 프로세스 통합 테스트; prune 레코드 형식을 바꾸는 제안은 시작할 때 확인). 20번에서 넘어온 조건: 질의는 `Reader::is_safe()`인 reader에서만 받고, 디스크에서 재생 위치보다 새 페이지를 읽으면 오류로 처리한다(`Reader::future_reads`). 삭제된 relation의 버퍼 pin과 재생의 충돌도 21번(단위 5)이다.
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 21번으로 갱신 (아직 16번으로 적혀 있다).
 3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에, 20번의 것이 "Flush constraint and reader lag limit (step 20)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번), r28(20번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
@@ -75,7 +75,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 450개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 459개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -142,6 +142,14 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - (이 문서와 같은 커밋) reader: 설정 `reader_flush_timeout`(기본 5s)·`reader_max_lag`(기본 0)를 tidemark.conf로 노출하고 서버가 `ReaderSet::configure` 호출. 안전 지점: 붙은 뒤 writer가 처음 알려 준 flush 위치(`Reader::attached`)까지 재생하면 `Reader::is_safe()`, 연결이 끊기면 해제(`detached`). 제외된 reader는 프로세스를 유지하고 알고 있는 WAL을 따라잡은 뒤 다시 붙는다. 필요한 WAL이 지워졌다는 거절을 받으면 `ReaderLink::failed` → 프로세스가 FATAL로 종료. reader link가 EINTR(SIGCONT)에 연결을 끊던 문제 수정. 테스트: link 단위 3개(안전 지점, 제외 뒤 재부착, WAL 삭제 시 실패), 설정 1개, tests/standby.rs 프로세스 시나리오(kill -STOP으로 얼린 reader가 한도 뒤 제외되고 writer는 계속 진행, kill -CONT 뒤 재부착과 안전 지점).
 
 남은 단위: 없음.
+
+## 진행 중: 3단계 21번 (running-xacts 기록과 reader 스냅샷, xmin 피드백)
+
+설계는 `docs/notes.md` "Reader snapshots and xmin feedback (step 21)" (추천대로 정함, DESIGN 반영 대기).
+
+- (단위 1, 커밋 대기) txn: running-xacts 레코드(`txn::RunningXacts`, Xact rmgr info 3, 블록 없음, `next_xid`와 실행 중 xid 목록; redo 없음). `Engine::log_running_xacts`: 체크포인트가 redo 지점을 정한 직후 기록하고(기동·종료 체크포인트 포함), checkpointer가 15초마다(`BackgroundConfig::running_xacts_interval`) 그 뒤로 WAL이 쓰였을 때만 기록 후 flush한다. 테스트: 레코드 단위 3개, 체크포인트의 redo 지점 레코드와 재기동 뒤 빈 목록, 주기 기록과 유휴 시 무기록.
+
+남은 단위: 2(reader known xids + TransactionManager), 3(reader의 읽기 전용 SQL과 접속), 4(xmin 피드백, 부착 시 기록), 5(충돌 처리, 통합 테스트, SETUP 문서).
 
 ## 이전 단계에서 넘어온 한계와 미결 사항
 

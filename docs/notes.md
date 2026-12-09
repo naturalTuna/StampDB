@@ -6,6 +6,82 @@ moved into `DESIGN.md`.
 
 ## Open
 
+### Reader snapshots and xmin feedback (step 21) — proposals for DESIGN
+
+Chosen by recommendation; to be moved into `DESIGN.md` when the user says
+so. Compared with PostgreSQL hot standby (KnownAssignedXids,
+hot_standby_feedback) and PolarDB (the same mechanism on shared storage).
+
+- Running-transactions record (unit 1, done): Xact rmgr, info 3, no block,
+  main data `next_xid u64 | count u32 | xids u64...`. Nothing to redo;
+  recovery and standbys read over it. Logged
+  - by every checkpoint right after its redo point is set (also the
+    end-of-recovery and shutdown checkpoints; PostgreSQL skips it at
+    shutdown and treats that checkpoint as "nothing runs"), so a reader
+    starting from the control file's redo point reads one first;
+  - by the checkpointer every 15 s (`running_xacts_interval`, not a
+    setting yet; PostgreSQL's LOG_SNAPSHOT_INTERVAL_MS, there in the
+    background writer) if WAL was inserted since the last one, flushed;
+  - unit 4: when a reader attaches (see "ready" below).
+  Always logged, also without readers (no wal_level): one small record
+  per checkpoint.
+  The list is taken without holding back commits (as in PostgreSQL), so
+  a listed xid may have its COMMIT/ABORT record before the list's record.
+- Known xids on the reader (unit 2): `next` (one past the highest xid
+  seen) and the set of xids taken as running, kept by the thread that
+  follows the WAL:
+  - a record with xid >= `next` adds every xid from `next` up to it,
+    before the record is applied (PostgreSQL's
+    RecordKnownAssignedTransactionIds);
+  - COMMIT/ABORT removes the xid, after the commit log page was changed
+    (status looks at the set first, then at the commit log, as on the
+    writer);
+  - a running-transactions record removes every known xid below its
+    `next_xid` that it does not list (finished, or lost in a writer
+    crash; PostgreSQL only prunes below the oldest running xid), and
+    never adds a listed one once the set is ready.
+  A snapshot is a copy of that: xmax = `next`, running = the set.
+- Ready: the set starts from the first running-transactions record the
+  reader meets while it is safe (attached, and replayed up to the safe
+  point of step 20): listed xids whose commit log status is still in
+  progress, plus the xids at or above the list's `next_xid` seen since
+  the start. The commit log is exact only then: before the safe point
+  its pages on disk may be from the reader's future. So that this does
+  not take up to 15 s, the writer logs the running transactions when a
+  reader has joined (unit 4).
+  Rejected: holding the running set's lock over the commit record's
+  insert so that the list is exact (the commit log page may need I/O
+  under that lock).
+- Transaction manager of a reader (unit 2): the `TransactionManager`
+  trait over the known xids and the commit log read through the reader's
+  pool. Assigning an xid is an error. Status: known running → in
+  progress; else the commit log; in progress there and below `next` →
+  aborted (as after a crash).
+- Queries on a reader (unit 3): the SQL layer runs on a reader's pool and
+  transaction manager, read-only. Writes, DDL, VACUUM, base backup fail
+  with 25006 (PostgreSQL: "cannot execute INSERT in a read-only
+  transaction"). Clients are accepted once the reader is safe and ready,
+  otherwise 57P03 as before; a statement on a reader that is no longer
+  safe fails. A page found on disk newer than the replay position while
+  serving (`future_reads`) is an error for that statement instead of a
+  count. Hint bits set on a reader stay in memory (read-only pool).
+- xmin feedback (unit 4): the reader's `Feedback` carries its xmin: the
+  smallest xmin of its open snapshots, or the oldest known running xid
+  (`next` if none). The writer's sender keeps it in the running set's
+  registered xmins under the reader's connection and drops it when the
+  connection ends, so vacuum and autovacuum on the writer respect it
+  (hot_standby_feedback = on, always; no slot, so nothing holds while
+  the reader is away).
+- Conflicts (unit 5): a relation dropped on the writer while a reader
+  statement has its pages pinned, and tuples removed by vacuum that a
+  reader snapshot still needs (possible only in the window before the
+  writer has the reader's xmin). Proposal: prune records carry the
+  newest removed xid (PostgreSQL's snapshotConflictHorizon); replay does
+  not wait, it marks the reader snapshots that would still see it, and
+  those statements fail with 40001 "canceling statement due to conflict
+  with recovery" at their next visibility check. To be confirmed when
+  unit 5 starts (it changes the prune record's format).
+
 ### Flush constraint and reader lag limit (step 20) — proposals for DESIGN
 
 Chosen by recommendation while implementing step 20; to be moved into
