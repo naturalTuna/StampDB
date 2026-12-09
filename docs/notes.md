@@ -70,6 +70,16 @@ surviving instance).
 - Finding the new writer (unit 4): primary_address takes a list; a
   reader or standby tries the addresses in turn (libpq's multi-host
   connection strings; no address registry at the witness).
+  Each attempt starts with the address after the last one used, so a
+  node that accepts connections without being the writer does not hide
+  the others. The writer's epoch travels in every `Keepalive`; the
+  reader checks it at each keepalive and, while attached, every 10 ms
+  against the newest epoch in its WAL, and leaves a writer that is
+  older. A standby does not look at it (its WAL comes from the
+  connection, not from storage a stale writer could not write to).
+  Not closed: a reader that has not read the new EPOCH record yet may
+  attach to the woken old writer; its first report makes that writer
+  log the running transactions, which is the write that aborts it.
 - The old writer: started again as a writer it is refused by the
   witness (another leader); it joins again with `--role reader`.
 - Units: (1) EPOCH record and the reader's writer epoch; (2) witness:

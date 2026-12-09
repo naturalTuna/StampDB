@@ -636,6 +636,9 @@ fn notify_reader(
 ) -> Result<(), SendError> {
     let wal = shared.engine.wal();
     let cfg = &shared.cfg;
+    // The lease this writer started under; a reader checks it against
+    // the epochs in the WAL.
+    let epoch = shared.engine.control_data().epoch;
     let mut last_send: Option<Instant> = None;
     loop {
         if peer.closed.load(Ordering::SeqCst) {
@@ -646,6 +649,7 @@ fn notify_reader(
                 s,
                 &Msg::Keepalive {
                     flushed: wal.flushed_lsn(),
+                    epoch,
                 },
             )?;
             let _ = write_msg(
@@ -677,7 +681,7 @@ fn notify_reader(
         let told = Lsn(peer.sent.load(Ordering::SeqCst));
         let flushed = wal.wait_flushed(told, POLL);
         if flushed > told || last_send.is_none_or(|t| t.elapsed() >= cfg.keepalive) {
-            write_msg(s, &Msg::Keepalive { flushed })?;
+            write_msg(s, &Msg::Keepalive { flushed, epoch })?;
             peer.sent.store(flushed.0, Ordering::SeqCst);
             last_send = Some(Instant::now());
         }
@@ -764,6 +768,7 @@ fn announce_running(engine: &Engine, peer: &Peer) {
 fn stream_wal(shared: &Shared, id: u64, peer: &Peer, s: &mut TcpStream) -> Result<(), SendError> {
     let wal = shared.engine.wal();
     let cfg = &shared.cfg;
+    let epoch = shared.engine.control_data().epoch;
     let mut last_send = Instant::now();
     loop {
         let stopping = shared.stop.load(Ordering::SeqCst);
@@ -815,13 +820,13 @@ fn stream_wal(shared: &Shared, id: u64, peer: &Peer, s: &mut TcpStream) -> Resul
             last_send = Instant::now();
         }
         if stopping {
-            return finish(peer, s, sent);
+            return finish(peer, s, sent, epoch);
         }
         if sent >= flushed && !peer.sync.lock().joined {
             sync_progress(wal.sync_rep(), id, peer, Some(sent));
         }
         if last_send.elapsed() >= cfg.keepalive {
-            write_msg(s, &Msg::Keepalive { flushed })?;
+            write_msg(s, &Msg::Keepalive { flushed, epoch })?;
             last_send = Instant::now();
         }
     }
@@ -829,8 +834,14 @@ fn stream_wal(shared: &Shared, id: u64, peer: &Peer, s: &mut TcpStream) -> Resul
 
 /// At stop: asks for feedback and waits a few seconds for the standby to
 /// report everything flushed, then says goodbye.
-fn finish(peer: &Peer, s: &mut TcpStream, sent: Lsn) -> Result<(), SendError> {
-    write_msg(s, &Msg::Keepalive { flushed: sent })?;
+fn finish(peer: &Peer, s: &mut TcpStream, sent: Lsn, epoch: u64) -> Result<(), SendError> {
+    write_msg(
+        s,
+        &Msg::Keepalive {
+            flushed: sent,
+            epoch,
+        },
+    )?;
     let deadline = Instant::now() + SHUTDOWN_WAIT;
     while peer.flushed.load(Ordering::SeqCst) < sent.0
         && !peer.closed.load(Ordering::SeqCst)

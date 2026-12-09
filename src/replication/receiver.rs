@@ -21,7 +21,7 @@
 use std::io;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -75,6 +75,8 @@ impl From<io::Error> for RecvError {
 struct Shared {
     stop: AtomicBool,
     connected: AtomicBool,
+    /// Which of the primary addresses the next connection tries first.
+    turn: AtomicUsize,
     replayed: AtomicU64,
     /// The primary's newer timeline and its history file, once received:
     /// the receiver has ended and the standby must switch (DESIGN r22).
@@ -162,6 +164,8 @@ fn run(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) {
     let mut last_error = None;
     while !shared.stop.load(Ordering::SeqCst) {
         let r = stream(wal, cfg, shared);
+        // The next attempt starts with the next address.
+        shared.turn.fetch_add(1, Ordering::SeqCst);
         shared.connected.store(false, Ordering::SeqCst);
         *shared.stream.lock() = None;
         if shared.stop.load(Ordering::SeqCst) || shared.switch.lock().is_some() {
@@ -187,12 +191,43 @@ fn run(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) {
     }
 }
 
-pub(super) fn connect(cfg: &ReceiverConfig) -> Result<TcpStream, RecvError> {
+/// Connects to one of the addresses of `cfg.primary` (separated by
+/// commas), starting with the one `turn` points at; returns the
+/// connection and its address. The caller moves `turn` on when the
+/// connection turns out not to be a usable primary, so that a node that
+/// accepts connections without being one (frozen, or of a past epoch)
+/// does not hide the others.
+pub(super) fn connect(
+    cfg: &ReceiverConfig,
+    turn: &AtomicUsize,
+) -> Result<(TcpStream, String), RecvError> {
+    let hosts: Vec<&str> = cfg
+        .primary
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .collect();
+    let first = turn.load(Ordering::SeqCst);
     let mut last = None;
-    for a in cfg.primary.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = Some(e),
+    for i in 0..hosts.len() {
+        let at = (first + i) % hosts.len();
+        // A name that does not resolve is tried again later like a node
+        // that is down.
+        let addrs = match hosts[at].to_socket_addrs() {
+            Ok(a) => a,
+            Err(e) => {
+                last = Some(e);
+                continue;
+            }
+        };
+        for a in addrs {
+            match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
+                Ok(s) => {
+                    turn.store(at, Ordering::SeqCst);
+                    return Ok((s, hosts[at].to_owned()));
+                }
+                Err(e) => last = Some(e),
+            }
         }
     }
     Err(match last {
@@ -203,7 +238,7 @@ pub(super) fn connect(cfg: &ReceiverConfig) -> Result<TcpStream, RecvError> {
 
 /// One connection: streams until it breaks.
 fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvError> {
-    let mut s = connect(cfg)?;
+    let (mut s, _) = connect(cfg, &shared.turn)?;
     s.set_nodelay(true)?;
     *shared.stream.lock() = Some(s.try_clone()?);
     if shared.stop.load(Ordering::SeqCst) {

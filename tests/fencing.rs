@@ -783,6 +783,104 @@ fn a_write_that_passed_the_fence_check_lands_after_the_lease_is_lost() {
     witness.stop();
 }
 
+/// A cluster on one shared directory (step 22): a witness and nodes that
+/// each have a writer's settings, since any of them may lead.
+struct SharedCluster {
+    t: tempfile::TempDir,
+    witness: Proc,
+    shared: PathBuf,
+    wport: u16,
+}
+
+/// A node's client port, replication port and settings file.
+struct Node {
+    port: u16,
+    repl: u16,
+    conf: PathBuf,
+}
+
+impl SharedCluster {
+    fn new() -> Self {
+        let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let (wdir, shared) = (t.path().join("witness"), t.path().join("shared"));
+        std::fs::create_dir_all(&wdir).unwrap();
+        let secret = wdir.join("secret");
+        std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(tidemark(&["initdb", "-D", p(&shared)]).0);
+        let wport = free_port();
+        let witness = Proc::spawn(
+            "witness",
+            &wdir,
+            wport,
+            &[
+                "secret_file=secret".to_owned(),
+                "lease_time=2s".to_owned(),
+                "lease_margin=200ms".to_owned(),
+            ],
+        );
+        Self {
+            t,
+            witness,
+            shared,
+            wport,
+        }
+    }
+
+    fn ports() -> (u16, u16) {
+        (free_port(), free_port())
+    }
+
+    /// Writes the settings of node `name`, whose writer is one of the
+    /// nodes listening for replication at `peers`.
+    fn node(&self, name: &str, (port, repl): (u16, u16), peers: &[u16]) -> Node {
+        let conf = self.t.path().join(format!("{name}.conf"));
+        let peers: Vec<String> = peers.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+        std::fs::write(
+            &conf,
+            format!(
+                "port = {port}\n\
+                 listen_addresses = '127.0.0.1'\n\
+                 witness_address = '127.0.0.1:{}'\n\
+                 cluster_name = '{name}'\n\
+                 replication_secret_file = '{}'\n\
+                 max_wal_senders = 4\n\
+                 replication_port = {repl}\n\
+                 primary_address = '{}'\n\
+                 wal_retrieve_retry_interval = 100ms\n",
+                self.wport,
+                p(&self.t.path().join("witness").join("secret")),
+                peers.join(",")
+            ),
+        )
+        .unwrap();
+        Node { port, repl, conf }
+    }
+
+    /// Starts `node` as the writer of the shared directory.
+    fn writer(&self, node: &Node) -> Proc {
+        let log = node.conf.with_extension("log");
+        let child = Command::new(BIN)
+            .args(["server", "-D", p(&self.shared), "--config", p(&node.conf)])
+            .stderr(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+                    .unwrap(),
+            )
+            .spawn()
+            .unwrap();
+        let mut a = Proc { child, log };
+        a.wait_log(READY, 1);
+        a
+    }
+
+    fn reader(&self, node: &Node) -> Proc {
+        Proc::spawn_reader(&self.shared, &node.conf, node.port)
+    }
+}
+
 /// Step 22: a reader on the writer's shared directory takes over when
 /// the writer is killed. It becomes the writer in the same process, by
 /// the crash recovery of that directory, at the next epoch and on the
@@ -790,69 +888,12 @@ fn a_write_that_passed_the_fence_check_lands_after_the_lease_is_lost() {
 /// again as a reader.
 #[test]
 fn a_reader_takes_over_the_shared_storage_after_the_writer_is_killed() {
-    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let dir = |n: &str| t.path().join(n);
-    let (wdir, shared) = (dir("witness"), dir("shared"));
-    std::fs::create_dir_all(&wdir).unwrap();
-    let secret = wdir.join("secret");
-    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
-    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&shared)]).0);
-    let wport = free_port();
-    let (aport, arepl, rport, rrepl) = (free_port(), free_port(), free_port(), free_port());
-    // Every node has the settings of a writer: any of them may lead.
-    let conf = |name: &str, port: u16, repl: u16, peer: u16| {
-        let path = dir(&format!("{name}.conf"));
-        std::fs::write(
-            &path,
-            format!(
-                "port = {port}\n\
-                 listen_addresses = '127.0.0.1'\n\
-                 witness_address = '127.0.0.1:{wport}'\n\
-                 cluster_name = '{name}'\n\
-                 replication_secret_file = '{}'\n\
-                 max_wal_senders = 2\n\
-                 replication_port = {repl}\n\
-                 primary_address = '127.0.0.1:{peer}'\n\
-                 wal_retrieve_retry_interval = 100ms\n",
-                p(&secret)
-            ),
-        )
-        .unwrap();
-        path
-    };
-    let (aconf, rconf) = (
-        conf("a", aport, arepl, rrepl),
-        conf("r", rport, rrepl, arepl),
-    );
-    let witness = Proc::spawn(
-        "witness",
-        &wdir,
-        wport,
-        &[
-            "secret_file=secret".to_owned(),
-            "lease_time=2s".to_owned(),
-            "lease_margin=200ms".to_owned(),
-        ],
-    );
-    let writer = |conf: &Path| {
-        Command::new(BIN)
-            .args(["server", "-D", p(&shared), "--config", p(conf)])
-            .stderr(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(conf.with_extension("log"))
-                    .unwrap(),
-            )
-            .spawn()
-            .unwrap()
-    };
-    let mut a = Proc {
-        child: writer(&aconf),
-        log: aconf.with_extension("log"),
-    };
-    a.wait_log(READY, 1);
+    let cl = SharedCluster::new();
+    let shared = cl.shared.clone();
+    let (ap, rp) = (SharedCluster::ports(), SharedCluster::ports());
+    let (na, nr) = (cl.node("a", ap, &[rp.1]), cl.node("r", rp, &[ap.1]));
+    let (aport, rport, aconf, rconf) = (na.port, nr.port, na.conf.clone(), nr.conf.clone());
+    let a = cl.writer(&na);
     assert_eq!(epoch(&shared), 1);
     let mut ca = Client::connect(aport);
     ca.try_query("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
@@ -927,5 +968,109 @@ fn a_reader_takes_over_the_shared_storage_after_the_writer_is_killed() {
     drop((ca, cw));
     a.stop();
     r.stop();
-    witness.stop();
+    cl.witness.stop();
+}
+
+/// Step 22 with a writer that freezes instead of dying, and a second
+/// reader: one reader takes over, the other finds the new writer in its
+/// address list once the WAL shows the new epoch (its connection to the
+/// frozen writer is still open then), and the old writer aborts when it
+/// wakes up, with nothing of its own written to the shared storage.
+#[test]
+fn a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts() {
+    let cl = SharedCluster::new();
+    let (ap, rp, qp) = (
+        SharedCluster::ports(),
+        SharedCluster::ports(),
+        SharedCluster::ports(),
+    );
+    let na = cl.node("a", ap, &[rp.1, qp.1]);
+    let nr = cl.node("r", rp, &[ap.1, qp.1]);
+    let nq = cl.node("q", qp, &[ap.1, rp.1]);
+    let mut a = cl.writer(&na);
+    let mut ca = Client::connect(na.port);
+    ca.try_query("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    for i in 0..10 {
+        ca.try_query(&format!("INSERT INTO t VALUES ({i})"))
+            .unwrap();
+    }
+    let mut r = cl.reader(&nr);
+    let mut q = cl.reader(&nq);
+    r.wait_log("reader attached to the writer", 1);
+    q.wait_log("reader attached to the writer", 1);
+    drop(Client::connect_when_ready(nr.port));
+    drop(Client::connect_when_ready(nq.port));
+
+    a.signal(libc::SIGSTOP);
+    const ORDER: &str = "the witness orders this reader to lead epoch 2";
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !r.log_text().contains(ORDER) && !q.log_text().contains(ORDER) {
+        assert!(Instant::now() < deadline, "no reader was promoted");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Whichever asked first leads; the other one stays a reader.
+    let ((mut w, nw), (mut o, no)) = if r.log_text().contains(ORDER) {
+        ((r, nr), (q, nq))
+    } else {
+        ((q, nq), (r, nr))
+    };
+    w.wait_log(READY, 1);
+    assert!(!o.log_text().contains(ORDER), "two readers were promoted");
+    let mut cw = Client::connect_when_ready(nw.port);
+    assert_eq!(cw.one("SELECT count(*) FROM t"), "10");
+    for i in 10..20 {
+        cw.try_query(&format!("INSERT INTO t VALUES ({i})"))
+            .unwrap();
+    }
+
+    // The other reader leaves the frozen writer and follows the new one.
+    o.wait_log(
+        "is of epoch 1, but the WAL is written by the writer of epoch 2",
+        1,
+    );
+    o.wait_log(
+        &format!("reader attached to the writer at 127.0.0.1:{}", nw.repl),
+        1,
+    );
+    let mut co = Client::connect_when_ready(no.port);
+    let follows = |co: &mut Client, n: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            // A statement that met a page from the reader's future
+            // fails and is tried again.
+            if co
+                .try_query("SELECT count(*) FROM t")
+                .is_ok_and(|r| r[0][0] == n)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the reader does not show {n} rows"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    follows(&mut co, "20");
+
+    // The old writer wakes up in an epoch that is over.
+    a.signal(libc::SIGCONT);
+    let r = ca.try_query("INSERT INTO t VALUES (200)");
+    assert!(r.is_err(), "the old writer committed: {r:?}");
+    let status = a.wait_exit();
+    assert_eq!(status.signal(), Some(libc::SIGABRT), "{status}");
+    let log = a.log_text();
+    assert!(
+        log.contains("lost the writer lease") || log.contains("FATAL: fenced before"),
+        "{log}"
+    );
+    cw.try_query("INSERT INTO t VALUES (20)").unwrap();
+    assert_eq!(cw.one("SELECT count(*) FROM t WHERE id = 200"), "0");
+    assert_eq!(cw.one("SELECT count(*) FROM t"), "21");
+    follows(&mut co, "21");
+    assert_eq!(epoch(&cl.shared), 2);
+    drop((co, cw));
+    o.stop();
+    w.stop();
+    cl.witness.stop();
 }

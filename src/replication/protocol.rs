@@ -88,7 +88,10 @@ pub enum Msg {
     /// Primary → standby: WAL bytes stored at `start`.
     Wal { start: Lsn, data: Vec<u8> },
     /// Primary → standby when idle: the primary's flushed position.
-    Keepalive { flushed: Lsn },
+    /// `epoch` is the writer lease it runs under (0 without fencing): a
+    /// reader on the shared storage does not follow a writer of an older
+    /// epoch than the WAL already shows (step 22).
+    Keepalive { flushed: Lsn, epoch: u64 },
     /// Standby → primary: how far the standby has flushed and replayed.
     /// From a reader, `xmin` is the oldest xid its snapshots may still
     /// see as running, which the writer's vacuum keeps for it
@@ -206,7 +209,10 @@ impl Msg {
                 p.extend_from_slice(&start.0.to_be_bytes());
                 p.extend_from_slice(data);
             }
-            Msg::Keepalive { flushed } => p.extend_from_slice(&flushed.0.to_be_bytes()),
+            Msg::Keepalive { flushed, epoch } => {
+                p.extend_from_slice(&flushed.0.to_be_bytes());
+                p.extend_from_slice(&epoch.to_be_bytes());
+            }
             Msg::Feedback {
                 flushed,
                 replayed,
@@ -284,6 +290,7 @@ impl Msg {
             },
             b'K' => Msg::Keepalive {
                 flushed: Lsn(c.u64()?),
+                epoch: c.u64()?,
             },
             b'F' => Msg::Feedback {
                 flushed: Lsn(c.u64()?),
@@ -472,7 +479,10 @@ mod tests {
                 start: Lsn(99),
                 data: vec![5; 1000],
             },
-            Msg::Keepalive { flushed: Lsn(7) },
+            Msg::Keepalive {
+                flushed: Lsn(7),
+                epoch: 3,
+            },
             Msg::Feedback {
                 flushed: Lsn(8),
                 replayed: Lsn(6),

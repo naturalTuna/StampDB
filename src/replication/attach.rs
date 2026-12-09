@@ -25,7 +25,7 @@
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,8 @@ const MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
 struct Shared {
     stop: AtomicBool,
     connected: AtomicBool,
+    /// Which of the writer addresses the next connection tries first.
+    turn: AtomicUsize,
     /// The current connection, to wake a blocked read at stop.
     stream: Mutex<Option<TcpStream>>,
     /// Wakes the retry pause at stop.
@@ -124,6 +126,8 @@ fn run(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) {
     let mut last_error = None;
     while !shared.stop.load(Ordering::SeqCst) {
         let r = session(reader, cfg, shared);
+        // The next attempt starts with the next address.
+        shared.turn.fetch_add(1, Ordering::SeqCst);
         shared.connected.store(false, Ordering::SeqCst);
         reader.detached();
         *shared.stream.lock() = None;
@@ -194,9 +198,22 @@ fn timed_out(e: &io::Error) -> bool {
     )
 }
 
+/// Fails if the writer at `primary`, of `epoch`, is older than the newest
+/// writer the reader's WAL shows.
+fn stale_writer(reader: &Reader, primary: &str, epoch: u64) -> Result<(), RecvError> {
+    let newest = reader.writer_epoch();
+    if epoch < newest {
+        return Err(RecvError::Other(format!(
+            "the writer at {primary} is of epoch {epoch}, but the WAL is written by the writer \
+             of epoch {newest}"
+        )));
+    }
+    Ok(())
+}
+
 /// One connection: reports until it breaks.
 fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvError> {
-    let mut s = connect(cfg)?;
+    let (mut s, primary) = connect(cfg, &shared.turn)?;
     s.set_nodelay(true)?;
     *shared.stream.lock() = Some(s.try_clone()?);
     if shared.stop.load(Ordering::SeqCst) {
@@ -220,6 +237,8 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
     let mut heard = Instant::now();
     let mut reported: Option<(Lsn, Lsn, Xid)> = None;
     let mut safe = false;
+    // The epoch of the writer at the other end, once it has said so.
+    let mut writer_epoch = 0;
     loop {
         // Wait for the start of a message only briefly, so that progress
         // is reported between the writer's messages; a message that has
@@ -231,7 +250,14 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
             Ok(_) => {
                 s.set_read_timeout(Some(whole))?;
                 match read_msg(&mut s)? {
-                    Msg::Keepalive { flushed } => {
+                    Msg::Keepalive { flushed, epoch } => {
+                        // Before its position counts for anything: a
+                        // writer of a past epoch (frozen while another
+                        // node took over, and awake again until its
+                        // next write aborts it) knows nothing of what
+                        // the new writer has put on the disk.
+                        stale_writer(reader, &primary, epoch)?;
+                        writer_epoch = epoch;
                         if !shared.connected.swap(true, Ordering::SeqCst) {
                             // The writer joined the reader to its flush
                             // constraint before it read this position.
@@ -241,7 +267,7 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
                                 None,
                                 &format!(
                                     "reader attached to the writer at {} on timeline {}",
-                                    cfg.primary,
+                                    primary,
                                     reader.timeline()
                                 ),
                             );
@@ -266,6 +292,11 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
             // A signal (SIGCONT after a stop, for one) ends the wait.
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e.into()),
+        }
+        // The WAL may show a newer writer at any time, not only when
+        // this one sends something.
+        if shared.connected.load(Ordering::SeqCst) {
+            stale_writer(reader, &primary, writer_epoch)?;
         }
         if let Some(e) = reader.error() {
             let _ = write_msg(
@@ -818,5 +849,83 @@ mod tests {
         assert!(!l.connected());
         assert!(!r.is_safe());
         l.stop();
+    }
+    /// The writer of `mem` started under a lease of `epoch`, which its
+    /// writes are checked against (an error instead of an abort).
+    fn writer_at(mem: &Arc<MemBackend>, epoch: u64) -> (Arc<Engine>, Arc<crate::cluster::Lease>) {
+        use crate::cluster::{FencedBackend, Lease, LeaseFlush};
+        let lease = Arc::new(Lease::new(epoch));
+        lease.grant(epoch, Instant::now(), Duration::from_secs(3600));
+        let e = Engine::start_with(
+            Arc::new(FencedBackend::returning_errors(mem.clone(), lease.clone())),
+            Arc::new(LeaseFlush(lease.clone())),
+            cfg(),
+            256,
+            crate::wal::StartOptions {
+                epoch: Some(epoch),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (Arc::new(e), lease)
+    }
+
+    #[test]
+    fn a_reader_leaves_a_writer_of_a_past_epoch_for_the_new_one() {
+        let (mem, e) = writer();
+        insert(&e, 20);
+        drop(e);
+        // An address nobody listens on comes first in the list.
+        let nobody = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let (old, old_lease) = writer_at(&mem, 1);
+        let ws_old = senders(&old);
+        // The node that takes over later listens already, like a reader
+        // would not; here it is simply not the writer yet.
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 64).unwrap());
+        assert_eq!(r.writer_epoch(), 1);
+        let list = |more: &str| ReceiverConfig {
+            primary: format!("{nobody},{}{more}", ws_old.local_addrs()[0]),
+            secret: SECRET.to_vec(),
+            name: "r1".into(),
+            retry: Duration::from_millis(50),
+            timeout: Duration::from_secs(5),
+        };
+        let l = ReaderLink::start(r.clone(), list("")).unwrap();
+        wait_until("attached to the old writer", || r.is_safe());
+        assert!(status(&ws_old).is_some());
+        l.stop();
+        wait_until("detached", || status(&ws_old).is_none());
+
+        // Another node takes over at epoch 2 while the old writer is
+        // frozen: awake again it still answers on the network, but its
+        // lease is over and it can write nothing.
+        old_lease.revoke();
+        let (new, _lease) = writer_at(&mem, 2);
+        let ws_new = senders(&new);
+        let end = insert(&new, 10);
+        // The reader finds the new writer's WAL by itself. (Attached to
+        // the old writer before that, its first report would make that
+        // writer log the running transactions: the write that aborts a
+        // fenced writer, which the process tests cover.)
+        wait_until("the new epoch in the WAL", || r.writer_epoch() == 2);
+        let l =
+            ReaderLink::start(r.clone(), list(&format!(",{}", ws_new.local_addrs()[0]))).unwrap();
+        // Whichever it reaches first, it ends up with the new writer:
+        // the WAL shows epoch 2, the old writer says 1.
+        wait_until("attached to the new writer", || {
+            status(&ws_new).is_some() && r.is_safe() && r.replayed() >= end
+        });
+        assert_eq!(r.writer_epoch(), 2);
+        assert_eq!(rows(&r), 30);
+        // It stays there.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(status(&ws_new).is_some());
+        assert!(status(&ws_old).is_none());
+        assert!(r.is_safe());
+        l.stop();
+        drop((ws_old, ws_new));
     }
 }

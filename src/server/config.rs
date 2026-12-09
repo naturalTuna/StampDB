@@ -167,8 +167,10 @@ pub struct Config {
     pub replication_mode: SyncMode,
     /// In sync mode, a commit waiting this long degrades it to async.
     pub sync_timeout: Duration,
-    /// The primary's replication address `host:port` (standby side,
-    /// PostgreSQL's primary_conninfo reduced to an address).
+    /// The primary's replication address `host:port` (standby and reader
+    /// side, PostgreSQL's primary_conninfo reduced to an address), or
+    /// several separated by commas: the nodes that may be the writer,
+    /// tried in turn (like libpq's multiple hosts).
     pub primary_address: Option<String>,
     /// A primary silent for this long is given up on (zero: never).
     pub wal_receiver_timeout: Duration,
@@ -256,6 +258,7 @@ pub const DEFAULT_FILE: &str = "\
 # Standby side (a cluster made with tidemark restore --standby); the
 # secret is read from replication_secret_file.
 #primary_address = ''                 # host:port of the primary's replication port
+                                      # (several, separated by commas: tried in turn)
 #wal_receiver_timeout = 60s
 #wal_retrieve_retry_interval = 5s
 #cluster_name = ''
@@ -406,7 +409,7 @@ impl Config {
                 }
                 self.sync_timeout = t;
             }
-            "primary_address" => self.primary_address = address(v).ok_or_else(bad)?,
+            "primary_address" => self.primary_address = addresses(v).ok_or_else(bad)?,
             "witness_address" => self.witness_address = address(v).ok_or_else(bad)?,
             "wal_receiver_timeout" => {
                 self.wal_receiver_timeout = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
@@ -471,6 +474,18 @@ fn address(v: &str) -> Option<Option<String>> {
     v.rsplit_once(':')
         .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
         .then(|| Some(v.to_owned()))
+}
+
+/// A comma-separated list of `host:port` addresses, stored with single
+/// commas (empty: none).
+fn addresses(v: &str) -> Option<Option<String>> {
+    let all = list(v);
+    if all.is_empty() {
+        return Some(None);
+    }
+    all.iter()
+        .all(|a| matches!(address(a), Some(Some(_))))
+        .then(|| Some(all.join(",")))
 }
 
 /// One line of a settings file: `None` for blank and comment lines.
@@ -750,6 +765,10 @@ mod tests {
         assert_eq!(c.wal_retrieve_retry_interval, Duration::from_millis(200));
         assert_eq!(c.cluster_name.as_deref(), Some("replica1"));
         c.apply_option("primary_address=[::1]:6000").unwrap();
+        c.apply_option("primary_address='a:1, b:2 ,[::1]:3'")
+            .unwrap();
+        assert_eq!(c.primary_address.as_deref(), Some("a:1,b:2,[::1]:3"));
+        assert!(c.set("primary_address", "a:1,b").is_err());
         c.apply_option("primary_address=''").unwrap();
         assert_eq!(c.primary_address, None);
         for v in ["db1", "db1:x", ":5433", "db1:70000"] {
