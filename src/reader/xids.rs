@@ -23,7 +23,7 @@
 //! questions from the set first and then from the commit log, as the
 //! writer does, and refuses everything that writes.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,6 +47,9 @@ struct State {
     running: BTreeSet<Xid>,
     /// xmin of the snapshot each reader transaction uses.
     xmins: HashMap<TxnId, Xid>,
+    /// Reader transactions whose snapshot may need tuple versions that
+    /// replay has removed since it was taken.
+    conflicts: HashSet<TxnId>,
 }
 
 /// Where an xid stands for a reader.
@@ -185,11 +188,47 @@ impl KnownXids {
         let mut s = self.state.lock();
         let snap = Self::take(&s);
         s.xmins.insert(txn, snap.xmin);
+        s.conflicts.remove(&txn);
         snap
     }
 
     pub fn release_snapshot(&self, txn: TxnId) {
-        self.state.lock().xmins.remove(&txn);
+        let mut s = self.state.lock();
+        s.xmins.remove(&txn);
+        s.conflicts.remove(&txn);
+    }
+
+    /// Replay is about to remove tuple versions that were deleted by
+    /// transactions up to `removed` (a PRUNE record's conflict xid). The
+    /// open snapshots that may not see `removed` as finished (xmin at or
+    /// below it, PostgreSQL's rule) can no longer be answered from; they
+    /// are marked, and their statements fail ([`Self::has_conflict`]).
+    /// Returns how many were marked now.
+    ///
+    /// The writer's vacuum respects the xmin this reader reports, so
+    /// this happens only to a snapshot the writer has not heard of: one
+    /// taken before the first report arrived, or kept over a time the
+    /// reader was not connected. A snapshot taken after this call needs
+    /// no mark: the set it copies already has every transaction up to
+    /// `removed` finished.
+    pub fn conflict(&self, removed: Xid) -> usize {
+        let mut s = self.state.lock();
+        let State {
+            xmins, conflicts, ..
+        } = &mut *s;
+        let mut n = 0;
+        for (txn, xmin) in xmins.iter() {
+            if *xmin <= removed && conflicts.insert(*txn) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Whether the snapshot of reader transaction `txn` was marked by
+    /// [`Self::conflict`]. A new snapshot of the transaction clears it.
+    pub fn has_conflict(&self, txn: TxnId) -> bool {
+        self.state.lock().conflicts.contains(&txn)
     }
 
     /// The oldest xid a snapshot of this reader, open or taken now, may
@@ -433,6 +472,35 @@ mod tests {
             .unwrap();
         assert_eq!(running(&k), [22, 24]);
         assert_eq!(k.next(), Xid(25));
+    }
+
+    #[test]
+    fn a_removal_marks_the_snapshots_that_may_need_it() {
+        let k = KnownXids::new();
+        k.running_xacts(&list(10, &[7]), true, all_in_progress)
+            .unwrap();
+        let (old, new) = (TxnId(1), TxnId(2));
+        assert_eq!(k.snapshot_for(old).xmin, Xid(7));
+        k.finished(Xid(7));
+        k.observe(Xid(10));
+        k.finished(Xid(10));
+        assert_eq!(k.snapshot_for(new).xmin, Xid(11));
+
+        // Rows deleted by 6 are dead to both; those deleted by 7 or 10
+        // are not to the snapshot that took 7 as running.
+        assert_eq!(k.conflict(Xid(6)), 0);
+        assert!(!k.has_conflict(old));
+        assert_eq!(k.conflict(Xid(10)), 1);
+        assert!(k.has_conflict(old) && !k.has_conflict(new));
+        // Marked once.
+        assert_eq!(k.conflict(Xid(8)), 0);
+        // A new snapshot of the transaction starts clean; so does a new
+        // transaction after this one ended.
+        assert_eq!(k.snapshot_for(old).xmin, Xid(11));
+        assert!(!k.has_conflict(old));
+        assert_eq!(k.conflict(Xid(11)), 2);
+        k.release_snapshot(new);
+        assert!(k.has_conflict(old) && !k.has_conflict(new));
     }
 
     #[test]

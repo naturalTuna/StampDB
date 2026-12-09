@@ -101,6 +101,13 @@ impl LazyReplay {
     /// this is the source of) holds, and discards the buffers of the
     /// relations it deletes. Records must come in WAL order, from one
     /// thread.
+    ///
+    /// A deleted relation's page that a statement has pinned stays (the
+    /// replay does not wait for it, unlike PostgreSQL's, which takes the
+    /// relation's lock): the statement keeps what it holds, and fails
+    /// with [`BufferError::Dropped`] at the next page it asks for. The
+    /// file may still be readable then (this process has it open), but
+    /// without the records the index has let go of its pages are stale.
     pub fn record(
         &self,
         pool: &BufferPool,
@@ -120,13 +127,17 @@ impl LazyReplay {
             }
         }
         for rel in dropped {
-            pool.drop_relation_buffers(rel)?;
+            pool.discard_relation_buffers(rel);
+            self.disk.forget_relation(rel);
         }
         Ok(())
     }
 
-    /// Reads the page from disk, again if it does not verify.
-    fn read_disk(&self, tag: BufferTag, page: &mut [u8]) -> Result<(), StorageError> {
+    /// Reads the page from disk, again if it does not verify. A missing
+    /// file is a relation the writer has dropped: the reader only reads
+    /// relations that exist as of its replay position, so the file went
+    /// after that (whether or not the reader has replayed the drop yet).
+    fn read_disk(&self, tag: BufferTag, page: &mut [u8]) -> crate::buffer::Result<()> {
         let mut tries = 0;
         loop {
             match self.disk.read_page(tag.rel, tag.blk, page) {
@@ -136,7 +147,10 @@ impl LazyReplay {
                     tries += 1;
                     std::thread::sleep(READ_RETRY_PAUSE);
                 }
-                r => return r,
+                Err(e) if crate::wal::is_not_found(&e) => {
+                    return Err(BufferError::Dropped { rel: tag.rel.0 });
+                }
+                r => return Ok(r?),
             }
         }
     }
@@ -151,7 +165,24 @@ fn failed(tag: BufferTag, reason: String) -> BufferError {
 }
 
 impl PageSource for LazyReplay {
+    fn dropped(&self, rel: crate::storage::backend::RelFileId) -> bool {
+        self.index.is_dropped(rel)
+    }
+
     fn load(&self, tag: BufferTag, page: &mut [u8]) -> crate::buffer::Result<()> {
+        self.build(tag, page)?;
+        // Checked last: a drop indexed while the page was built took the
+        // page's records away from under it.
+        if self.index.is_dropped(tag.rel) {
+            return Err(BufferError::Dropped { rel: tag.rel.0 });
+        }
+        Ok(())
+    }
+}
+
+impl LazyReplay {
+    /// The page from disk and the records the index names for it.
+    fn build(&self, tag: BufferTag, page: &mut [u8]) -> crate::buffer::Result<()> {
         'again: loop {
             let floor = self.index.floor();
             let mut pending = self.index.pending(tag, None);

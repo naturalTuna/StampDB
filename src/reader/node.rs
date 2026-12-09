@@ -115,6 +115,22 @@ impl Follower {
             // has ended only after the commit log says how.
             let known = self.txn.known();
             known.observe(d.record.xid);
+            // Before the versions go: no snapshot taken from here on
+            // needs them.
+            if let Some(removed) = crate::access::heap::prune_conflict_xid(&d.record) {
+                let n = known.conflict(removed);
+                if n > 0 {
+                    log(
+                        "LOG",
+                        None,
+                        &format!(
+                            "replay at {start} removes rows deleted up to transaction {}: \
+                             {n} snapshot(s) of this reader conflict with it",
+                            removed.0
+                        ),
+                    );
+                }
+            }
             self.replay.record(&self.pool, start, end, &d.record)?;
             if crate::txn::clog::is_outcome(&d.record) {
                 known.finished(d.record.xid);

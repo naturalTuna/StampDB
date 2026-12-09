@@ -455,7 +455,9 @@ impl HeapFile {
     /// DEAD line pointers and the page is compacted; slot numbers stay, so
     /// index entries still point at the dead slots until index vacuum.
     /// Returns every DEAD slot on the page (including ones left by an
-    /// earlier, interrupted vacuum). Logged as one PRUNE record.
+    /// earlier, interrupted vacuum). Logged as one PRUNE record, which
+    /// also names the newest transaction whose commit made one of them
+    /// dead ([`prune_conflict_xid`]).
     pub fn prune_page(
         &self,
         blk: BlockNumber,
@@ -469,6 +471,7 @@ impl HeapFile {
             return Ok(out);
         }
         let mut newly_dead = Vec::new();
+        let mut newest_removed = Xid::INVALID;
         {
             let p = SlottedPage::open(&page[..])?;
             for s in 0..p.slot_count() {
@@ -476,8 +479,14 @@ impl HeapFile {
                 let Some(t) = p.get_item(slot) else {
                     continue;
                 };
-                match satisfies_vacuum(&TupleHeader::decode(t)?, horizon, tm)? {
-                    VacuumState::Dead => newly_dead.push(slot),
+                let h = TupleHeader::decode(t)?;
+                match satisfies_vacuum(&h, horizon, tm)? {
+                    VacuumState::Dead => {
+                        if let Some(x) = removal_xid(&h, tm)? {
+                            newest_removed = newest_removed.max(x);
+                        }
+                        newly_dead.push(slot)
+                    }
                     VacuumState::Live | VacuumState::DeleteInProgress => out.live += 1,
                     VacuumState::RecentlyDead => out.recently_dead += 1,
                     VacuumState::InsertInProgress => {}
@@ -493,7 +502,9 @@ impl HeapFile {
             page.mark_dirty();
             let mut b = BlockRef::new(self.rel, blk);
             b.data = newly_dead.iter().flat_map(|s| s.0.to_le_bytes()).collect();
-            self.log1(Record::new(RmgrId::Heap, info::PRUNE), b, &mut page);
+            let mut rec = Record::new(RmgrId::Heap, info::PRUNE);
+            rec.main = newest_removed.0.to_le_bytes().to_vec();
+            self.log1(rec, b, &mut page);
         }
         let p = SlottedPage::open(&page[..])?;
         out.dead = (0..p.slot_count())
@@ -766,6 +777,35 @@ pub fn satisfies_vacuum(
         XidStatus::Committed if h.xmax < horizon => VacuumState::Dead,
         XidStatus::Committed => VacuumState::RecentlyDead,
     })
+}
+
+/// For a tuple version that is [`VacuumState::Dead`]: the transaction
+/// whose commit made it so, if some snapshot could ever see the version
+/// (its inserter committed, and is not its deleter). PostgreSQL's
+/// `HeapTupleHeaderAdvanceConflictHorizon`.
+fn removal_xid(h: &TupleHeader, tm: &dyn TransactionManager) -> Result<Option<Xid>> {
+    let mask = h.infomask;
+    if mask & infomask::XMIN_INVALID != 0 {
+        return Ok(None);
+    }
+    if mask & infomask::XMIN_COMMITTED == 0 && tm.status(h.xmin)? != XidStatus::Committed {
+        return Ok(None);
+    }
+    Ok((h.xmax.is_valid() && h.xmax != h.xmin).then_some(h.xmax))
+}
+
+/// The newest transaction whose deletions a PRUNE record removes: a
+/// snapshot that does not see it as finished may still need the removed
+/// versions (PostgreSQL's snapshotConflictHorizon). `None` for other
+/// records, and for a PRUNE record that removes only versions nobody
+/// could see.
+pub fn prune_conflict_xid(rec: &Record) -> Option<Xid> {
+    if rec.rmgr != RmgrId::Heap || rec.info != info::PRUNE {
+        return None;
+    }
+    let b: [u8; 8] = rec.main.get(..8)?.try_into().ok()?;
+    let x = Xid(u64::from_le_bytes(b));
+    x.is_valid().then_some(x)
 }
 
 /// Result of trying to delete or update a tuple (PostgreSQL's TM_Result).
@@ -1969,6 +2009,7 @@ mod tests {
             for &t in tids.iter().step_by(2) {
                 e.heap.delete_mvcc(t, &mut d).unwrap();
             }
+            let deleter = d.xid().unwrap();
             d.commit().unwrap();
             let blk = tids[0].blk;
             let free = |e: &Env| {
@@ -2000,6 +2041,18 @@ mod tests {
 
             e.engine.wal().flush_all();
             let mem = e.mem.clone();
+            // The one PRUNE record names the deleter: a reader's snapshot
+            // that does not see it as finished needs the removed rows.
+            let prunes: Vec<_> = super::records(&mem)
+                .into_iter()
+                .filter(|(_, r)| r.rmgr == RmgrId::Heap && r.info == info::PRUNE)
+                .collect();
+            assert_eq!(prunes.len(), 1);
+            assert_eq!(prune_conflict_xid(&prunes[0].1), Some(deleter));
+            assert_eq!(
+                prune_conflict_xid(&Record::new(RmgrId::Heap, info::PRUNE)),
+                None
+            );
             drop(e);
             let e = start(&mem);
             let mut r = e.begin(Isolation::ReadCommitted);

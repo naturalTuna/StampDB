@@ -241,7 +241,7 @@ replication_secret_file = 'repl.secret'   # witness의 secret_file과 같은 내
 - 한계: lease는 "검사 → 프로세스 정지 → 쓰기" 사이의 창을 막지 못한다 (tests/fencing.rs가 failpoint로 재현). 2단계에서는 노드마다 저장소가 따로라 피해가 없지만, 공유 스토리지에서는 스토리지 레벨 fencing이 필요하다. 아카이브와 베이스 백업 디렉토리 쓰기는 검사하지 않는다.
 - failpoint(debug 빌드만): `TIDEMARK_FAILPOINTS='이름=동작;...'`, 동작은 `abort`, `sleep:<ms>`, `wait:<파일>`(그 파일이 있는 동안 멈춤). 지점: `fence-checked`(fence 검사 직후, 쓰기 직전), `lease-lost`(lease를 잃은 뒤 abort 직전).
 
-## reader 노드 (공유 스토리지, 3단계 19~20번)
+## reader 노드 (공유 스토리지, 3단계 19~21번)
 
 reader는 writer가 돌고 있는 **같은 데이터 디렉터리**에서 뜨는 별도 프로세스다. 그 디렉터리에 아무것도 쓰지 않고 writer의 WAL을 따라간다. 디렉터리의 `tidemark.conf`는 writer의 것이므로 reader 설정은 따로 둔다.
 
@@ -260,14 +260,17 @@ cluster_name = 'reader1'
 ```
 
 - 로그: `reader indexed the WAL from X to Y`, `reader attached to the writer`. writer 쪽은 `reader "reader1" ... attached`, `pg_stat_replication`에 한 행(state streaming, sync_state async, replay_lsn이 reader의 재생 위치).
-- 아직 질의는 받지 않는다: 접속하면 57P03으로 거절한다 (스냅샷은 21번).
+- 읽기 전용 접속(21번): reader 설정의 `port`로 psql을 붙인다. writer에 붙어 안전 지점까지 재생하고 스냅샷이 생기면(`reader has snapshots as of X`, 부착 후 곧) 접속을 받고, 그 전에는 57P03으로 거절한다. SELECT만 되고 INSERT/UPDATE/DELETE, DDL, VACUUM 등은 25006이다. writer의 커밋은 reader가 재생한 만큼 보인다(`SELECT pg_current_wal_lsn()`이 reader에서는 재생 위치).
+- xmin 피드백: reader의 열린 스냅샷은 writer의 vacuum을 붙잡는다(PG hot_standby_feedback과 같음). reader에서 `BEGIN ISOLATION LEVEL REPEATABLE READ`를 오래 열어 두면 writer의 죽은 행이 그동안 남는다.
+- 충돌: reader의 문장이 `ERROR 40001 canceling statement due to conflict with recovery`로 실패하면 다시 실행하면 된다(블록 안이었다면 ROLLBACK 후). writer가 DROP한 테이블을 그 전에 잡은 스냅샷으로 읽었거나, writer가 reader의 xmin을 알기 전에(부착 직후, 끊겨 있던 동안) vacuum이 지운 행이 필요한 스냅샷이다. 후자는 reader 로그에 `replay at X removes rows deleted up to transaction N: ... conflict with it`가 남는다. 재생은 질의를 기다리지 않는다.
+- 문장이 57P03으로 실패하면 reader가 그 순간 페이지를 보증하지 못한 것이다(끊김, 제외, 재부착 중): 잠시 뒤 다시 시도한다.
 - reader는 동기 복제 대상이 아니고 자동 승격 대상도 아니다. max_wal_senders 한 자리를 쓴다.
 - writer는 붙어 있는 reader가 필요하다고 보고한 지점부터 WAL 세그먼트를 지우지 않는다. writer가 재시작해도 reader는 그대로 두면 다시 붙는다.
 - flush 제약(20번): reader가 붙어 있는 동안 writer는 모든 reader가 재생한 위치보다 새로운 페이지를 디스크에 쓰지 않는다. 꼭 써야 하는 쓰기(버퍼 교체, 체크포인트)는 reader를 기다린다.
 - 지연 한도(writer 설정): `reader_flush_timeout = 5s`(쓰기가 이만큼 기다리면 아직 뒤처진 reader를 제외), `reader_max_lag = 0`(reader가 이만큼의 WAL보다 뒤처지면 제외; 0은 한도 없음, 단위 없으면 MB). 제외하면 writer 로그에 `reader "reader1" ... excluding it`이 남고 pg_stat_replication에서 사라진다.
 - 제외되거나 연결이 끊긴 reader는 프로세스를 유지한 채 알고 있는 WAL을 따라잡은 뒤 다시 붙는다(`wal_retrieve_retry_interval`마다 시도). 붙을 때 writer의 flush 위치까지 재생하면 `reader is consistent with the writer's disk at X`를 남긴다 — 그때부터 디스크의 페이지가 재생 위치보다 새롭지 않다(21번에서 질의를 받을 조건).
 - 필요한 WAL 세그먼트가 이미 지워졌으면 reader는 `FATAL the writer no longer has the WAL this reader needs`를 남기고 종료한다. 다시 띄우면 writer의 현재 체크포인트부터 시작한다.
-- 한계: reader는 시작한 timeline에 머문다(22번). 얼었다 깨어난 reader는 끊긴 것을 알아채기 전까지 재생 위치보다 새로운 페이지를 읽을 수 있다(21번에서 페이지 LSN 검사).
+- 한계: reader는 시작한 timeline에 머문다(22번). 얼었다 깨어난 reader는 끊긴 것을 알아채기 전까지 재생 위치보다 새로운 페이지를 읽을 수 있고, 그런 페이지를 읽은 문장은 57P03으로 실패한다.
 
 ## Claude Code로 이어서 작업하기
 

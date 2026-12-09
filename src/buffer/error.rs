@@ -26,6 +26,11 @@ pub enum BufferError {
     #[error("page of relation {rel} block {blk} could not be replayed: {reason}")]
     Replay { rel: u32, blk: u32, reason: String },
 
+    /// A reader node found the relation's file gone: the writer dropped
+    /// the relation after the point the reader's statement looks at.
+    #[error("relation {rel} was dropped")]
+    Dropped { rel: u32 },
+
     /// The pool must have at least one frame.
     #[error("buffer pool size must be at least 1")]
     InvalidPoolSize,

@@ -100,15 +100,49 @@ hot_standby_feedback) and PolarDB (the same mechanism on shared storage).
     before the safe point; logging right after the first `Keepalive`
     could let the reader, which reads ahead in the shared WAL, meet the
     record before it knows its safe point and pass it over.
-- Conflicts (unit 5): a relation dropped on the writer while a reader
-  statement has its pages pinned, and tuples removed by vacuum that a
-  reader snapshot still needs (possible only in the window before the
-  writer has the reader's xmin). Proposal: prune records carry the
-  newest removed xid (PostgreSQL's snapshotConflictHorizon); replay does
-  not wait, it marks the reader snapshots that would still see it, and
-  those statements fail with 40001 "canceling statement due to conflict
-  with recovery" at their next visibility check. To be confirmed when
-  unit 5 starts (it changes the prune record's format).
+- Conflicts (unit 5, done): what replay takes from under a reader's
+  statement. Replay never waits for a statement (PostgreSQL waits up to
+  max_standby_streaming_delay and then cancels); the statement fails
+  with 40001 "canceling statement due to conflict with recovery" and can
+  be tried again. An open block is failed by it.
+  - Rows removed by vacuum that a reader snapshot still needs. The
+    writer's vacuum respects the reported xmin, so this only happens to
+    a snapshot the writer has not heard of: taken before the first
+    report arrived, or kept over a time the reader was not connected.
+    The heap PRUNE record carries, as main data, the newest xid whose
+    committed delete made one of the removed versions dead (u64, 0 if
+    nobody could ever see them: aborted inserts, inserted and deleted by
+    one transaction); PostgreSQL's snapshotConflictHorizon. Record
+    format change: PRUNE had no main data before; redo ignores it.
+    Before the record is applied, the follow thread marks every open
+    snapshot whose xmin is at or below that xid (PostgreSQL's rule). A
+    statement's result is held back until it ends, so the mark is
+    checked once, after the statement: marked means 40001, whatever the
+    statement returned or failed with. A new snapshot (the next
+    statement under READ COMMITTED, a new transaction) starts clean.
+    Rejected: checking at each visibility test (cancels sooner, needs
+    the snapshot to carry a shared flag through the access methods).
+  - A relation dropped on the writer. The reader's index forgets the
+    relation's records at the COMMIT that deletes it, and remembers the
+    file id as dropped (for good; ids are not reused). Its buffers are
+    discarded except pinned ones, which stay as they are and go like any
+    unused page later. From then on a page of the relation that is not
+    in the pool, and its length, are refused (`BufferError::Dropped` →
+    40001): the file may still be readable (the reader has it open, the
+    writer only unlinks it), but without the forgotten records its pages
+    are stale (found by the process test: a snapshot older than the drop
+    counted 0 rows from never-flushed pages). A missing file is the same
+    error: the writer unlinks right after the commit, possibly before
+    the reader has replayed it. The reader closes its handle of the file
+    when it replays the drop (`StorageBackend::forget`), so the space is
+    released.
+    Rejected: replaying relation locks as PostgreSQL does (AccessExclusive
+    in the WAL, a lock table on the reader, a wait and cancel policy);
+    the writer deferring the unlink until every reader has replayed the
+    commit (would let old snapshots finish, needs a pending-delete queue
+    tied to the readers' positions).
+  - Not needed: B+Tree page reuse conflicts (deleted pages are not
+    reused, r8).
 
 ### Flush constraint and reader lag limit (step 20) — proposals for DESIGN
 

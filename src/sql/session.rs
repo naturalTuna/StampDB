@@ -799,6 +799,7 @@ impl Session {
             }
             (State::Block(mut t), kind) => {
                 let r = self.run_in(&mut t, &kind);
+                let r = self.checked_for_conflict(&t, r);
                 t.next_command();
                 match &r {
                     Ok(_) => self.state = State::Block(t),
@@ -811,7 +812,8 @@ impl Session {
             }
             (State::Idle, kind) => {
                 let mut t = self.begin(None);
-                match self.run_in(&mut t, &kind) {
+                let r = self.run_in(&mut t, &kind);
+                match self.checked_for_conflict(&t, r) {
                     Ok(r) => {
                         t.commit()?;
                         Ok(r)
@@ -822,6 +824,21 @@ impl Session {
                     }
                 }
             }
+        }
+    }
+
+    /// On a reader node: the outcome of a statement run in `t`, unless
+    /// replay removed rows that the snapshot of `t` may need since it
+    /// was taken. Then whatever the statement found or failed with
+    /// cannot be trusted and it fails with 40001 (PostgreSQL cancels
+    /// such a statement while it runs; here its result is held back,
+    /// nothing has been sent yet).
+    fn checked_for_conflict(&self, t: &Transaction, r: Result<QueryResult>) -> Result<QueryResult> {
+        match &self.db.reader {
+            Some(reader) if reader.txn().known().has_conflict(t.id()) => {
+                Err(SqlError::recovery_conflict())
+            }
+            _ => r,
         }
     }
 

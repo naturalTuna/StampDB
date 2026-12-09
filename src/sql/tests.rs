@@ -1808,3 +1808,118 @@ fn a_reader_that_cannot_vouch_for_its_pages_fails_the_query() {
     );
     assert_eq!(r.future_reads(), 1);
 }
+
+#[test]
+fn a_reader_snapshot_whose_rows_vacuum_removed_fails_with_a_conflict() {
+    let (w, r, rdb) = writer_and_reader();
+    let mut ws = w.session();
+    ok(&mut ws, "CREATE TABLE t (id int PRIMARY KEY, v text)");
+    ok(&mut ws, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    reader_attached(&w, &r);
+
+    // Two blocks that have looked at the table: one keeps its snapshot,
+    // the other takes a new one per statement.
+    let mut kept = rdb.session();
+    ok(&mut kept, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert_eq!(q(&mut kept, "SELECT count(*) FROM t"), rows(&[&["3"]]));
+    let mut fresh = rdb.session();
+    ok(&mut fresh, "BEGIN");
+    assert_eq!(q(&mut fresh, "SELECT count(*) FROM t"), rows(&[&["3"]]));
+
+    // No link here: the writer has not heard of the reader's xmin, as
+    // in the moment before the first report arrives. Its vacuum removes
+    // a row the kept snapshot still sees.
+    ok(&mut ws, "DELETE FROM t WHERE id = 1");
+    ok(&mut ws, "VACUUM t");
+    reader_caught_up(&w, &r);
+
+    let e = fails(&mut kept, "SELECT count(*) FROM t");
+    assert_eq!(e.code, code::SERIALIZATION_FAILURE);
+    assert_eq!(
+        e.to_string(),
+        "canceling statement due to conflict with recovery"
+    );
+    // The block is over; a new one sees the table as it is now.
+    assert_eq!(kept.status(), 'E');
+    assert_eq!(
+        fails(&mut kept, "SELECT 1").code,
+        code::IN_FAILED_SQL_TRANSACTION
+    );
+    assert_eq!(ok(&mut kept, "ROLLBACK"), "ROLLBACK");
+    assert_eq!(
+        q(&mut kept, "SELECT id FROM t ORDER BY id"),
+        rows(&[&["2"], &["3"]])
+    );
+    // A new snapshot does not need what was removed.
+    assert_eq!(q(&mut fresh, "SELECT count(*) FROM t"), rows(&[&["2"]]));
+    assert_eq!(q(&mut fresh, "SELECT v FROM t WHERE id = 1"), rows(&[]));
+    ok(&mut fresh, "COMMIT");
+
+    // A snapshot taken after the delete was replayed is not touched by
+    // the vacuum that follows.
+    ok(&mut ws, "DELETE FROM t WHERE id = 2");
+    reader_caught_up(&w, &r);
+    ok(&mut kept, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert_eq!(q(&mut kept, "SELECT count(*) FROM t"), rows(&[&["1"]]));
+    ok(&mut ws, "VACUUM t");
+    reader_caught_up(&w, &r);
+    assert_eq!(q(&mut kept, "SELECT id FROM t"), rows(&[&["3"]]));
+    ok(&mut kept, "COMMIT");
+    assert_eq!(r.future_reads(), 0);
+}
+
+#[test]
+fn a_reader_statement_on_a_dropped_table_fails_with_a_conflict() {
+    let (w, r, rdb) = writer_and_reader();
+    let mut ws = w.session();
+    ok(&mut ws, "CREATE TABLE t (id int PRIMARY KEY, v text)");
+    for i in 0..200 {
+        let v = "x".repeat(200);
+        ok(&mut ws, &format!("INSERT INTO t VALUES ({i}, '{v}')"));
+    }
+    ok(&mut ws, "CREATE TABLE keep (id int)");
+    ok(&mut ws, "INSERT INTO keep VALUES (1)");
+    reader_attached(&w, &r);
+    let file = q(
+        &mut ws,
+        "SELECT relfilenode FROM sys_class WHERE relname = 't'",
+    )[0][0]
+        .parse()
+        .unwrap();
+    let page = |blk| crate::buffer::BufferTag {
+        rel: crate::storage::backend::RelFileId(file),
+        blk: crate::storage::page::BlockNumber(blk),
+    };
+
+    // A block whose snapshot has the table, and a page of it that a
+    // statement is looking at when the drop is replayed.
+    let mut rs = rdb.session();
+    ok(&mut rs, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert_eq!(q(&mut rs, "SELECT count(*) FROM keep"), rows(&[&["1"]]));
+    let pin = r.pool().fetch(page(0)).unwrap();
+    ok(&mut ws, "DROP TABLE t");
+    reader_caught_up(&w, &r);
+    // Replay went on past the pinned page, which stays as it was.
+    assert_eq!(r.error(), None);
+    assert_eq!(r.pool().pin_count(page(0)), Some(1));
+    drop(pin);
+    assert!(matches!(
+        r.pool().fetch(page(1)),
+        Err(crate::buffer::BufferError::Dropped { .. })
+    ));
+
+    // The snapshot still has the table, its file is gone.
+    let e = fails(&mut rs, "SELECT count(*) FROM t");
+    assert_eq!(e.code, code::SERIALIZATION_FAILURE);
+    assert_eq!(
+        e.to_string(),
+        "canceling statement due to conflict with recovery"
+    );
+    assert_eq!(rs.status(), 'E');
+    assert_eq!(ok(&mut rs, "ROLLBACK"), "ROLLBACK");
+    assert_eq!(
+        fails(&mut rs, "SELECT count(*) FROM t").code,
+        code::UNDEFINED_TABLE
+    );
+    assert_eq!(q(&mut rs, "SELECT count(*) FROM keep"), rows(&[&["1"]]));
+}

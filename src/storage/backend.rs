@@ -110,6 +110,11 @@ pub trait StorageBackend: Send + Sync + fmt::Debug {
 
     /// Every file present, in key order (for backups and cleanup).
     fn list(&self) -> Result<Vec<FileKey>>;
+
+    /// Lets go of whatever this process keeps open for `file`, which
+    /// another process has removed (a reader node, of a relation the
+    /// writer dropped): the file's space is not held any longer.
+    fn forget(&self, _file: FileKey) {}
 }
 
 impl FileKey {

@@ -53,6 +53,13 @@ impl DiskManager {
         self.backend.remove(FileKey::Relation(rel), fence)
     }
 
+    /// Forgets a relation whose file another process removed (see
+    /// [`StorageBackend::forget`]).
+    pub fn forget_relation(&self, rel: RelFileId) {
+        self.forget(rel);
+        self.backend.forget(FileKey::Relation(rel));
+    }
+
     /// Number of blocks in the relation.
     pub fn nblocks(&self, rel: RelFileId) -> Result<u32> {
         let file = FileKey::Relation(rel);

@@ -321,6 +321,22 @@ impl BufferPool {
     /// The caller must ensure nobody else uses the relation. A pinned buffer
     /// is an error; buffers dropped before it stay dropped.
     pub fn drop_relation_buffers(&self, rel: RelFileId) -> Result<()> {
+        self.drop_buffers(rel, false).map(|_| ())
+    }
+
+    /// Discards the buffers of `rel` that nobody has pinned and returns
+    /// how many pinned ones were left. For a reader node replaying a
+    /// relation's deletion while its statements still look at the pages:
+    /// those keep what they hold, a page left behind is as the relation
+    /// was when it was dropped, and it goes like any unused page later
+    /// (relation file ids are not reused).
+    pub fn discard_relation_buffers(&self, rel: RelFileId) -> usize {
+        // Only a pinned buffer is an error, and those are skipped.
+        self.drop_buffers(rel, true).unwrap_or(0)
+    }
+
+    fn drop_buffers(&self, rel: RelFileId, skip_pinned: bool) -> Result<usize> {
+        let mut left = 0;
         for i in 0..self.frames.len() {
             let fid = FrameId(i);
             let tag = match self.frame(fid).hdr.lock().tag {
@@ -333,6 +349,10 @@ impl BufferPool {
                 continue; // evicted meanwhile
             }
             if h.pin_count > 0 {
+                if skip_pinned {
+                    left += 1;
+                    continue;
+                }
                 return Err(BufferError::Pinned {
                     rel: tag.rel.0,
                     blk: tag.blk.0,
@@ -344,7 +364,7 @@ impl BufferPool {
             drop(part);
             self.free_list.lock().push(fid);
         }
-        Ok(())
+        Ok(left)
     }
 
     fn pin_or_load(&self, tag: BufferTag, fill: Fill) -> Result<PinGuard<'_>> {
@@ -385,8 +405,21 @@ impl BufferPool {
     }
 
     /// Number of blocks in `rel` on disk (extended blocks included).
+    ///
+    /// In a read-only pool a relation that the source has seen dropped,
+    /// or whose file is missing, is [`BufferError::Dropped`]: the reader
+    /// knows the relation from WAL it has replayed, so the writer
+    /// deleted the file after that.
     pub fn nblocks(&self, rel: RelFileId) -> Result<u32> {
-        Ok(self.disk.nblocks(rel)?)
+        let n = self.disk.nblocks(rel);
+        let Some(source) = &self.source else {
+            return Ok(n?);
+        };
+        match n {
+            Ok(n) if !source.dropped(rel) => Ok(n),
+            Err(e) if !crate::wal::is_not_found(&e) => Err(e.into()),
+            _ => Err(BufferError::Dropped { rel: rel.0 }),
+        }
     }
 
     /// Pin count of a resident page (diagnostics and tests).
@@ -1161,6 +1194,22 @@ mod tests {
         let _b = pool.extend(REL2).unwrap();
         assert_eq!(mem.writes(), writes + 2, "only the two extend writes");
         assert_ne!(item(&on_disk(&mem, 0))[0], 0xDD, "dirty data discarded");
+    }
+
+    #[test]
+    fn discard_relation_buffers_leaves_pinned() {
+        let (_mem, pool) = setup(4, 3);
+        let pin = pool.fetch(tag(0)).unwrap();
+        drop(pool.fetch(tag(1)).unwrap());
+        drop(pool.fetch(tag(2)).unwrap());
+        assert_eq!(pool.discard_relation_buffers(REL), 1);
+        // The pinned page is still there and readable, the others went.
+        assert_eq!(pool.pin_count(tag(0)), Some(1));
+        assert_eq!(pool.pin_count(tag(1)), None);
+        assert_eq!(pool.pin_count(tag(2)), None);
+        drop(pin);
+        assert_eq!(pool.discard_relation_buffers(REL), 0);
+        assert_eq!(pool.pin_count(tag(0)), None);
     }
 
     #[test]

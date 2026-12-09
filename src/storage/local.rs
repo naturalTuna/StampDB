@@ -156,6 +156,10 @@ impl StorageBackend for LocalDirBackend {
         fsync_dir(self.parent_dir(file))
     }
 
+    fn forget(&self, file: FileKey) {
+        self.files.lock().remove(&file);
+    }
+
     fn truncate(&self, file: FileKey, len: u64, _fence: FenceToken) -> Result<()> {
         if !len.is_multiple_of(IO_ALIGN as u64) {
             return Err(StorageError::Misaligned {

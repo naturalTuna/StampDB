@@ -1291,6 +1291,99 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     assert!(!log.contains("FATAL"), "{log}");
 }
 
+/// Snapshots of a reader against the writer's vacuum and DROP, two
+/// processes: the xmin the reader reports keeps the rows an open
+/// snapshot sees, and a statement on a table dropped under its snapshot
+/// fails with a recovery conflict while the reader replays on.
+#[test]
+fn a_reader_snapshot_holds_vacuum_back_and_conflicts_with_a_drop() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = t.path().join("shared");
+    let secret = t.path().join("repl.secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+
+    let (wport, rport, qport) = (free_port(), free_port(), free_port());
+    let writer_opts = vec![
+        "max_wal_senders=2".to_owned(),
+        format!("replication_port={rport}"),
+        format!("replication_secret_file={}", p(&secret)),
+    ];
+    let conf = t.path().join("reader.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "port = {qport}\n\
+             listen_addresses = '127.0.0.1'\n\
+             primary_address = '127.0.0.1:{rport}'\n\
+             replication_secret_file = '{}'\n\
+             cluster_name = 'r1'\n\
+             wal_retrieve_retry_interval = 100ms\n",
+            p(&secret)
+        ),
+    )
+    .unwrap();
+
+    let writer = Server::spawn(&data, wport, &writer_opts);
+    let mut c = writer.client();
+    c.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    insert(&mut c, 0..300);
+    let mut reader = Server::spawn_reader(&data, &conf, qport);
+    reader.wait_log("reader has snapshots");
+    wait_reader_caught_up(&mut c);
+
+    // An open snapshot on the reader; its xmin reaches the writer with
+    // the next report (every 10 ms).
+    let mut rc = Client::connect(qport);
+    rc.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "300");
+    std::thread::sleep(Duration::from_millis(500));
+
+    // The writer deletes and vacuums: the rows stay for the reader's
+    // snapshot, also when found through the index.
+    c.query("DELETE FROM t WHERE id < 100");
+    c.query("VACUUM t");
+    wait_reader_caught_up(&mut c);
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "300");
+    assert_eq!(rc.one("SELECT v FROM t WHERE id = 42"), "row 42");
+    rc.query("COMMIT");
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "200");
+    // Released: the next vacuum removes them.
+    std::thread::sleep(Duration::from_millis(500));
+    c.query("VACUUM t");
+    assert_eq!(
+        c.one("SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname = 't'"),
+        "0"
+    );
+    wait_reader_caught_up(&mut c);
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "200");
+
+    // The table is dropped under a snapshot that has it: the statement
+    // that reads it fails and can be tried again; replay did not stop.
+    rc.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "200");
+    c.query("DROP TABLE t");
+    c.query("CREATE TABLE u (id int)");
+    c.query("INSERT INTO u VALUES (1)");
+    wait_reader_caught_up(&mut c);
+    rc.send(F::Query(Query::new("SELECT count(*) FROM t".into())));
+    let (code, msg) = rc.until_ready().unwrap_err();
+    assert_eq!(code, "40001");
+    assert!(
+        msg.starts_with("canceling statement due to conflict with recovery"),
+        "{msg}"
+    );
+    rc.query("ROLLBACK");
+    rc.send(F::Query(Query::new("SELECT count(*) FROM t".into())));
+    assert_eq!(rc.until_ready().unwrap_err().0, "42P01");
+    assert_eq!(rc.one("SELECT count(*) FROM u"), "1");
+
+    drop(rc);
+    let log = reader.stop();
+    assert!(!log.contains("FATAL"), "{log}");
+}
+
 /// The lag limit (DESIGN: flush constraint), two processes: a reader
 /// frozen with SIGSTOP holds the writer's page writes back only for
 /// reader_flush_timeout; the writer then excludes it and goes on. Woken

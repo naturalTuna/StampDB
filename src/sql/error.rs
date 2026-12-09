@@ -5,6 +5,7 @@ use crate::access::btree::BTreeError;
 use crate::access::btree::key::KeyError;
 use crate::access::heap::HeapError;
 use crate::access::tuple::TupleError;
+use crate::buffer::BufferError;
 use crate::catalog::CatalogError;
 use crate::lock::LockError;
 use crate::txn::TransactionError;
@@ -133,9 +134,23 @@ impl From<TransactionError> for SqlError {
     }
 }
 
+impl SqlError {
+    /// A statement on a reader node that replay took the ground from
+    /// under: rows its snapshot needs were removed, or a relation it
+    /// reads was dropped (PostgreSQL's hot standby error, 40001; the
+    /// statement can be tried again).
+    pub fn recovery_conflict() -> Self {
+        Self::new(
+            code::SERIALIZATION_FAILURE,
+            "canceling statement due to conflict with recovery",
+        )
+    }
+}
+
 impl From<HeapError> for SqlError {
     fn from(e: HeapError) -> Self {
         match e {
+            HeapError::Buffer(BufferError::Dropped { .. }) => Self::recovery_conflict(),
             HeapError::Transaction(t) => t.into(),
             HeapError::Tuple(t) => t.into(),
             other => Self::internal(other),
@@ -179,6 +194,7 @@ impl From<BTreeError> for SqlError {
     fn from(e: BTreeError) -> Self {
         match e {
             BTreeError::Key(k) => k.into(),
+            BTreeError::Buffer(BufferError::Dropped { .. }) => Self::recovery_conflict(),
             BTreeError::KeyTooLarge { .. } => Self::new(code::FEATURE_NOT_SUPPORTED, e.to_string()),
             BTreeError::External(inner) => match inner.downcast::<HeapError>() {
                 Ok(h) => (*h).into(),

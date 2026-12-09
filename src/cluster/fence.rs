@@ -212,6 +212,10 @@ impl StorageBackend for FencedBackend {
     fn list(&self) -> Result<Vec<FileKey>> {
         self.inner.list()
     }
+
+    fn forget(&self, file: FileKey) {
+        self.inner.forget(file)
+    }
 }
 
 #[cfg(test)]

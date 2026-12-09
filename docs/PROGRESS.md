@@ -1,26 +1,26 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 21번 진행 중, 단위 4/5)
+마지막 갱신: 2026-12-09 (3단계 21번 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
-| 전체 로드맵 22개 항목 중 완료 | 20개 (약 91%) |
-| 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 2개 (50%) |
+| 전체 로드맵 22개 항목 중 완료 | 21개 (약 95%) |
+| 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 3개 (75%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
-| 작업량 가중 추정 (전체) | 약 85% |
+| 작업량 가중 추정 (전체) | 약 92% |
 
-남은 큰 덩어리: 3단계의 21~22번(reader 스냅샷과 질의, reader 승격).
+남은 큰 덩어리: 3단계의 22번(writer 장애 시 reader 승격).
 
 ## 다음에 이어서 할 일 (재개 지점)
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **3단계 21번(running-xacts 기록과 reader 스냅샷, xmin 피드백) 진행 중: 단위 4/5 완료.** 설계와 단위 나눔은 `docs/notes.md` "Reader snapshots and xmin feedback (step 21)". 다음은 단위 5(충돌 처리와 프로세스 통합 테스트, SETUP 문서): 삭제된 relation의 버퍼가 pin되어 있으면 재생이 실패하는 문제, writer가 reader의 xmin을 받기 전에 vacuum이 지운 튜플. prune 레코드에 "지운 것 중 가장 새로운 xid"를 싣는 제안(레코드 형식 변경)은 시작할 때 확인한다.
-2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 21번으로 갱신 (아직 16번으로 적혀 있다).
-3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에, 20번의 것이 "Flush constraint and reader lag limit (step 20)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번), r28(20번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
+1. **다음은 3단계 22번(writer 장애 시 reader 승격, fencing 적용).** 새 단계이므로 `DESIGN.md`의 22번 tasks와 관련 decisions(fencing, writer/reader 조율; "WAL에 epoch를 남기는 것은 22번에서")를 읽고 설계와 단위 나눔을 먼저 제시한다. 21번은 끝났다(아래 "완료: 3단계 21번").
+2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 22번으로 갱신 (아직 16번으로 적혀 있다).
+3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에, 20번의 것이 "Flush constraint and reader lag limit (step 20)"에, 21번의 것이 "Reader snapshots and xmin feedback (step 21)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번), r28(20번), r29(21번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. 확인할 것: 2026-12-07에 `cargo test` 전체 실행 중 단위 테스트 1개가 한 번 실패했으나 이름을 남기지 못했고, 이후 단위 12회·전체 2회는 통과했다. `cluster::node`의 keeper 테스트 lease를 300ms에서 1s로 늘렸지만 원인이었는지는 모른다. 다시 실패하면 출력을 파일로 남겨 테스트를 특정한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
@@ -143,7 +143,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 남은 단위: 없음.
 
-## 진행 중: 3단계 21번 (running-xacts 기록과 reader 스냅샷, xmin 피드백)
+## 완료: 3단계 21번 (running-xacts 기록과 reader 스냅샷, xmin 피드백)
 
 설계는 `docs/notes.md` "Reader snapshots and xmin feedback (step 21)" (추천대로 정함, DESIGN 반영 대기).
 
@@ -155,11 +155,13 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 - (이 문서와 같은 커밋) replication: xmin 피드백과 부착 시 기록. `Msg::Feedback`에 `xmin`(대기 사본은 `Xid::INVALID`). reader link는 열린 스냅샷의 최소 xmin(없으면 지금 잡을 스냅샷의 xmin)을 재생 위치와 함께 보고하고, 값이 바뀌면 다시 보낸다(주기 10ms). writer의 sender는 그 값을 `ProcArray`의 reader별 xmin(`set_remote_xmin`, 연결 id별)에 넣어 `oldest_xmin`(vacuum·autovacuum·카탈로그 vacuum의 horizon)에 반영하고, 연결이 끝나면 지운다(슬롯 없음). 부착 시 기록: reader는 writer의 첫 Keepalive(안전 지점)를 받기 전에는 보고하지 않고, writer는 reader의 첫 보고를 받으면 running-xacts를 기록하고 flush한다 — 기록이 안전 지점 뒤에 오고, reader가 안전 지점을 알고 난 뒤에 읽게 된다. 테스트: ProcArray 1개, link 2개(체크포인트·주기 기록 없이 부착만으로 스냅샷, 재부착 때 새 목록; reader 스냅샷이 writer horizon을 붙잡고 해제·연결 종료 시 풀림), tests/standby.rs의 reader 시나리오는 부착 뒤 5초 안에 스냅샷이 생기는 것을 확인(이전의 "스냅샷 전 거절" 확인은 뺐다).
 
-남은 단위: 5(충돌 처리, 통합 테스트, SETUP 문서).
+- (이 문서와 같은 커밋) reader/access/buffer/sql: 재생과 질의의 충돌. 재생은 질의를 기다리지 않고, 질의가 40001 "canceling statement due to conflict with recovery"로 실패한다(열린 블록은 실패 상태). (1) vacuum 충돌: heap PRUNE 레코드의 main data에 "지운 버전을 죽게 만든 가장 새로운 xid"(`heap::prune_conflict_xid`; 아무도 볼 수 없던 버전뿐이면 0)를 싣는다(레코드 형식 변경, redo는 무시). reader의 follow 스레드는 레코드를 적용하기 전에 xmin이 그 xid 이하인 열린 스냅샷을 표시하고(`KnownXids::conflict`/`has_conflict`), 세션은 문장이 끝난 뒤 표시를 확인한다(`Session::checked_for_conflict`; 새 스냅샷은 표시가 없다). (2) DROP 충돌: `WalIndex`가 삭제된 relation을 기억하고(`is_dropped`), `PageSource::dropped`/`LazyReplay::load`와 읽기 전용 풀의 `nblocks`가 그 relation과 없는 파일을 `BufferError::Dropped`로 거절한다(→ 40001). 재생은 pin된 버퍼를 건너뛰고 버린다(`BufferPool::discard_relation_buffers`; 이전에는 재생이 FATAL로 멈췄다). reader는 재생한 DROP의 파일 핸들을 닫는다(`StorageBackend::forget`). 테스트: heap 1개 확장(PRUNE 레코드의 xid), known xids 1개, 풀 1개, 인덱스 1개 확장, sql 2개(vacuum이 지운 행이 필요한 스냅샷의 실패와 새 스냅샷, DROP된 테이블과 pin된 페이지), tests/standby.rs 1개(두 프로세스: reader 스냅샷이 writer의 vacuum을 붙잡았다가 풀림, DROP 충돌 뒤에도 재생 계속). 프로세스 테스트가 찾은 문제: DROP 뒤에도 reader가 열어 둔 파일에서 옛 페이지를 읽어 옛 스냅샷이 0행을 돌려주었다(삭제된 relation을 기억해 거절하도록 고침).
+
+남은 단위: 없음. 설계 세부는 `docs/notes.md` "Reader snapshots and xmin feedback (step 21)"에 있고 DESIGN 반영 대기 중이다(r29).
 
 ## 이전 단계에서 넘어온 한계와 미결 사항
 
-- reader(19~21번 단위 3): 읽기 전용 질의만 받는다. 붙어 있지 않거나 안전 지점 전인 reader, 그리고 얼었다 깨어나 끊긴 것을 아직 모르는 reader는 재생 위치보다 새로운 페이지를 디스크에서 읽을 수 있다: 그런 질의는 57P03으로 실패한다(검사는 문장 단위이고 미래 페이지 수는 reader 전체의 것이라, 다른 세션이 읽은 미래 페이지로도 실패한다; primary_address 없는 reader는 접속을 받지 못한다). 붙은 뒤 안전 지점까지 재생하고 writer가 부착 때 기록한 running-xacts를 읽을 때까지 접속을 거절한다. writer의 vacuum은 reader가 보고한 xmin을 지키지만, 보고가 닿기 전(부착 직후, 그리고 reader의 재생이 writer보다 뒤처진 만큼)에 horizon이 이미 지나간 튜플은 지워질 수 있다(단위 5의 충돌 처리). 떠나 있는 reader의 xmin은 잡아 두지 않는다(슬롯 없음). 오래 열린 reader 스냅샷은 writer의 vacuum을 그만큼 막는다(PG hot_standby_feedback과 같음; 한도 없음). writer 종료 중에 붙은 reader 때문에 종료 체크포인트 뒤에 running-xacts 레코드가 쓰일 수 있다(다음 기동이 그 위치부터 다시 쓴다; 확인하지 않음). Describe(extended 프로토콜)는 안전 검사 없이 카탈로그를 읽는다. reader의 pg_stat_activity·pg_locks는 그 reader의 세션만 보이고, 테이블 통계(pg_stat_user_tables)는 writer의 메모리에 있어 reader에서는 writer의 값을 보여 주지 않는다. 제외 통지는 유실될 수 있다(끊김으로 처리). 제외 판단은 재생 위치만 본다(reader의 질의 부하는 모름). 시작한 timeline에 머문다(22번). 삭제된 relation의 버퍼가 pin되어 있으면 재생이 실패한다(질의 충돌, 21번). writer에 붙지 않은(primary_address 없음, 또는 끊긴) reader가 필요한 WAL 세그먼트는 보존되지 않는다: 인덱스가 가리키는 레코드가 지워졌으면 그 페이지 load가 오류이고, 아직 읽지 않은 세그먼트가 지워졌으면 알아채지 못하고 멈춘다(primary_address가 있으면 다시 붙을 때 거절되어 FATAL로 끝나고, 재시작하면 새 redo부터 다시 시작). reader도 max_wal_senders 한 자리를 쓴다. pg_stat_replication에서 대기 사본과 구분되는 컬럼이 없다(application_name으로 구분). `--role`은 writer와 reader만 받는다(대기 사본은 control 파일이 정한다).
+- reader(19~21번): 읽기 전용 질의만 받는다. 붙어 있지 않거나 안전 지점 전인 reader, 그리고 얼었다 깨어나 끊긴 것을 아직 모르는 reader는 재생 위치보다 새로운 페이지를 디스크에서 읽을 수 있다: 그런 질의는 57P03으로 실패한다(검사는 문장 단위이고 미래 페이지 수는 reader 전체의 것이라, 다른 세션이 읽은 미래 페이지로도 실패한다; primary_address 없는 reader는 접속을 받지 못한다). 붙은 뒤 안전 지점까지 재생하고 writer가 부착 때 기록한 running-xacts를 읽을 때까지 접속을 거절한다. writer의 vacuum은 reader가 보고한 xmin을 지키지만, 보고가 닿기 전(부착 직후, 끊겨 있던 동안)에 horizon이 이미 지나간 튜플은 지워질 수 있다: 그 튜플이 필요한 스냅샷의 문장은 40001(recovery conflict)로 실패한다. 충돌 검사는 문장이 끝난 뒤 한 번이라 긴 문장은 끝까지 돈 뒤 실패한다(PG는 도중에 취소). 재생은 질의를 기다리지 않는다(max_standby_streaming_delay 같은 유예 없음). writer가 DROP한 테이블을 옛 스냅샷으로 읽는 문장도 40001이고, writer가 파일을 지운 뒤 reader가 그 커밋을 재생하기 전의 짧은 순간에는 아직 DROP을 모르는 새 스냅샷의 문장도 같은 오류를 받을 수 있다(다시 시도하면 된다). reader는 삭제된 relation의 id를 재시작 전까지 기억한다(DROP 하나에 4바이트). writer의 CREATE INDEX는 이미 죽은 버전을 색인하지 않으므로, 그 버전이 보이는 reader 스냅샷이 새 인덱스로 찾으면 빠질 수 있다(PG의 indcheckxmin에 해당하는 처리 없음; 확인하지 않음). 떠나 있는 reader의 xmin은 잡아 두지 않는다(슬롯 없음). 오래 열린 reader 스냅샷은 writer의 vacuum을 그만큼 막는다(PG hot_standby_feedback과 같음; 한도 없음). writer 종료 중에 붙은 reader 때문에 종료 체크포인트 뒤에 running-xacts 레코드가 쓰일 수 있다(다음 기동이 그 위치부터 다시 쓴다; 확인하지 않음). Describe(extended 프로토콜)는 안전 검사 없이 카탈로그를 읽는다. reader의 pg_stat_activity·pg_locks는 그 reader의 세션만 보이고, 테이블 통계(pg_stat_user_tables)는 writer의 메모리에 있어 reader에서는 writer의 값을 보여 주지 않는다. 제외 통지는 유실될 수 있다(끊김으로 처리). 제외 판단은 재생 위치만 본다(reader의 질의 부하는 모름). 시작한 timeline에 머문다(22번). writer에 붙지 않은(primary_address 없음, 또는 끊긴) reader가 필요한 WAL 세그먼트는 보존되지 않는다: 인덱스가 가리키는 레코드가 지워졌으면 그 페이지 load가 오류이고, 아직 읽지 않은 세그먼트가 지워졌으면 알아채지 못하고 멈춘다(primary_address가 있으면 다시 붙을 때 거절되어 FATAL로 끝나고, 재시작하면 새 redo부터 다시 시작). reader도 max_wal_senders 한 자리를 쓴다. pg_stat_replication에서 대기 사본과 구분되는 컬럼이 없다(application_name으로 구분). `--role`은 writer와 reader만 받는다(대기 사본은 control 파일이 정한다).
 
 - (6단계에서 해소) 미커밋 행 비가시, 커밋 flush 후 hint, 동시 delete/update 보호.
 - B+Tree 엔트리에는 가시성 정보가 없다: 인덱스 스캔은 heap에서 다시 확인해야 한다 (`fetch_visible`). unique 검사는 10단계.

@@ -20,7 +20,7 @@
 //! arrive, so they lose nothing. A page being read from disk while a
 //! trim runs is caught by [`Pending::floor`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
@@ -44,6 +44,10 @@ struct Inner {
     pages: HashMap<BufferTag, PageLog>,
     /// Entries before this LSN have been trimmed.
     floor: Lsn,
+    /// Relations deleted by the records indexed so far. Kept for good:
+    /// a snapshot of any age may still name one (file ids are not used
+    /// again, and a drop costs four bytes here).
+    dropped: HashSet<RelFileId>,
 }
 
 /// What a copy of a page lacks, from [`WalIndex::pending`].
@@ -76,6 +80,7 @@ impl WalIndex {
             inner: RwLock::new(Inner {
                 pages: HashMap::new(),
                 floor: start,
+                dropped: HashSet::new(),
             }),
             indexed: AtomicU64::new(start.0),
         }
@@ -108,10 +113,17 @@ impl WalIndex {
             }
             if !dropped.is_empty() {
                 g.pages.retain(|tag, _| !dropped.contains(&tag.rel));
+                g.dropped.extend(dropped.iter().copied());
             }
         }
         self.indexed.store(end.0, Ordering::SeqCst);
         dropped
+    }
+
+    /// Whether a record indexed so far deleted `rel`. Its pages can no
+    /// longer be built: the index has let go of their records.
+    pub fn is_dropped(&self, rel: RelFileId) -> bool {
+        self.inner.read().dropped.contains(&rel)
     }
 
     /// End of the last record indexed.
@@ -310,8 +322,12 @@ mod tests {
         commit.xid = Xid(9);
         commit.main = 77i64.to_le_bytes().to_vec();
         commit.main.extend(1u32.to_le_bytes());
+        assert!(!ix.is_dropped(RelFileId(1)));
         assert_eq!(ix.add(Lsn(180), Lsn(220), &commit), vec![RelFileId(1)]);
         assert_eq!(ix.tags(), vec![tag(2, 0)]);
+        // Remembered, also past a trim: its pages cannot be built again.
+        ix.trim(Lsn(220));
+        assert!(ix.is_dropped(RelFileId(1)) && !ix.is_dropped(RelFileId(2)));
         assert_eq!(ix.indexed(), Lsn(220));
     }
 

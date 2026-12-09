@@ -55,4 +55,10 @@ pub trait PageSource: Send + Sync + fmt::Debug {
     /// Fills `page` (`PAGE_SIZE` bytes, I/O aligned) with the contents of
     /// `tag`.
     fn load(&self, tag: BufferTag, page: &mut [u8]) -> super::Result<()>;
+
+    /// Whether `rel` has been dropped as of the source's position: its
+    /// file, if still there, no longer tells how long the relation was.
+    fn dropped(&self, _rel: crate::storage::backend::RelFileId) -> bool {
+        false
+    }
 }
