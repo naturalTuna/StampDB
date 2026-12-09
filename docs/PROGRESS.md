@@ -1,13 +1,13 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (25번 진행 중: 1/5 단위)
+마지막 갱신: 2026-12-09 (25번 진행 중: 2/5 단위)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
-| 로드맵 이후 항목(23~29번) 7개 중 완료 | 2개 (23번 NUMERIC, 24번 묵시적 트랜잭션); 25번 1/5 단위 |
+| 로드맵 이후 항목(23~29번) 7개 중 완료 | 2개 (23번 NUMERIC, 24번 묵시적 트랜잭션); 25번 2/5 단위 |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -34,9 +34,10 @@
 완료한 단위:
 - auth: 새 모듈 `auth` — `base64`(RFC 4648, 정규형만 받음), `scram`(PBKDF2-HMAC-SHA256, PG 형식 verifier `SCRAM-SHA-256$iter:salt$StoredKey:ServerKey`의 생성·파싱, 서버 쪽 교환 `ServerExchange`(gs2 `n`/`y`만, `p`는 거절, authzid 거절, mock 교환), 테스트·도구용 `Client`), `random_bytes`(/dev/urandom). 테스트: RFC 7677 벡터(서버·클라이언트), PG 18이 만든 verifier와 같은 값, 틀린 비밀번호·mock·변조된 메시지.
 
+- catalog: 시스템 테이블 `sys_user`(rel 1260: oid, usename, usesuper, usecanlogin, passwd; usename unique 인덱스 2676), initdb가 부트스트랩 superuser(oid 10)를 만듦(`catalog::initdb_with` + `BootstrapUser`; `catalog::initdb`는 비밀번호 없는 `tidemark`), `lookup_user`/`users`/`create_user`/`alter_user`(행 삭제 후 다시 삽입)/`drop_user`(부트스트랩 사용자는 55006 거절), 새 오류 DuplicateUser(42710)·UndefinedUser(42704)·ConcurrentUpdate("tuple concurrently updated", 카탈로그 행 동시 변경 전체에 적용). `tidemark initdb -U <user> --pwfile <file>`(기본 사용자는 $USER, 비밀번호 파일의 첫 줄을 SCRAM verifier로 저장). 테스트: 부트스트랩 사용자, 트랜잭션 안의 생성·변경·삭제와 재시작, 동시 생성 대기, 동시 변경 실패.
+
 남은 단위:
-2. catalog: sys_user(rel 1260, usename unique 인덱스 2676), initdb의 부트스트랩 superuser(oid 10, `--username`, `--pwfile`), 조회·생성·변경·삭제 API.
-3. sql: CREATE/ALTER/DROP ROLE|USER, superuser 검사(42501), 자기 비밀번호 변경, 베이스 백업·pg_switch_wal의 superuser 요구.
+3. sql: CREATE/ALTER/DROP ROLE|USER, superuser 검사(42501), 자기 비밀번호 변경, 베이스 백업·pg_switch_wal의 superuser 요구, sys_user 읽기는 superuser만(지금은 누구나 passwd를 읽을 수 있다; PG의 pg_authid와 같게).
 4. server: access.conf(첫 일치, mtime이 바뀌면 다시 읽음)로 allowed_clients 대체, startup의 trust/scram/reject, 28000/28P01, is_superuser 보고, initdb `--auth`, 통합 테스트(자체 SCRAM 클라이언트).
 5. 실제 psql 확인, docs/SETUP.md, DESIGN 반영 제안.
 

@@ -19,9 +19,20 @@ pub const SYS_ATTRIBUTE_RELID_ATTNUM_INDEX: RelFileId = RelFileId(2659);
 pub const SYS_INDEX_INDRELID_INDEX: RelFileId = RelFileId(2679);
 pub const SYS_CONSTRAINT: RelFileId = RelFileId(2606);
 pub const SYS_CONSTRAINT_CONRELID_INDEX: RelFileId = RelFileId(2665);
+pub const SYS_USER: RelFileId = RelFileId(1260);
+pub const SYS_USER_NAME_INDEX: RelFileId = RelFileId(2676);
 
 /// The system tables (their oids equal their relation ids).
-pub const SYSTEM_TABLES: [RelFileId; 4] = [SYS_CLASS, SYS_ATTRIBUTE, SYS_INDEX, SYS_CONSTRAINT];
+pub const SYSTEM_TABLES: [RelFileId; 5] = [
+    SYS_CLASS,
+    SYS_ATTRIBUTE,
+    SYS_INDEX,
+    SYS_CONSTRAINT,
+    SYS_USER,
+];
+
+/// The user initdb creates (PostgreSQL's BOOTSTRAP_SUPERUSERID).
+pub const BOOTSTRAP_USER_OID: u32 = 10;
 
 /// `relkind` values.
 pub const RELKIND_TABLE: &str = "r";
@@ -86,6 +97,20 @@ pub fn constraint_desc() -> TupleDesc {
     }
 }
 
+/// sys_user: oid, usename, usesuper, usecanlogin, passwd (a SCRAM
+/// verifier in PostgreSQL's text format, or NULL for no password).
+pub fn user_desc() -> TupleDesc {
+    TupleDesc {
+        attrs: vec![
+            DataType::Int8,
+            DataType::Text,
+            DataType::Bool,
+            DataType::Bool,
+            DataType::Text,
+        ],
+    }
+}
+
 /// sys_index: indexrelid, indrelid, indkey, indisunique, indisprimary.
 pub fn index_desc() -> TupleDesc {
     TupleDesc {
@@ -110,7 +135,7 @@ pub struct SysIndex {
     pub unique: bool,
 }
 
-pub const SYS_INDEXES: [SysIndex; 5] = [
+pub const SYS_INDEXES: [SysIndex; 6] = [
     SysIndex {
         rel: SYS_CLASS_OID_INDEX,
         name: "sys_class_oid_index",
@@ -146,13 +171,20 @@ pub const SYS_INDEXES: [SysIndex; 5] = [
         columns: &[4],
         unique: false,
     },
+    SysIndex {
+        rel: SYS_USER_NAME_INDEX,
+        name: "sys_user_name_index",
+        table: SYS_USER,
+        columns: &[2],
+        unique: true,
+    },
 ];
 
 /// A system table: relation id, name, and (column name, type) pairs.
 pub type SysTable = (RelFileId, &'static str, Vec<(&'static str, DataType)>);
 
 /// The system tables with their column names and types.
-pub fn sys_tables() -> [SysTable; 4] {
+pub fn sys_tables() -> [SysTable; 5] {
     [
         (
             SYS_CLASS,
@@ -204,6 +236,17 @@ pub fn sys_tables() -> [SysTable; 4] {
                 ("confkey", DataType::Text),
                 ("confupdtype", DataType::Text),
                 ("confdeltype", DataType::Text),
+            ],
+        ),
+        (
+            SYS_USER,
+            "sys_user",
+            vec![
+                ("oid", DataType::Int8),
+                ("usename", DataType::Text),
+                ("usesuper", DataType::Bool),
+                ("usecanlogin", DataType::Bool),
+                ("passwd", DataType::Text),
             ],
         ),
     ]

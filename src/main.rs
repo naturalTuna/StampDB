@@ -1,7 +1,7 @@
 //! `tidemark`: one binary with subcommands (DESIGN r15).
 //!
 //! ```text
-//! tidemark initdb -D <dir>
+//! tidemark initdb -D <dir> [-U <user>] [--pwfile <file>]
 //! tidemark server -D <dir> [-c name=value]...
 //! tidemark server -D <dir> --role reader [--config <file>] [-c name=value]...
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>]
@@ -72,7 +72,10 @@ const FENCE: FenceToken = FenceToken::new(1);
 
 const USAGE: &str = "\
 usage:
-  tidemark initdb -D <dir>                      create a database cluster
+  tidemark initdb -D <dir> [-U <user>] [--pwfile <file>]
+                                            create a database cluster; its superuser is
+                                            <user> (default: $USER), with the password on
+                                            the first line of <file> (default: none)
   tidemark server -D <dir> [-c name=value]...   run the server
   tidemark server -D <dir> --role reader [--config <file>] [-c name=value]...
                                             run a reader node on a running writer's
@@ -107,7 +110,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
-        Some("initdb") => parse_args(&args[1..]).and_then(|(dir, _)| initdb(&dir)),
+        Some("initdb") => initdb(&args[1..]),
         Some("server") => server_args(&args[1..]).and_then(|a| match a.role {
             Role::Writer => server(&a.dir, &a.config, &a.opts),
             Role::Reader => reader(&a.dir, &a.config, &a.opts),
@@ -304,7 +307,55 @@ fn restore(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn initdb(dir: &Path) -> Result<(), String> {
+/// The bootstrap superuser's name when initdb is given none: the OS user,
+/// as in PostgreSQL.
+fn default_user() -> String {
+    std::env::var("USER")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "tidemark".to_owned())
+}
+
+/// The password on the first line of `path`, hashed.
+fn read_password_file(path: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read password file {}: {e}", path.display()))?;
+    let pw = text.lines().next().unwrap_or("");
+    if pw.is_empty() {
+        return Err(format!("password file {} is empty", path.display()));
+    }
+    tidemark::auth::scram::Verifier::new(pw)
+        .map(|v| v.to_string())
+        .map_err(|e| format!("could not hash the password: {e}"))
+}
+
+fn initdb(args: &[String]) -> Result<(), String> {
+    let (mut dir, mut user, mut pwfile) = (None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let slot = match a.as_str() {
+            "-D" => &mut dir,
+            "-U" | "--username" => &mut user,
+            "--pwfile" => &mut pwfile,
+            other => return Err(format!("unexpected argument \"{other}\"\n{USAGE}")),
+        };
+        *slot = Some(
+            it.next()
+                .ok_or_else(|| format!("{a} needs a value"))?
+                .clone(),
+        );
+    }
+    let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
+    let user = tidemark::catalog::BootstrapUser {
+        name: user.unwrap_or_else(default_user),
+        password: pwfile
+            .map(|p| read_password_file(Path::new(&p)))
+            .transpose()?,
+    };
+    if user.name.is_empty() {
+        return Err("the superuser name must not be empty".to_owned());
+    }
+    let dir = dir.as_path();
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let empty = std::fs::read_dir(dir)
         .map_err(|e| format!("could not read {}: {e}", dir.display()))?
@@ -317,15 +368,25 @@ fn initdb(dir: &Path) -> Result<(), String> {
         ));
     }
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
-    tidemark::catalog::initdb(
+    tidemark::catalog::initdb_with(
         backend,
         Arc::new(SingleModeFlush::new(FENCE)),
         WalConfig::default(),
+        &user,
     )
     .map_err(|e| e.to_string())?;
     std::fs::write(dir.join(CONFIG_FILE), DEFAULT_FILE)
         .map_err(|e| format!("could not write {CONFIG_FILE}: {e}"))?;
-    println!("database cluster created in {}", dir.display());
+    println!(
+        "database cluster created in {} (superuser \"{}\"{})",
+        dir.display(),
+        user.name,
+        if user.password.is_some() {
+            ", with a password"
+        } else {
+            ", without a password"
+        }
+    );
     Ok(())
 }
 

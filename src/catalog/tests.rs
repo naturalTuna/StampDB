@@ -709,3 +709,179 @@ fn foreign_keys_resolve_the_referenced_unique_index() {
     e.cat.drop_table(&mut t, "s").unwrap();
     t.commit().unwrap();
 }
+
+fn user(name: &str) -> UserInfo {
+    UserInfo {
+        oid: 0,
+        name: name.to_owned(),
+        superuser: false,
+        can_login: true,
+        password: Some("SCRAM-SHA-256$4096:c2FsdA==$AAAA:BBBB".to_owned()),
+    }
+}
+
+#[test]
+fn bootstrap_user_is_a_superuser() {
+    let e = fresh();
+    let mut t = e.begin();
+    let u = e.cat.lookup_user(&mut t, "tidemark").unwrap().unwrap();
+    assert_eq!(u.oid, BOOTSTRAP_USER_OID);
+    assert!(u.superuser && u.can_login);
+    assert_eq!(u.password, None);
+    assert!(e.cat.lookup_user(&mut t, "nobody").unwrap().is_none());
+    let rel = e.cat.lookup_relation(&mut t, "sys_user").unwrap().unwrap();
+    assert_eq!(rel.desc(), user_desc());
+
+    // A named bootstrap user with a password.
+    let mem = Arc::new(MemBackend::default());
+    let boot = BootstrapUser {
+        name: "admin".to_owned(),
+        password: Some("v".to_owned()),
+    };
+    initdb_with(
+        mem.clone(),
+        Arc::new(SingleModeFlush::new(FENCE)),
+        cfg(),
+        &boot,
+    )
+    .unwrap();
+    let e = start(&mem);
+    let mut t = e.begin();
+    let users = e.cat.users(&mut t).unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].name, "admin");
+    assert_eq!(users[0].password.as_deref(), Some("v"));
+}
+
+#[test]
+fn users_are_created_altered_and_dropped_transactionally() {
+    let e = fresh();
+    let mut t = e.begin();
+    let oid = e.cat.create_user(&mut t, &user("alice")).unwrap();
+    assert!(oid > BOOTSTRAP_USER_OID);
+    // Visible to its own transaction only.
+    assert!(e.cat.lookup_user(&mut t, "alice").unwrap().is_some());
+    let mut other = e.begin();
+    assert!(e.cat.lookup_user(&mut other, "alice").unwrap().is_none());
+    t.commit().unwrap();
+
+    let mut t = e.begin();
+    let change = UserChange {
+        superuser: Some(true),
+        password: Some(None),
+        ..Default::default()
+    };
+    let u = e.cat.alter_user(&mut t, "alice", &change).unwrap();
+    assert!(u.superuser && u.can_login && u.password.is_none() && u.oid == oid);
+    // Altering twice in one transaction works on the new row.
+    let u = e
+        .cat
+        .alter_user(
+            &mut t,
+            "alice",
+            &UserChange {
+                can_login: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(u.superuser && !u.can_login);
+    t.abort().unwrap();
+    let mut t = e.begin();
+    assert_eq!(
+        e.cat.lookup_user(&mut t, "alice").unwrap().unwrap(),
+        UserInfo {
+            oid,
+            ..user("alice")
+        }
+    );
+
+    assert!(matches!(
+        e.cat.create_user(&mut t, &user("alice")),
+        Err(CatalogError::DuplicateUser(_))
+    ));
+    t.abort().unwrap();
+    let mut t = e.begin();
+    assert!(matches!(
+        e.cat.alter_user(&mut t, "bob", &UserChange::default()),
+        Err(CatalogError::UndefinedUser(_))
+    ));
+    assert!(matches!(
+        e.cat.drop_user(&mut t, "tidemark"),
+        Err(CatalogError::RequiredUser(_))
+    ));
+    e.cat.drop_user(&mut t, "alice").unwrap();
+    assert!(e.cat.lookup_user(&mut t, "alice").unwrap().is_none());
+    // The name is free again within the same transaction.
+    e.cat.create_user(&mut t, &user("alice")).unwrap();
+    t.commit().unwrap();
+
+    // Survives a restart (WAL-logged like any catalog row).
+    let mem = e.mem.clone();
+    drop(e);
+    let e = start(&mem);
+    let mut t = e.begin();
+    let names: Vec<String> = e
+        .cat
+        .users(&mut t)
+        .unwrap()
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    assert_eq!(names, ["tidemark", "alice"]);
+}
+
+#[test]
+fn concurrent_user_changes() {
+    // Creating a name another transaction is creating waits for it.
+    for first_commits in [true, false] {
+        let e = fresh();
+        let mut t1 = e.begin();
+        e.cat.create_user(&mut t1, &user("x")).unwrap();
+        let r = std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                let mut t2 = e.begin();
+                let r = e.cat.create_user(&mut t2, &user("x")).map(|_| ());
+                match &r {
+                    Ok(()) => t2.commit().unwrap(),
+                    Err(_) => t2.abort().unwrap(),
+                }
+                r
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if first_commits {
+                t1.commit().unwrap();
+            } else {
+                t1.abort().unwrap();
+            }
+            h.join().unwrap()
+        });
+        if first_commits {
+            assert!(matches!(r, Err(CatalogError::DuplicateUser(_))), "{r:?}");
+        } else {
+            assert!(r.is_ok(), "{r:?}");
+        }
+    }
+
+    // Two transactions altering one user: the second fails once the
+    // first commits.
+    let e = fresh();
+    let mut t1 = e.begin();
+    let change = UserChange {
+        superuser: Some(true),
+        ..Default::default()
+    };
+    e.cat.alter_user(&mut t1, "tidemark", &change).unwrap();
+    let r = std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            let mut t2 = e.begin();
+            let r = e.cat.alter_user(&mut t2, "tidemark", &change).map(|_| ());
+            t2.abort().unwrap();
+            r
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        t1.commit().unwrap();
+        h.join().unwrap()
+    });
+    assert!(matches!(r, Err(CatalogError::ConcurrentUpdate)), "{r:?}");
+}

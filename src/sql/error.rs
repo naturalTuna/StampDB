@@ -29,6 +29,7 @@ pub mod code {
     pub const CHECK_VIOLATION: &str = "23514";
     pub const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
     pub const DUPLICATE_OBJECT: &str = "42710";
+    pub const OBJECT_IN_USE: &str = "55006";
     pub const INVALID_TABLE_DEFINITION: &str = "42P16";
     pub const INVALID_OBJECT_DEFINITION: &str = "42P17";
     pub const ACTIVE_SQL_TRANSACTION: &str = "25001";
@@ -256,6 +257,10 @@ impl From<CatalogError> for SqlError {
                 Self::new(code::DEPENDENT_OBJECTS_STILL_EXIST, msg)
             }
             CatalogError::ReadOnly => Self::new(code::READ_ONLY_SQL_TRANSACTION, msg),
+            CatalogError::DuplicateUser(_) => Self::new(code::DUPLICATE_OBJECT, msg),
+            CatalogError::UndefinedUser(_) => Self::new(code::UNDEFINED_OBJECT, msg),
+            CatalogError::RequiredUser(_) => Self::new(code::OBJECT_IN_USE, msg),
+            CatalogError::ConcurrentUpdate => Self::internal(msg),
             CatalogError::Recovery(_) | CatalogError::Corrupt(_) => Self::internal(msg),
         }
     }

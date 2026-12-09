@@ -92,6 +92,20 @@ pub enum CatalogError {
     #[error("cannot drop {what} because other objects depend on it")]
     DependentObjects { what: String },
 
+    #[error("role \"{0}\" already exists")]
+    DuplicateUser(String),
+
+    #[error("role \"{0}\" does not exist")]
+    UndefinedUser(String),
+
+    #[error("cannot drop role {0} because it is required by the database system")]
+    RequiredUser(String),
+
+    /// Another transaction changed or deleted the catalog row first
+    /// (PostgreSQL's wording).
+    #[error("tuple concurrently updated")]
+    ConcurrentUpdate,
+
     #[error("corrupt catalog: {0}")]
     Corrupt(&'static str),
 
@@ -254,11 +268,60 @@ pub struct IndexInfo {
     pub primary: bool,
 }
 
-/// Creates a new cluster with its system catalogs (initdb).
+/// A user as stored in sys_user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserInfo {
+    pub oid: u32,
+    pub name: String,
+    pub superuser: bool,
+    pub can_login: bool,
+    /// SCRAM verifier text; `None` if the user has no password.
+    pub password: Option<String>,
+}
+
+/// Changes to a user (ALTER ROLE); `None` keeps the current value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserChange {
+    pub superuser: Option<bool>,
+    pub can_login: Option<bool>,
+    /// `Some(None)` removes the password.
+    pub password: Option<Option<String>>,
+}
+
+/// The superuser initdb creates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapUser {
+    pub name: String,
+    /// SCRAM verifier text, or `None` for no password.
+    pub password: Option<String>,
+}
+
+impl Default for BootstrapUser {
+    /// `tidemark` without a password (the built-in session's user).
+    fn default() -> Self {
+        Self {
+            name: "tidemark".to_owned(),
+            password: None,
+        }
+    }
+}
+
+/// Creates a new cluster with its system catalogs (initdb) and the
+/// default bootstrap user.
 pub fn initdb(
     backend: Arc<dyn StorageBackend>,
     flush: Arc<dyn FlushControl>,
     cfg: WalConfig,
+) -> Result<()> {
+    initdb_with(backend, flush, cfg, &BootstrapUser::default())
+}
+
+/// Creates a new cluster whose bootstrap superuser is `user`.
+pub fn initdb_with(
+    backend: Arc<dyn StorageBackend>,
+    flush: Arc<dyn FlushControl>,
+    cfg: WalConfig,
+    user: &BootstrapUser,
 ) -> Result<()> {
     let fence: Arc<dyn FenceSource> = flush.clone();
     crate::wal::initdb(backend.clone(), fence, cfg)?;
@@ -308,6 +371,18 @@ pub fn initdb(
             cid,
         )?;
     }
+    cat.insert_row(
+        SYS_USER,
+        &user_row(&UserInfo {
+            oid: BOOTSTRAP_USER_OID,
+            name: user.name.clone(),
+            superuser: true,
+            can_login: true,
+            password: user.password.clone(),
+        }),
+        xid,
+        cid,
+    )?;
     drop(cat);
     engine.shutdown()?;
     Ok(())
@@ -359,6 +434,26 @@ fn constraint_row(oid: u32, c: &ConstraintInfo) -> Vec<Value> {
     ]
 }
 
+fn user_row(u: &UserInfo) -> Vec<Value> {
+    vec![
+        Value::Int8(i64::from(u.oid)),
+        Value::Text(u.name.clone()),
+        Value::Bool(u.superuser),
+        Value::Bool(u.can_login),
+        u.password.clone().map_or(Value::Null, Value::Text),
+    ]
+}
+
+fn user_from_row(r: &[Value]) -> Result<UserInfo> {
+    Ok(UserInfo {
+        oid: int(r, 0)? as u32,
+        name: text(r, 1)?,
+        superuser: boolean(r, 2)?,
+        can_login: boolean(r, 3)?,
+        password: opt_text(r, 4)?,
+    })
+}
+
 fn index_row(
     indexrelid: u32,
     indrelid: u32,
@@ -406,6 +501,7 @@ fn desc_of(table: RelFileId) -> Result<TupleDesc> {
         SYS_ATTRIBUTE => attribute_desc(),
         SYS_INDEX => index_desc(),
         SYS_CONSTRAINT => constraint_desc(),
+        SYS_USER => user_desc(),
         _ => return Err(CatalogError::Corrupt("not a system table")),
     })
 }
@@ -421,6 +517,7 @@ pub struct Catalog {
     attribute: HeapFile,
     index: HeapFile,
     constraint: HeapFile,
+    user: HeapFile,
     indexes: Vec<(SysIndex, BTree)>,
 }
 
@@ -451,6 +548,7 @@ impl Catalog {
             attribute: HeapFile::open(SYS_ATTRIBUTE, pool.clone())?,
             index: HeapFile::open(SYS_INDEX, pool.clone())?,
             constraint: HeapFile::open(SYS_CONSTRAINT, pool.clone())?,
+            user: HeapFile::open(SYS_USER, pool.clone())?,
             indexes,
             pool,
             tm,
@@ -480,6 +578,7 @@ impl Catalog {
             SYS_ATTRIBUTE => &self.attribute,
             SYS_INDEX => &self.index,
             SYS_CONSTRAINT => &self.constraint,
+            SYS_USER => &self.user,
             _ => return Err(CatalogError::Corrupt("not a system table")),
         })
     }
@@ -1243,7 +1342,7 @@ impl Catalog {
                 txn.count_delete(table.0);
                 Ok(())
             }
-            _ => Err(CatalogError::Corrupt("catalog row changed concurrently")),
+            _ => Err(CatalogError::ConcurrentUpdate),
         }
     }
 
@@ -1361,6 +1460,105 @@ impl Catalog {
             rel: RelFileId(int(row, 3)? as u32),
             columns,
         })
+    }
+
+    /// The user named `name`, as `txn` sees the catalogs.
+    pub fn lookup_user(&self, txn: &mut Transaction, name: &str) -> Result<Option<UserInfo>> {
+        Ok(self.user_row(txn, name)?.map(|(_, u)| u))
+    }
+
+    fn user_row(&self, txn: &mut Transaction, name: &str) -> Result<Option<(Tid, UserInfo)>> {
+        let rows = self.lookup(
+            txn,
+            SYS_USER_NAME_INDEX,
+            &[DataType::Text],
+            &[Value::Text(name.to_owned())],
+        )?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [(tid, row)] => Ok(Some((*tid, user_from_row(row)?))),
+            _ => Err(CatalogError::Corrupt("two visible users with one name")),
+        }
+    }
+
+    /// All users, by oid.
+    pub fn users(&self, txn: &mut Transaction) -> Result<Vec<UserInfo>> {
+        let snap = txn.snapshot();
+        let me = Me {
+            xid: txn.xid(),
+            cid: txn.command_id(),
+        };
+        let mut out = Vec::new();
+        for r in self.user.scan_mvcc(snap, me, txn.tm())? {
+            out.push(user_from_row(&deform_tuple(&user_desc(), &r?.1)?)?);
+        }
+        out.sort_by_key(|u| u.oid);
+        Ok(out)
+    }
+
+    /// Creates a user within `txn` (`user.oid` is ignored); returns its
+    /// oid. A name taken by a committed or in-flight user fails (after
+    /// waiting for the in-flight one).
+    pub fn create_user(&self, txn: &mut Transaction, user: &UserInfo) -> Result<u32> {
+        txn.write_xid()?;
+        let oid = self.engine()?.allocate_oid()?;
+        let row = user_row(&UserInfo {
+            oid,
+            ..user.clone()
+        });
+        self.insert_user_row(txn, &row, &user.name)?;
+        txn.next_command();
+        Ok(oid)
+    }
+
+    fn insert_user_row(&self, txn: &mut Transaction, row: &[Value], name: &str) -> Result<()> {
+        match self.insert_row_checked(txn, SYS_USER, row, name) {
+            Err(CatalogError::DuplicateRelation(n)) => Err(CatalogError::DuplicateUser(n)),
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// Applies `change` to user `name` within `txn`; returns the new row.
+    /// A concurrent change of the same user fails with
+    /// [`CatalogError::ConcurrentUpdate`].
+    pub fn alter_user(
+        &self,
+        txn: &mut Transaction,
+        name: &str,
+        change: &UserChange,
+    ) -> Result<UserInfo> {
+        self.engine()?;
+        let (tid, mut u) = self
+            .user_row(txn, name)?
+            .ok_or_else(|| CatalogError::UndefinedUser(name.to_owned()))?;
+        if let Some(s) = change.superuser {
+            u.superuser = s;
+        }
+        if let Some(l) = change.can_login {
+            u.can_login = l;
+        }
+        if let Some(p) = &change.password {
+            u.password = p.clone();
+        }
+        self.delete_row(txn, SYS_USER, tid)?;
+        self.insert_user_row(txn, &user_row(&u), name)?;
+        txn.next_command();
+        Ok(u)
+    }
+
+    /// Drops user `name` within `txn`. The bootstrap user cannot be
+    /// dropped.
+    pub fn drop_user(&self, txn: &mut Transaction, name: &str) -> Result<()> {
+        self.engine()?;
+        let (tid, u) = self
+            .user_row(txn, name)?
+            .ok_or_else(|| CatalogError::UndefinedUser(name.to_owned()))?;
+        if u.oid == BOOTSTRAP_USER_OID {
+            return Err(CatalogError::RequiredUser(name.to_owned()));
+        }
+        self.delete_row(txn, SYS_USER, tid)?;
+        txn.next_command();
+        Ok(())
     }
 
     /// Indexes of the table with OID `table`.
