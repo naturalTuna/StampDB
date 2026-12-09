@@ -157,6 +157,12 @@ pub struct Config {
     pub allowed_standbys: Vec<Cidr>,
     /// A standby silent for this long is disconnected (zero: never).
     pub wal_sender_timeout: Duration,
+    /// A page write held back by a reader node waits this long before
+    /// the readers still behind are excluded (DESIGN: flush constraint).
+    pub reader_flush_timeout: Duration,
+    /// A reader more than this many bytes of WAL behind is excluded
+    /// (0: no limit).
+    pub reader_max_lag: u64,
     /// Whether commits wait for a standby's flush (DESIGN r24).
     pub replication_mode: SyncMode,
     /// In sync mode, a commit waiting this long degrades it to async.
@@ -200,6 +206,8 @@ impl Default for Config {
             replication_secret_file: None,
             allowed_standbys: Vec::new(),
             wal_sender_timeout: Duration::from_secs(60),
+            reader_flush_timeout: crate::wal::readers::DEFAULT_FLUSH_WAIT,
+            reader_max_lag: 0,
             replication_mode: SyncMode::Sync,
             sync_timeout: Duration::from_secs(10),
             primary_address: None,
@@ -241,6 +249,10 @@ pub const DEFAULT_FILE: &str = "\
 #wal_sender_timeout = 60s
 #replication_mode = sync              # async, sync (degrades to async without a standby), sync_strict
 #sync_timeout = 10s                   # sync: a commit waiting this long degrades to async
+# Reader nodes on this data directory (tidemark server --role reader):
+# page writes wait for the readers' replay.
+#reader_flush_timeout = 5s            # a write waiting this long excludes the readers still behind
+#reader_max_lag = 0                   # exclude a reader this much WAL behind (0: no limit)
 # Standby side (a cluster made with tidemark restore --standby); the
 # secret is read from replication_secret_file.
 #primary_address = ''                 # host:port of the primary's replication port
@@ -372,6 +384,17 @@ impl Config {
             }
             "wal_sender_timeout" => {
                 self.wal_sender_timeout = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
+            }
+            "reader_flush_timeout" => {
+                self.reader_flush_timeout = time(v, Duration::from_millis(1))
+                    .filter(|d| !d.is_zero())
+                    .ok_or_else(bad)?;
+            }
+            "reader_max_lag" => {
+                self.reader_max_lag = memory(v, 1 << 20)
+                    .and_then(|mb| u64::try_from(mb).ok())
+                    .and_then(|mb| mb.checked_mul(1 << 20))
+                    .ok_or_else(bad)?;
             }
             "replication_mode" => {
                 self.replication_mode = SyncMode::parse(v).ok_or_else(bad)?;
@@ -693,6 +716,18 @@ mod tests {
         assert!(c.apply_option("sync_timeout=0").is_err());
         c.apply_option("max_wal_senders=0").unwrap();
         assert_eq!(c.validate(), Err(ConfigError::StrictWithoutSenders));
+
+        // Reader nodes (flush constraint).
+        assert_eq!(c.reader_flush_timeout, Duration::from_secs(5));
+        assert_eq!(c.reader_max_lag, 0);
+        c.apply_file("reader_flush_timeout = 500ms\nreader_max_lag = 64MB\n")
+            .unwrap();
+        assert_eq!(c.reader_flush_timeout, Duration::from_millis(500));
+        assert_eq!(c.reader_max_lag, 64 << 20);
+        c.apply_option("reader_max_lag=2").unwrap();
+        assert_eq!(c.reader_max_lag, 2 << 20);
+        assert!(c.apply_option("reader_flush_timeout=0").is_err());
+        assert!(c.apply_option("reader_max_lag=lots").is_err());
         c.apply_option("replication_mode=async").unwrap();
         assert_eq!(c.validate(), Ok(()));
     }

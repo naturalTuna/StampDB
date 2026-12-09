@@ -489,7 +489,8 @@ fn make_standby(args: &[String]) -> Result<(), String> {
 
 /// `tidemark server --role reader` (DESIGN: writer/reader coordination):
 /// follows the WAL of the writer running on `dir` without writing there,
-/// until SIGINT/SIGTERM or a replay failure.
+/// until SIGINT/SIGTERM, a replay failure, or the writer having removed
+/// WAL the reader still needs.
 fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(config, opts)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
@@ -553,7 +554,10 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
                     break None;
                 }
                 if let Some(e) = reader.error() {
-                    break Some(e);
+                    break Some(format!("reader replay failed: {e}"));
+                }
+                if let Some(e) = link.as_ref().and_then(ReaderLink::failed) {
+                    break Some(format!("reader cannot follow the writer: {e}"));
                 }
                 std::thread::sleep(Duration::from_millis(100));
             };
@@ -573,7 +577,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     let at = reader.replayed();
     drop(reader);
     if let Some(e) = failed {
-        return Err(format!("reader replay failed: {e}"));
+        return Err(e);
     }
     log(
         "LOG",
@@ -1140,6 +1144,10 @@ fn start_senders(
     engine: &Arc<Engine>,
     cfg: &Config,
 ) -> Result<Option<WalSenders>, String> {
+    engine
+        .wal()
+        .readers()
+        .configure(cfg.reader_flush_timeout, cfg.reader_max_lag);
     if cfg.max_wal_senders == 0 {
         return Ok(None);
     }

@@ -1261,3 +1261,88 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     let log = reader.stop();
     assert!(!log.contains("FATAL"), "{log}");
 }
+
+/// The lag limit (DESIGN: flush constraint), two processes: a reader
+/// frozen with SIGSTOP holds the writer's page writes back only for
+/// reader_flush_timeout; the writer then excludes it and goes on. Woken
+/// up, the reader attaches again and is consistent once it has replayed up to the writer's flushed position.
+#[test]
+fn a_frozen_reader_is_excluded_and_attaches_again() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let data = t.path().join("shared");
+    let secret = t.path().join("repl.secret");
+    std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+
+    let (wport, rport, qport) = (free_port(), free_port(), free_port());
+    let writer_opts = vec![
+        "max_wal_senders=2".to_owned(),
+        format!("replication_port={rport}"),
+        format!("replication_secret_file={}", p(&secret)),
+        "reader_flush_timeout=500ms".to_owned(),
+        // Checkpoints are the page writes that have to happen.
+        "checkpoint_timeout=1s".to_owned(),
+    ];
+    let conf = t.path().join("reader.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "port = {qport}\n\
+             listen_addresses = '127.0.0.1'\n\
+             primary_address = '127.0.0.1:{rport}'\n\
+             replication_secret_file = '{}'\n\
+             cluster_name = 'r1'\n\
+             wal_retrieve_retry_interval = 100ms\n",
+            p(&secret)
+        ),
+    )
+    .unwrap();
+
+    let mut writer = Server::spawn(&data, wport, &writer_opts);
+    let mut c = writer.client();
+    c.query("CREATE TABLE t (id int PRIMARY KEY, v text)");
+    insert(&mut c, 0..300);
+    let mut reader = Server::spawn_reader(&data, &conf, qport);
+    const SAFE: &str = "reader is consistent with the writer's disk";
+    reader.wait_log(SAFE);
+    wait_reader_caught_up(&mut c);
+    // Checkpoints pass while the reader keeps up.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!writer.log_text().contains("excluding it"));
+
+    // The frozen reader replays nothing: the next checkpoint waits for
+    // it, then excludes it. The writer keeps working meanwhile and after.
+    signal(&reader, "-STOP");
+    insert(&mut c, 300..600);
+    writer.wait_log("reader \"r1\" has replayed only up to");
+    writer.wait_log("excluding it");
+    insert(&mut c, 600..900);
+    assert_eq!(c.one("SELECT count(*) FROM t"), "900");
+    let gone = Instant::now() + Duration::from_secs(30);
+    while !c.query("SELECT 1 FROM pg_stat_replication").is_empty() {
+        assert!(Instant::now() < gone, "the excluded reader is still listed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Woken up, it finds itself disconnected (told of the exclusion, if
+    // the notice got through), attaches again, and is consistent again.
+    signal(&reader, "-CONT");
+    const ATTACHED: &str = "reader attached to the writer";
+    let again = Instant::now() + Duration::from_secs(30);
+    while reader.log_text().matches(ATTACHED).count() < 2 {
+        assert!(Instant::now() < again, "{}", reader.log_text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    reader.wait_log_after(ATTACHED, SAFE);
+    let row = wait_reader_caught_up(&mut c);
+    assert_eq!(row[..2], ["r1", "streaming"]);
+    insert(&mut c, 900..1000);
+    wait_reader_caught_up(&mut c);
+    assert!(reader.child.try_wait().unwrap().is_none(), "reader is up");
+
+    let log = reader.stop();
+    assert!(!log.contains("FATAL"), "{log}");
+    drop(c);
+    writer.stop();
+}

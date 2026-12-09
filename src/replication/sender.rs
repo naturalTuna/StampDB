@@ -38,6 +38,9 @@ use crate::wal::{Engine, SyncRep, WalError};
 /// reader lag limit). The reader must start over: pages newer than its
 /// replay position may be on disk from now on.
 pub const EXCLUDED: &str = "the reader is excluded: it fell too far behind the writer";
+/// End of the error sent when the WAL asked for is gone. A reader that
+/// gets it cannot catch up any more and has to start over.
+pub const REMOVED: &str = "has already been removed";
 
 /// How often idle threads check for shutdown and closed connections.
 const POLL: Duration = Duration::from_millis(50);
@@ -591,10 +594,7 @@ fn serve_reader(
     if needed <= wal.flushed_lsn() && wal.read_flushed(needed, 0)?.is_none() {
         return Err(refuse(
             &mut stream,
-            format!(
-                "requested WAL segment {} has already been removed",
-                wal.segno(needed)
-            ),
+            format!("requested WAL segment {} {REMOVED}", wal.segno(needed)),
         ));
     }
     peer.flushed.store(needed.0, Ordering::SeqCst);

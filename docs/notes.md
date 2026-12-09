@@ -37,6 +37,33 @@ of (a) Exhausted, (b) wait, (c) drop the lagging reader, the choice is
   writer's flushed position at the time: it is safe once it has replayed
   up to that position. Unit 2 makes the reader track this; an excluded or
   disconnected reader is not safe until then.
+- Safe point (unit 2): the first flushed position the writer sends after
+  it joined the reader to the constraint is the reader's safe point
+  (`Reader::attached`). The reader is safe (`Reader::is_safe`) while it
+  is attached and has replayed up to it; it logs "reader is consistent
+  with the writer's disk at X". Losing the connection for any reason
+  clears it. A reader without primary_address is never safe. Step 21
+  accepts queries only on a safe reader.
+- Excluded reader (unit 2): treated like a disconnected one, the process
+  stays up. It waits until it has replayed the WAL it was told of, then
+  attaches again and gets a new safe point. Chosen over ending the
+  process: the pool's pages stay valid (records are applied in LSN
+  order whatever the disk holds), and a restart would re-index the WAL
+  from the redo point for nothing. The notice (`sender::EXCLUDED`) is
+  not relied on: the writer closes right after it, and a reader that
+  answers an earlier message first can lose it to the reset.
+- WAL gone (unit 2): if the writer refuses the attach because the
+  segment the reader needs was removed, the reader cannot catch up: the
+  link fails, the process logs FATAL and exits with an error. Starting
+  it again begins at the writer's current redo point (the operator or a
+  supervisor does that; no restart inside the process).
+- Settings (unit 2, writer side): `reader_flush_timeout` (default 5s,
+  not 0), `reader_max_lag` (default 0 = no limit, in MB without a unit).
+- Limit: a reader learns that it is no longer attached only when it
+  runs again or its connection times out (wal_receiver_timeout). A
+  frozen reader that wakes up can read a page from its future before it
+  notices (`Reader::future_reads` counts these); step 21 must check the
+  page LSN against the snapshot's replay position.
 
 ### Reader node design (step 19) — proposals for DESIGN
 

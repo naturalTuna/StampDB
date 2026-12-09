@@ -9,7 +9,18 @@
 //! (step 20) holds back page writes the reader is not ready for.
 //!
 //! A reader works without the connection (it looks at the WAL by itself),
-//! but then nothing keeps the writer from removing segments it needs.
+//! but then nothing keeps the writer from removing segments it needs, and
+//! nothing holds its page writes back: the reader is safe to read from
+//! only while attached, once it has replayed up to the writer's flushed
+//! position at the time it attached ([`Reader::is_safe`]).
+//!
+//! A reader the writer has excluded (it fell too far behind) is treated
+//! like one that was disconnected: it attaches again once it has caught
+//! up with the WAL it knows of. The writer's notice of the exclusion may
+//! not arrive (the connection is closed right after it); the reader then
+//! sees a broken connection, which comes to the same. If the writer has removed WAL the reader
+//! still needs, the reader cannot go on: the link fails
+//! ([`ReaderLink::failed`]) and the node has to be started again.
 
 use std::io;
 use std::net::{Shutdown, TcpStream};
@@ -23,6 +34,7 @@ use parking_lot::{Condvar, Mutex};
 use super::auth;
 use super::protocol::{Msg, ProtoError, read_msg, write_msg};
 use super::receiver::{ReceiverConfig, RecvError, connect};
+use super::sender::{EXCLUDED, REMOVED};
 use crate::reader::Reader;
 use crate::server::log::log;
 use crate::storage::page::Lsn;
@@ -42,6 +54,8 @@ struct Shared {
     /// Wakes the retry pause at stop.
     pause: Mutex<()>,
     pause_cv: Condvar,
+    /// Why the link gave up for good.
+    failed: Mutex<Option<String>>,
 }
 
 /// The running connection of a reader to its writer.
@@ -71,6 +85,12 @@ impl ReaderLink {
     /// Whether the writer is answering now.
     pub fn connected(&self) -> bool {
         self.shared.connected.load(Ordering::SeqCst)
+    }
+
+    /// Why the link gave up, if it did: the writer no longer has the WAL
+    /// the reader needs. The reader has to start over.
+    pub fn failed(&self) -> Option<String> {
+        self.shared.failed.lock().clone()
     }
 
     /// Disconnects and ends the link.
@@ -104,9 +124,35 @@ fn run(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) {
     while !shared.stop.load(Ordering::SeqCst) {
         let r = session(reader, cfg, shared);
         shared.connected.store(false, Ordering::SeqCst);
+        reader.detached();
         *shared.stream.lock() = None;
         if shared.stop.load(Ordering::SeqCst) {
             return;
+        }
+        if let Err(RecvError::Proto(ProtoError::Remote(m))) = &r {
+            if m.ends_with(REMOVED) {
+                log(
+                    "FATAL",
+                    None,
+                    &format!(
+                        "the writer no longer has the WAL this reader needs ({m}): \
+                         the reader must be started again"
+                    ),
+                );
+                *shared.failed.lock() = Some(m.clone());
+                return;
+            }
+            if m == EXCLUDED {
+                log(
+                    "WARNING",
+                    None,
+                    "the writer excluded this reader (it fell too far behind): \
+                     attaching again after catching up",
+                );
+                catch_up(reader, shared);
+                last_error = None;
+                continue;
+            }
         }
         // Logged once per distinct failure, not on every retry.
         let msg = match r {
@@ -124,6 +170,17 @@ fn run(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) {
         let mut g = shared.pause.lock();
         if !shared.stop.load(Ordering::SeqCst) {
             shared.pause_cv.wait_for(&mut g, cfg.retry);
+        }
+    }
+}
+
+/// Waits until an excluded reader has taken in the WAL it was told of:
+/// attaching while far behind would only get it excluded again.
+fn catch_up(reader: &Reader, shared: &Shared) {
+    let target = reader.flushed();
+    while !shared.stop.load(Ordering::SeqCst) && reader.error().is_none() {
+        if reader.wait_replayed(target, Duration::from_millis(100)) >= target {
+            break;
         }
     }
 }
@@ -161,6 +218,7 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
     )?;
     let mut heard = Instant::now();
     let mut reported: Option<(Lsn, Lsn)> = None;
+    let mut safe = false;
     loop {
         // Wait for the start of a message only briefly, so that progress
         // is reported between the writer's messages; a message that has
@@ -174,6 +232,9 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
                 match read_msg(&mut s)? {
                     Msg::Keepalive { flushed } => {
                         if !shared.connected.swap(true, Ordering::SeqCst) {
+                            // The writer joined the reader to its flush
+                            // constraint before it read this position.
+                            reader.attached(flushed);
                             log(
                                 "LOG",
                                 None,
@@ -201,6 +262,8 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
                     ));
                 }
             }
+            // A signal (SIGCONT after a stop, for one) ends the wait.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e.into()),
         }
         if let Some(e) = reader.error() {
@@ -211,6 +274,17 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
                 },
             );
             return Err(RecvError::Other(format!("reader replay failed: {e}")));
+        }
+        if !safe && reader.is_safe() {
+            safe = true;
+            log(
+                "LOG",
+                None,
+                &format!(
+                    "reader is consistent with the writer's disk at {}",
+                    reader.replayed()
+                ),
+            );
         }
         let now = (reader.needed(), reader.replayed());
         if answer || reported != Some(now) {
@@ -569,6 +643,87 @@ mod tests {
         // The reader kept up: it was not excluded.
         assert_eq!(e.wal().readers().count(), 1);
         assert_eq!(r.error(), None);
+        l.stop();
+    }
+
+    #[test]
+    fn a_reader_is_safe_once_it_has_replayed_to_the_writers_flush_at_attach() {
+        let (mem, e) = writer();
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 64).unwrap());
+        // Not attached: the writer writes pages without regard to it.
+        assert_eq!(r.safe_point(), None);
+        assert!(!r.is_safe());
+
+        let before = insert(&e, 100);
+        let ws = senders(&e);
+        let l = link(&r, &ws);
+        wait_until("the reader to attach", || l.connected());
+        let point = r.safe_point().unwrap();
+        assert!(point >= before);
+        assert!(point <= e.wal().flushed_lsn());
+        wait_until("the safe point", || r.is_safe());
+        assert!(r.replayed() >= point);
+
+        // Disconnected, it is not safe any more; attached again, it is.
+        ws.stop();
+        wait_until("the link to notice", || !l.connected());
+        assert!(!r.is_safe());
+        let ws = senders(&e);
+        l.stop();
+        let l = link(&r, &ws);
+        wait_until("the safe point again", || r.is_safe());
+        assert_eq!(l.failed(), None);
+        l.stop();
+    }
+
+    #[test]
+    fn an_excluded_reader_attaches_again() {
+        let (mem, e) = writer();
+        let readers = e.wal().readers();
+        readers.configure(Duration::from_millis(100), 0);
+        let ws = senders(&e);
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 64).unwrap());
+        let l = link(&r, &ws);
+        wait_until("the safe point", || r.is_safe());
+        let first = r.safe_point().unwrap();
+
+        // A page write that needs WAL no reader can have replayed (it is
+        // not flushed): the wait runs out and the reader is excluded.
+        insert(&e, 50);
+        let beyond = Lsn(e.wal().flushed_lsn().0 + (1 << 20));
+        readers.wait_for(beyond);
+        assert_eq!(readers.count(), 0);
+
+        // The writer tells it and disconnects; the reader comes back and
+        // is safe from a later point on.
+        wait_until("the reader to be safe again", || {
+            readers.count() == 1 && r.safe_point().is_some_and(|p| p > first) && r.is_safe()
+        });
+        assert_eq!((l.failed(), r.error()), (None, None));
+        assert_eq!(rows(&r), 50);
+        l.stop();
+    }
+
+    #[test]
+    fn the_link_fails_when_the_writer_removed_wal_the_reader_needs() {
+        let (mem, e) = writer();
+        let ws = senders(&e);
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 64).unwrap());
+        // The reader stops following (as if frozen) and is not attached:
+        // the checkpoint removes the segments it would need.
+        r.freeze();
+        insert(&e, 600);
+        e.checkpoint().unwrap();
+        assert!(segments(&mem).first() > Some(&0));
+
+        let l = link(&r, &ws);
+        wait_until("the link to give up", || l.failed().is_some());
+        assert_eq!(
+            l.failed().unwrap(),
+            "requested WAL segment 0 has already been removed"
+        );
+        assert!(!l.connected());
+        assert!(!r.is_safe());
         l.stop();
     }
 }

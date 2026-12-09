@@ -52,6 +52,9 @@ struct Progress {
     flushed: Lsn,
     /// Why following stopped, if it failed.
     error: Option<String>,
+    /// While attached to the writer: its flushed position when the
+    /// reader attached. No page newer than that was on disk then.
+    safe_point: Option<Lsn>,
 }
 
 #[derive(Debug, Default)]
@@ -248,6 +251,46 @@ impl Reader {
         }
     }
 
+    /// The writer's flushed position, as far as the reader was told.
+    pub fn flushed(&self) -> Lsn {
+        self.shared.progress.lock().flushed
+    }
+
+    /// The reader has attached to the writer, which had flushed its WAL
+    /// up to `flushed` after it started to hold its page writes back for
+    /// this reader (DESIGN: flush constraint). The pages on disk are at
+    /// most that new, so the reader's pages are consistent once it has
+    /// replayed up to there ([`Reader::is_safe`]).
+    pub fn attached(&self, flushed: Lsn) {
+        let mut p = self.shared.progress.lock();
+        p.safe_point = Some(flushed);
+        if flushed > p.flushed {
+            p.flushed = flushed;
+        }
+        self.shared.cv.notify_all();
+    }
+
+    /// The reader is no longer attached (disconnected or excluded): the
+    /// writer may write pages the reader has not replayed.
+    pub fn detached(&self) {
+        self.shared.progress.lock().safe_point = None;
+    }
+
+    /// While attached, the position from which the reader is safe.
+    pub fn safe_point(&self) -> Option<Lsn> {
+        self.shared.progress.lock().safe_point
+    }
+
+    /// Whether every page the reader can read is as of its replay
+    /// position: it is attached, and has replayed up to the writer's
+    /// flushed position at the time it attached. Until then a page on
+    /// disk may be from the reader's future. A reader that is not
+    /// attached is never safe.
+    pub fn is_safe(&self) -> bool {
+        let p = self.shared.progress.lock();
+        p.safe_point.is_some_and(|s| p.replayed >= s)
+    }
+
     /// Waits until the reader has taken in the WAL up to `lsn` (or
     /// failed) or `timeout` elapses; returns the replay position.
     pub fn wait_replayed(&self, lsn: Lsn, timeout: Duration) -> Lsn {
@@ -259,6 +302,14 @@ impl Reader {
             }
         }
         p.replayed
+    }
+
+    /// Stops the follow thread without waiting for it: the reader stays
+    /// where it is.
+    #[cfg(test)]
+    pub(crate) fn freeze(&self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.cv.notify_all();
     }
 
     /// Stops following the WAL.

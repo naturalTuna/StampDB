@@ -1,28 +1,26 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 20번 단위 1 완료)
+마지막 갱신: 2026-12-09 (3단계 20번 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
-| 전체 로드맵 22개 항목 중 완료 | 19개 (약 86%) |
-| 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 1개 (25%) |
+| 전체 로드맵 22개 항목 중 완료 | 20개 (약 91%) |
+| 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 2개 (50%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
-| 작업량 가중 추정 (전체) | 약 79% |
+| 작업량 가중 추정 (전체) | 약 84% |
 
-남은 큰 덩어리: 3단계의 20~22번(flush 제약과 지연 한도, reader 스냅샷, reader 승격).
+남은 큰 덩어리: 3단계의 21~22번(reader 스냅샷과 질의, reader 승격).
 
 ## 다음에 이어서 할 일 (재개 지점)
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **3단계 20번(flush 제약 + reader 지연 한도) 진행 중: 2개 단위 중 1개 완료.** 설계는 `docs/notes.md` "Flush constraint and reader lag limit (step 20)"(추천대로 정함: 막힌 flush는 한도까지 기다린 뒤 뒤처진 reader를 제외).
-   - (완료) 단위 1: `wal::ReaderSet`(Wal이 소유; reader별 재생 위치, 최소값 이하 LSN의 페이지만 flush 허용, `wait_for`가 `reader_flush_timeout` 뒤 뒤처진 reader 제외, `reader_max_lag` 바이트 초과 시 보고 시점에 제외), 버퍼 풀의 flush 검사와 victim 대기(`wait_for_readers`), 체크포인트의 대기 후 재시도, sender의 join/report/leave와 제외된 reader 끊기(`sender::EXCLUDED`), reader 보고 주기 10ms, `Reader::future_reads`(재생 위치보다 새로운 디스크 페이지를 읽은 횟수).
-   - (다음) 단위 2: 설정 `reader_flush_timeout`, `reader_max_lag`를 tidemark.conf로 노출하고 서버에서 `ReaderSet::configure` 호출. reader 쪽: 제외 통지(`EXCLUDED`)를 받으면 프로세스를 FATAL로 끝내거나 처음부터 다시 시작. 붙은 직후와 다시 붙은 뒤 "안전 지점"(붙을 때 writer의 flush 위치까지 재생) 추적 — 21번에서 질의를 받을 조건. 프로세스 통합 테스트(kill -STOP으로 얼린 reader가 한도 뒤 제외되고 writer는 계속 진행). SETUP.md 갱신.
-2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 20번으로 갱신 (아직 16번으로 적혀 있다).
-3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
+1. **다음은 3단계 21번(running-xacts 기록과 reader 스냅샷, xmin 피드백).** 새 기능이므로 설계(자료구조, PG hot standby·PolarDB와의 비교, 선택지)를 먼저 `docs/notes.md`에 적고 시작한다. 20번에서 넘어온 조건: 질의는 `Reader::is_safe()`인 reader에서만 받고, 읽은 페이지의 LSN이 스냅샷의 재생 위치보다 새로우면 오류로 처리한다(얼었다 깨어난 reader; `Reader::future_reads`). 삭제된 relation의 버퍼 pin과 재생의 충돌도 21번이다.
+2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 21번으로 갱신 (아직 16번으로 적혀 있다).
+3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에, 20번의 것이 "Flush constraint and reader lag limit (step 20)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번), r28(20번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. 확인할 것: 2026-12-07에 `cargo test` 전체 실행 중 단위 테스트 1개가 한 번 실패했으나 이름을 남기지 못했고, 이후 단위 12회·전체 2회는 통과했다. `cluster::node`의 keeper 테스트 lease를 300ms에서 1s로 늘렸지만 원인이었는지는 모른다. 다시 실패하면 출력을 파일로 남겨 테스트를 특정한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
@@ -136,9 +134,18 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 남은 단위: 없음.
 
+## 완료: 3단계 20번 (writer의 flush 제약 + reader 지연 한도)
+
+설계는 `docs/notes.md` "Flush constraint and reader lag limit (step 20)" (추천대로 정함, DESIGN 반영 대기).
+
+- `a4f1ade` wal: `wal::ReaderSet`(reader별 재생 위치, 최소값 이하 LSN의 페이지만 flush 허용, `wait_for`가 `reader_flush_timeout` 뒤 뒤처진 reader 제외, `reader_max_lag` 초과 시 보고 시점에 제외), 버퍼 풀의 flush 검사와 victim 대기, 체크포인트의 대기 후 재시도, sender의 join/report/leave와 제외된 reader 끊기, reader 보고 주기 10ms, `Reader::future_reads`.
+- (이 문서와 같은 커밋) reader: 설정 `reader_flush_timeout`(기본 5s)·`reader_max_lag`(기본 0)를 tidemark.conf로 노출하고 서버가 `ReaderSet::configure` 호출. 안전 지점: 붙은 뒤 writer가 처음 알려 준 flush 위치(`Reader::attached`)까지 재생하면 `Reader::is_safe()`, 연결이 끊기면 해제(`detached`). 제외된 reader는 프로세스를 유지하고 알고 있는 WAL을 따라잡은 뒤 다시 붙는다. 필요한 WAL이 지워졌다는 거절을 받으면 `ReaderLink::failed` → 프로세스가 FATAL로 종료. reader link가 EINTR(SIGCONT)에 연결을 끊던 문제 수정. 테스트: link 단위 3개(안전 지점, 제외 뒤 재부착, WAL 삭제 시 실패), 설정 1개, tests/standby.rs 프로세스 시나리오(kill -STOP으로 얼린 reader가 한도 뒤 제외되고 writer는 계속 진행, kill -CONT 뒤 재부착과 안전 지점).
+
+남은 단위: 없음.
+
 ## 이전 단계에서 넘어온 한계와 미결 사항
 
-- reader(19번): 질의를 받지 않는다(21번). flush 제약이 없어 자기 재생 위치보다 새로운 페이지를 디스크에서 읽을 수 있다(20번). 시작한 timeline에 머문다(22번). 삭제된 relation의 버퍼가 pin되어 있으면 재생이 실패한다(질의 충돌, 21번). writer에 붙지 않은(primary_address 없음, 또는 끊긴) reader가 필요한 WAL 세그먼트는 보존되지 않는다: 인덱스가 가리키는 레코드가 지워졌으면 그 페이지 load가 오류이고, 아직 읽지 않은 세그먼트가 지워졌으면 알아채지 못하고 멈춘다(재시작하면 새 redo부터 다시 시작; 지연 한도는 20번). reader도 max_wal_senders 한 자리를 쓴다. pg_stat_replication에서 대기 사본과 구분되는 컬럼이 없다(application_name으로 구분). `--role`은 writer와 reader만 받는다(대기 사본은 control 파일이 정한다).
+- reader(19~20번): 질의를 받지 않는다(21번). 붙어 있지 않거나 안전 지점 전인 reader, 그리고 얼었다 깨어나 끊긴 것을 아직 모르는 reader는 재생 위치보다 새로운 페이지를 디스크에서 읽을 수 있다(21번에서 `is_safe`와 페이지 LSN 검사). 제외 통지는 유실될 수 있다(끊김으로 처리). 제외 판단은 재생 위치만 본다(reader의 질의 부하는 모름). 시작한 timeline에 머문다(22번). 삭제된 relation의 버퍼가 pin되어 있으면 재생이 실패한다(질의 충돌, 21번). writer에 붙지 않은(primary_address 없음, 또는 끊긴) reader가 필요한 WAL 세그먼트는 보존되지 않는다: 인덱스가 가리키는 레코드가 지워졌으면 그 페이지 load가 오류이고, 아직 읽지 않은 세그먼트가 지워졌으면 알아채지 못하고 멈춘다(primary_address가 있으면 다시 붙을 때 거절되어 FATAL로 끝나고, 재시작하면 새 redo부터 다시 시작). reader도 max_wal_senders 한 자리를 쓴다. pg_stat_replication에서 대기 사본과 구분되는 컬럼이 없다(application_name으로 구분). `--role`은 writer와 reader만 받는다(대기 사본은 control 파일이 정한다).
 
 - (6단계에서 해소) 미커밋 행 비가시, 커밋 flush 후 hint, 동시 delete/update 보호.
 - B+Tree 엔트리에는 가시성 정보가 없다: 인덱스 스캔은 heap에서 다시 확인해야 한다 (`fetch_visible`). unique 검사는 10단계.
