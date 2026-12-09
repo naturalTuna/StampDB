@@ -118,8 +118,15 @@ pub enum Msg {
     /// Witness → node: who leads at which epoch (an empty name: nobody
     /// yet). Refuses a renewal, and answers a standby's heartbeat.
     Leader { epoch: u64, leader: String },
-    /// Standby → witness: alive, with the WAL flushed up to `flushed`.
-    Beat { name: String, flushed: Lsn },
+    /// Standby or reader → witness: alive, with the WAL flushed up to
+    /// `flushed`. A `reader` runs on the writer's shared storage, which
+    /// has all of the writer's WAL whatever the reader has read of it
+    /// (its `flushed` is not looked at).
+    Beat {
+        name: String,
+        flushed: Lsn,
+        reader: bool,
+    },
     /// Witness → standby, in answer to a heartbeat: promote yourself;
     /// you lead `epoch` and hold its lease for `time_ms`.
     Promote { epoch: u64, time_ms: u64 },
@@ -232,8 +239,13 @@ impl Msg {
                 p.extend_from_slice(&epoch.to_be_bytes());
                 p.extend_from_slice(leader.as_bytes());
             }
-            Msg::Beat { name, flushed } => {
+            Msg::Beat {
+                name,
+                flushed,
+                reader,
+            } => {
                 p.extend_from_slice(&flushed.0.to_be_bytes());
+                p.push(u8::from(*reader));
                 p.extend_from_slice(name.as_bytes());
             }
         }
@@ -307,6 +319,7 @@ impl Msg {
             },
             b'B' => Msg::Beat {
                 flushed: Lsn(c.u64()?),
+                reader: u8::from_be_bytes(c.array()?) != 0,
                 name: c.rest_str()?,
             },
             b'P' => Msg::Promote {
@@ -499,6 +512,12 @@ mod tests {
             Msg::Beat {
                 name: "node2".into(),
                 flushed: Lsn(0x2_0000_0000),
+                reader: false,
+            },
+            Msg::Beat {
+                name: "reader1".into(),
+                flushed: Lsn::INVALID,
+                reader: true,
             },
             Msg::Promote {
                 epoch: 4,

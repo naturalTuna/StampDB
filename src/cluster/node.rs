@@ -397,10 +397,34 @@ impl Heartbeats {
     /// Tells the witness every `interval` that the standby `name` is
     /// alive, with the WAL position `flushed` returns.
     pub fn start(
-        mut client: WitnessClient,
+        client: WitnessClient,
         name: String,
         interval: Duration,
         flushed: impl Fn() -> Lsn + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::run(client, name, interval, "standby", move |c, name| {
+            c.heartbeat(name, flushed())
+        })
+    }
+
+    /// Tells the witness every `interval` that the reader `name` on the
+    /// writer's shared storage is alive.
+    pub fn start_reader(
+        client: WitnessClient,
+        name: String,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::run(client, name, interval, "reader", |c, name| {
+            c.reader_heartbeat(name)
+        })
+    }
+
+    fn run(
+        mut client: WitnessClient,
+        name: String,
+        interval: Duration,
+        what: &'static str,
+        beat: impl Fn(&mut WitnessClient, &str) -> Result<Heartbeat, ClientError> + Send + 'static,
     ) -> io::Result<Self> {
         let shared = Arc::new(BeatShared::default());
         let thread = {
@@ -410,7 +434,7 @@ impl Heartbeats {
                 .spawn(move || {
                     let mut failing = false;
                     while !shared.stop.load(Ordering::SeqCst) {
-                        match client.heartbeat(&name, flushed()) {
+                        match beat(&mut client, &name) {
                             Ok(Heartbeat::Leader { .. }) => failing = false,
                             Ok(Heartbeat::Promote {
                                 epoch,
@@ -431,7 +455,7 @@ impl Heartbeats {
                                         "LOG",
                                         None,
                                         &format!(
-                                            "witness heartbeat failed: {e}; this standby is \
+                                            "witness heartbeat failed: {e}; this {what} is \
                                              not promoted automatically until it succeeds"
                                         ),
                                     );
@@ -731,5 +755,42 @@ mod tests {
             c.renew("b", 2, &[]).unwrap(),
             Renewal::Granted { epoch: 2, .. }
         ));
+    }
+    #[test]
+    fn a_reader_is_ordered_to_lead_before_a_synchronous_standby() {
+        let t = tempfile::tempdir().unwrap();
+        let w = Witness::start(t.path(), &config(0, 300, 100), SECRET.to_vec()).unwrap();
+        let mut a = client(&w);
+        assert!(matches!(
+            a.renew("a", 0, &["b".to_owned()]).unwrap(),
+            Renewal::Granted { epoch: 1, .. }
+        ));
+        let standby = Heartbeats::start(client(&w), "b".into(), Duration::from_millis(20), || {
+            Lsn(100)
+        })
+        .unwrap();
+        let reader =
+            Heartbeats::start_reader(client(&w), "r".into(), Duration::from_millis(20)).unwrap();
+        // The writer stops renewing: the reader gets the order once the
+        // lease and its margin have run out.
+        let start = Instant::now();
+        let p = loop {
+            if let Some(p) = reader.promotion() {
+                break p;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "no promotion");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(start.elapsed() >= Duration::from_millis(300), "too early");
+        assert_eq!((p.epoch, p.time), (2, Duration::from_millis(300)));
+        assert_eq!(standby.promotion(), None);
+        assert_eq!(w.state().leader, "r");
+        // The reader's first renewal, on the heartbeats' connection.
+        let mut c = reader.stop().unwrap();
+        assert!(matches!(
+            c.renew("r", 2, &[]).unwrap(),
+            Renewal::Granted { epoch: 2, .. }
+        ));
+        assert_eq!(standby.promotion(), None);
     }
 }

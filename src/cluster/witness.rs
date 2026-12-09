@@ -7,6 +7,7 @@
 //! witness → writer   Lease { epoch, time }      granted
 //!                    Leader { epoch, leader }   somebody else leads
 //! standby → witness  Beat { name, flushed }
+//! reader  → witness  Beat { name, reader }      on the writer's storage
 //! witness → standby  Leader { epoch, leader }   nothing to do
 //!                    Promote { epoch, time }    take over at this epoch
 //! ```
@@ -296,6 +297,8 @@ struct Seen {
     name: String,
     flushed: Lsn,
     at: Instant,
+    /// A reader on the writer's shared storage.
+    reader: bool,
 }
 
 /// The witness's decisions. Every method takes the current time, and
@@ -450,6 +453,28 @@ impl Core {
     /// flushed more WAL; the new epoch and leader are durable before the
     /// answer goes out.
     pub fn beat(&mut self, conn: u64, name: &str, flushed: Lsn, now: Instant) -> io::Result<Msg> {
+        self.candidate(conn, name, flushed, false, now)
+    }
+
+    /// The heartbeat of a reader on the writer's shared storage (step
+    /// 22). Once the leader's lease has run out the first reader to ask
+    /// is told to promote: the storage it takes over has every commit of
+    /// the old leader, so neither the sync list nor a WAL position
+    /// matters. A standby, whose own copy may lack the last commits and
+    /// which would leave the shared storage and its readers behind, is
+    /// promoted only when no reader has heartbeated within a lease time.
+    pub fn reader_beat(&mut self, conn: u64, name: &str, now: Instant) -> io::Result<Msg> {
+        self.candidate(conn, name, Lsn::INVALID, true, now)
+    }
+
+    fn candidate(
+        &mut self,
+        conn: u64,
+        name: &str,
+        flushed: Lsn,
+        reader: bool,
+        now: Instant,
+    ) -> io::Result<Msg> {
         if !valid_name(name) {
             return Ok(Msg::Error {
                 message: format!("invalid node name \"{name}\""),
@@ -461,6 +486,7 @@ impl Core {
                 name: name.to_owned(),
                 flushed,
                 at: now,
+                reader,
             },
         );
         if !self.leader_expired(now) {
@@ -482,7 +508,7 @@ impl Core {
                 time_ms: self.time_ms(),
             });
         }
-        if !self.eligible(name) {
+        if !reader && !self.eligible(name) {
             if !self.warned {
                 self.warned = true;
                 log(
@@ -498,7 +524,7 @@ impl Core {
             }
             return Ok(self.leader_msg());
         }
-        if let Some(end) = self.resigned.filter(|&end| flushed < end) {
+        if let Some(end) = self.resigned.filter(|&end| !reader && flushed < end) {
             // Promoting it would lose the end of the old leader's WAL,
             // and the old leader could not follow it.
             if !self.warned {
@@ -515,15 +541,15 @@ impl Core {
             }
             return Ok(self.leader_msg());
         }
-        let ahead = self.standbys.iter().any(|(&c, s)| {
-            c != conn
-                && s.name != name
-                && s.flushed > flushed
-                && now.saturating_duration_since(s.at) <= self.lease_time
-                && self.eligible(&s.name)
-        });
+        let ahead = !reader
+            && self.standbys.iter().any(|(&c, s)| {
+                c != conn
+                    && s.name != name
+                    && now.saturating_duration_since(s.at) <= self.lease_time
+                    && (s.reader || (s.flushed > flushed && self.eligible(&s.name)))
+            });
         if ahead {
-            // That standby is promoted at its next heartbeat.
+            // That reader or standby is promoted at its next heartbeat.
             return Ok(self.leader_msg());
         }
         let next = State {
@@ -535,14 +561,25 @@ impl Core {
             "LOG",
             None,
             &format!(
-                "the lease of leader {} has expired: promoting {name} (flushed {flushed}) to \
-                 lead epoch {}",
-                self.state.leader, next.epoch
+                "the lease of leader {} has expired: promoting {} to lead epoch {}",
+                self.state.leader,
+                if reader {
+                    format!("reader {name}")
+                } else {
+                    format!("{name} (flushed {flushed})")
+                },
+                next.epoch
             ),
         );
         self.state = next;
         self.granted = Some(now);
-        self.sync.clear();
+        if !reader {
+            self.sync.clear();
+        }
+        // After a reader's promotion the list stays until its first
+        // renewal, which it sends before it writes anything: if the
+        // reader fails before that (the shared storage is what broke),
+        // the old leader's synchronous standby still has every commit.
         self.warned = false;
         self.resigned = None;
         self.standbys.remove(&conn);
@@ -797,7 +834,14 @@ fn serve(shared: &Shared, id: u64, mut stream: TcpStream) -> std::result::Result
             let now = Instant::now();
             match &request {
                 Msg::Renew { name, epoch, sync } => core.renew(name, *epoch, sync, now),
-                Msg::Beat { name, flushed } => core.beat(id, name, *flushed, now),
+                Msg::Beat {
+                    name,
+                    flushed,
+                    reader: false,
+                } => core.beat(id, name, *flushed, now),
+                Msg::Beat {
+                    name, reader: true, ..
+                } => core.reader_beat(id, name, now),
                 Msg::Resign {
                     name,
                     epoch,
@@ -1116,6 +1160,98 @@ mod tests {
         w.beat(2, "c", Lsn(200), late - secs(1)).unwrap();
         assert_eq!(w.beat(2, "c", Lsn(200), late).unwrap(), leader(1, "a"));
         assert_eq!(w.beat(1, "b", Lsn(100), late).unwrap(), promote(2));
+    }
+
+    #[test]
+    fn a_reader_is_promoted_before_any_standby() {
+        let t0 = Instant::now();
+        let late = t0 + secs(12);
+        let t = tempfile::tempdir().unwrap();
+        let mut w = Core::open(t.path(), &cfg(), t0).unwrap();
+        // The reader r is not in the sync list, and never is.
+        w.renew("a", 0, &names(&["b"]), t0).unwrap();
+        assert_eq!(w.reader_beat(3, "r", t0 + secs(1)).unwrap(), leader(1, "a"));
+        // Not before the lease and its margin have run out.
+        assert_eq!(
+            w.reader_beat(3, "r", late - secs(1)).unwrap(),
+            leader(1, "a")
+        );
+        // The synchronous standby asks first, but a reader is alive.
+        assert_eq!(w.beat(1, "b", Lsn(100), late).unwrap(), leader(1, "a"));
+        assert_eq!(w.reader_beat(3, "r", late).unwrap(), promote(2));
+        assert_eq!(
+            *w.state(),
+            State {
+                epoch: 2,
+                leader: "r".into()
+            }
+        );
+        // The other candidates are told who leads; the new leader renews.
+        assert_eq!(w.reader_beat(4, "q", late).unwrap(), leader(2, "r"));
+        assert_eq!(w.beat(1, "b", Lsn(100), late).unwrap(), leader(2, "r"));
+        assert_eq!(w.renew("r", 2, &[], late).unwrap(), lease(2));
+    }
+
+    #[test]
+    fn a_standby_is_promoted_once_the_readers_are_gone() {
+        let t0 = Instant::now();
+        let late = t0 + secs(12);
+
+        // The reader's connection closed (it died with the storage).
+        let t = tempfile::tempdir().unwrap();
+        let mut w = Core::open(t.path(), &cfg(), t0).unwrap();
+        w.renew("a", 0, &names(&["b"]), t0).unwrap();
+        w.reader_beat(3, "r", late - secs(1)).unwrap();
+        w.disconnect(3);
+        assert_eq!(w.beat(1, "b", Lsn(100), late).unwrap(), promote(2));
+
+        // The reader is silent for longer than a lease.
+        let t = tempfile::tempdir().unwrap();
+        let mut w = Core::open(t.path(), &cfg(), t0).unwrap();
+        w.renew("a", 0, &names(&["b"]), t0).unwrap();
+        w.reader_beat(3, "r", t0 + secs(1)).unwrap();
+        assert_eq!(w.beat(1, "b", Lsn(100), late).unwrap(), promote(2));
+
+        // A promoted reader that fails before its first renewal (the
+        // storage is what broke): once its own lease has run out, the
+        // old leader's synchronous standby follows.
+        let t = tempfile::tempdir().unwrap();
+        let mut w = Core::open(t.path(), &cfg(), t0).unwrap();
+        w.renew("a", 0, &names(&["b"]), t0).unwrap();
+        assert_eq!(w.reader_beat(3, "r", late).unwrap(), promote(2));
+        w.disconnect(3);
+        assert_eq!(
+            w.beat(1, "b", Lsn(100), late + secs(11)).unwrap(),
+            leader(2, "r")
+        );
+        assert_eq!(
+            w.beat(1, "b", Lsn(100), late + secs(13)).unwrap(),
+            promote(3)
+        );
+
+        // A promoted reader that renewed has written on its own: the
+        // standby is not synchronous to it.
+        let t = tempfile::tempdir().unwrap();
+        let mut w = Core::open(t.path(), &cfg(), t0).unwrap();
+        w.renew("a", 0, &names(&["b"]), t0).unwrap();
+        assert_eq!(w.reader_beat(3, "r", late).unwrap(), promote(2));
+        assert_eq!(w.renew("r", 2, &[], late).unwrap(), lease(2));
+        w.disconnect(3);
+        assert_eq!(
+            w.beat(1, "b", Lsn(100), late + secs(13)).unwrap(),
+            leader(2, "r")
+        );
+    }
+
+    #[test]
+    fn a_reader_takes_over_from_a_leader_that_shut_down() {
+        let t0 = Instant::now();
+        let t = tempfile::tempdir().unwrap();
+        let mut w = Core::open(t.path(), &cfg(), t0).unwrap();
+        w.renew("a", 0, &[], t0).unwrap();
+        assert_eq!(w.resign("a", 1, &[], Lsn(500)), leader(1, "a"));
+        // At once, and whatever the reader has read of the WAL.
+        assert_eq!(w.reader_beat(3, "r", t0 + secs(1)).unwrap(), promote(2));
     }
 
     #[test]

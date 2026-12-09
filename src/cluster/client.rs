@@ -203,9 +203,19 @@ impl WitnessClient {
 
     /// A standby's heartbeat with its flushed WAL position.
     pub fn heartbeat(&mut self, name: &str, flushed: Lsn) -> Result<Heartbeat, ClientError> {
+        self.beat(name, flushed, false)
+    }
+
+    /// The heartbeat of a reader on the writer's shared storage.
+    pub fn reader_heartbeat(&mut self, name: &str) -> Result<Heartbeat, ClientError> {
+        self.beat(name, Lsn::INVALID, true)
+    }
+
+    fn beat(&mut self, name: &str, flushed: Lsn, reader: bool) -> Result<Heartbeat, ClientError> {
         let request = Msg::Beat {
             name: name.to_owned(),
             flushed,
+            reader,
         };
         match self.call(&request)? {
             (_, Msg::Leader { epoch, leader }) => Ok(Heartbeat::Leader { epoch, leader }),

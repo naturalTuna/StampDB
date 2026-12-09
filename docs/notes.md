@@ -49,9 +49,16 @@ surviving instance).
   would recover the same WAL). A reader heartbeats from its start, also
   before it is attached or has snapshots: its promotion does not use its
   reader state.
-  Limit: if the shared storage itself is broken while readers are alive,
-  a reader is promoted first, fails, and the standby follows only after
-  that reader's lease has run out as well.
+  If the shared storage itself is broken while readers are alive, a
+  reader is promoted first and fails; the standby follows after that
+  reader's lease has run out as well. For that the witness keeps the old
+  leader's sync list across a reader's promotion until the reader's
+  first renewal, which the reader sends before it writes anything
+  (unit 3): a reader that never renewed has committed nothing the
+  standby lacks.
+  The role travels in the heartbeat: `Beat{name, flushed, reader}`.
+  A clean shutdown of the writer (resign) hands over to a reader at
+  once, like to a synchronous standby (r25).
 - Finding the new writer (unit 4): primary_address takes a list; a
   reader or standby tries the addresses in turn (libpq's multi-host
   connection strings; no address registry at the witness).
