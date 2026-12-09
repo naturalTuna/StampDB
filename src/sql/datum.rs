@@ -1,9 +1,9 @@
 //! Text input and output of values, matching PostgreSQL's type input and
 //! output functions (int4in/int4out, float8in/float8out, boolin/boolout,
-//! timestamp_in/timestamp_out, textin/textout).
+//! timestamp_in/timestamp_out, textin/textout, numeric_in/numeric_out).
 
 use super::error::{Result, SqlError, code};
-use crate::types::{DataType, TimestampMicros, Value};
+use crate::types::{DataType, Numeric, TimestampMicros, Value};
 
 /// The text form of a value as PostgreSQL sends it; `None` for NULL.
 pub fn format_value(v: &Value) -> Option<String> {
@@ -15,6 +15,7 @@ pub fn format_value(v: &Value) -> Option<String> {
         Value::Float8(f) => format_float8(*f),
         Value::Timestamp(t) => format_timestamp(*t),
         Value::Text(s) => s.clone(),
+        Value::Numeric(n) => n.to_string(),
     })
 }
 
@@ -314,6 +315,13 @@ pub fn parse_value(ty: DataType, s: &str) -> Result<Value> {
             }
             Value::Text(s.to_owned())
         }
+        DataType::Numeric(typmod) => {
+            let n = Numeric::parse(s)?;
+            Value::Numeric(match typmod {
+                Some((p, sc)) => n.apply_typmod(p, sc)?,
+                None => n,
+            })
+        }
     })
 }
 
@@ -462,5 +470,30 @@ mod tests {
         assert_eq!(format_value(&Value::Bool(true)).unwrap(), "t");
         assert_eq!(format_value(&Value::Int8(-5)).unwrap(), "-5");
         assert_eq!(format_value(&Value::Text("x y".into())).unwrap(), "x y");
+    }
+
+    #[test]
+    fn numeric_input_and_output() {
+        let t = DataType::Numeric(Some((5, 2)));
+        let v = parse_value(t, " 12.345 ").unwrap();
+        assert_eq!(format_value(&v).as_deref(), Some("12.35"));
+        assert_eq!(
+            parse_value(t, "1000").unwrap_err().code,
+            code::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+        assert_eq!(
+            parse_value(t, "Infinity").unwrap_err().code,
+            code::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+        let e = parse_value(DataType::Numeric(None), "1x").unwrap_err();
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (
+                code::INVALID_TEXT_REPRESENTATION,
+                "invalid input syntax for type numeric: \"1x\""
+            )
+        );
+        let v = parse_value(DataType::Numeric(None), "-0.10").unwrap();
+        assert_eq!(format_value(&v).as_deref(), Some("-0.10"));
     }
 }

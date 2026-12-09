@@ -389,8 +389,9 @@ fn successor(prefix: &[u8]) -> Bound<Vec<u8>> {
 
 fn key_type(t: DataType) -> DataType {
     match t {
-        // Same key encoding; avoids the length check on constants.
+        // Same key encoding; avoids the length/typmod check on constants.
         DataType::Varchar(_) => DataType::Text,
+        DataType::Numeric(_) => DataType::Numeric(None),
         t => t,
     }
 }

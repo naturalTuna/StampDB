@@ -11,7 +11,7 @@ use sqlparser::ast;
 use super::binder::parse_expr;
 use super::datum::{format_float8, format_timestamp};
 use super::error::{Result, SqlError, code};
-use crate::types::DataType;
+use crate::types::{DataType, Numeric};
 
 /// A parameter's declared type (from Parse), as far as it maps to ours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,7 @@ impl ParamType {
             701 => ParamType::Known(DataType::Float8),
             1043 => ParamType::Known(DataType::Varchar(None)),
             1114 => ParamType::Known(DataType::Timestamp),
+            1700 => ParamType::Known(DataType::Numeric(None)),
             _ => ParamType::Unknown,
         }
     }
@@ -115,6 +116,9 @@ pub fn decode_binary(ty: ParamType, b: &[u8]) -> Result<String> {
         },
         ParamType::Known(DataType::Timestamp) => {
             format_timestamp(i64::from_be_bytes(fixed(8)?.try_into().map_err(|_| bad())?))
+        }
+        ParamType::Known(DataType::Numeric(_)) => {
+            Numeric::from_binary(b).ok_or_else(bad)?.to_string()
         }
         ParamType::Known(DataType::Text | DataType::Varchar(_)) => String::from_utf8(b.to_vec())
             .map_err(|_| {
@@ -231,6 +235,12 @@ mod tests {
             "0.25"
         );
         assert_eq!(decode_binary(t(16), &[1]).unwrap(), "t");
+        let num = [0, 2, 0, 0, 0x40, 0, 0, 4, 0x04, 0xD2, 0x16, 0x2E];
+        assert_eq!(decode_binary(t(1700), &num).unwrap(), "-1234.5678");
+        assert_eq!(
+            decode_binary(t(1700), &num[..10]).unwrap_err().code,
+            "22P03"
+        );
         assert_eq!(decode_binary(t(25), "héllo".as_bytes()).unwrap(), "héllo");
         assert_eq!(
             decode_binary(t(1114), &0i64.to_be_bytes()).unwrap(),

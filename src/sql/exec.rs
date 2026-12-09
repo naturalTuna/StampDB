@@ -70,6 +70,11 @@ pub fn group_key(vals: &[Value], out: &mut Vec<u8>) {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
+            Value::Numeric(n) => {
+                // The index key form: self-delimiting, scale-independent.
+                out.push(7);
+                crate::access::btree::key::numeric_key(n, out);
+            }
         }
     }
 }

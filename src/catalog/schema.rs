@@ -213,6 +213,7 @@ pub fn sys_tables() -> [SysTable; 4] {
 pub fn type_to_oid(ty: DataType) -> (i32, i32) {
     let typmod = match ty {
         DataType::Varchar(Some(n)) => n as i32,
+        DataType::Numeric(Some((p, s))) => crate::types::numeric::typmod_encode(p, s),
         _ => -1,
     };
     (ty.oid() as i32, typmod)
@@ -228,6 +229,7 @@ pub fn oid_to_type(oid: i32, typmod: i32) -> Result<DataType> {
         701 => DataType::Float8,
         1043 => DataType::Varchar((typmod >= 0).then_some(typmod as u32)),
         1114 => DataType::Timestamp,
+        1700 => DataType::Numeric(crate::types::numeric::typmod_decode(typmod)),
         _ => return Err(CatalogError::Corrupt("unknown type oid")),
     })
 }
@@ -294,6 +296,9 @@ mod tests {
             DataType::Text,
             DataType::Varchar(None),
             DataType::Varchar(Some(30)),
+            DataType::Numeric(None),
+            DataType::Numeric(Some((10, 2))),
+            DataType::Numeric(Some((5, -3))),
         ] {
             let (oid, m) = type_to_oid(ty);
             assert_eq!(oid_to_type(oid, m).unwrap(), ty);

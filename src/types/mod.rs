@@ -9,6 +9,8 @@ pub mod varlena;
 
 use std::fmt;
 
+pub use numeric::{Numeric, NumericError};
+
 /// Errors from value validation and (de)serialization.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum TypeError {
@@ -38,6 +40,9 @@ pub enum TypeError {
 
     #[error("corrupt value: {0}")]
     Corrupt(&'static str),
+
+    #[error(transparent)]
+    Numeric(#[from] NumericError),
 }
 
 /// Result alias for this module.
@@ -57,6 +62,8 @@ pub enum DataType {
     Text,
     /// `VARCHAR(n)` limits the length in characters; `None` is unlimited.
     Varchar(Option<u32>),
+    /// `NUMERIC(precision, scale)`; `None` is unconstrained.
+    Numeric(Option<(i32, i32)>),
 }
 
 impl fmt::Display for DataType {
@@ -70,6 +77,8 @@ impl fmt::Display for DataType {
             DataType::Text => f.write_str("text"),
             DataType::Varchar(None) => f.write_str("character varying"),
             DataType::Varchar(Some(n)) => write!(f, "character varying({n})"),
+            DataType::Numeric(None) => f.write_str("numeric"),
+            DataType::Numeric(Some((p, s))) => write!(f, "numeric({p},{s})"),
         }
     }
 }
@@ -84,6 +93,7 @@ pub enum Value {
     Float8(f64),
     Timestamp(TimestampMicros),
     Text(String),
+    Numeric(Numeric),
 }
 
 impl Value {
@@ -100,6 +110,7 @@ impl Value {
             Value::Float8(_) => "float8",
             Value::Timestamp(_) => "timestamp",
             Value::Text(_) => "text",
+            Value::Numeric(_) => "numeric",
         }
     }
 }
@@ -115,6 +126,7 @@ impl DataType {
             DataType::Float8 => 701,
             DataType::Varchar(_) => 1043,
             DataType::Timestamp => 1114,
+            DataType::Numeric(_) => 1700,
         }
     }
 
@@ -124,7 +136,7 @@ impl DataType {
             DataType::Bool => Some(1),
             DataType::Int4 => Some(4),
             DataType::Int8 | DataType::Float8 | DataType::Timestamp => Some(8),
-            DataType::Text | DataType::Varchar(_) => None,
+            DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) => None,
         }
     }
 
@@ -152,6 +164,17 @@ impl DataType {
                 }
                 Ok(())
             }
+            (DataType::Numeric(typmod), Value::Numeric(n)) => {
+                // The SQL layer coerces to the typmod; here the value must
+                // already be in that form.
+                if let Some((p, s)) = typmod {
+                    let c = n.apply_typmod(*p, *s)?;
+                    if c.to_string() != n.to_string() {
+                        return Err(TypeError::Corrupt("numeric not coerced to its typmod"));
+                    }
+                }
+                Ok(())
+            }
             _ => Err(TypeError::TypeMismatch {
                 expected: *self,
                 found: v.kind(),
@@ -164,6 +187,7 @@ impl DataType {
         match (self.fixed_len(), v) {
             (Some(n), _) => n,
             (None, Value::Text(s)) => varlena::encoded_len(s.len()),
+            (None, Value::Numeric(n)) => varlena::encoded_len(n.encoded_len()),
             (None, _) => 0,
         }
     }
@@ -183,6 +207,11 @@ impl DataType {
             Value::Bool(b) => out.push(u8::from(*b)),
             Value::Float8(x) => out.extend_from_slice(&x.to_bits().to_le_bytes()),
             Value::Text(s) => varlena::encode(s.as_bytes(), out)?,
+            Value::Numeric(n) => {
+                let mut payload = Vec::with_capacity(n.encoded_len());
+                n.encode(&mut payload);
+                varlena::encode(&payload, out)?;
+            }
         }
         Ok(())
     }
@@ -202,13 +231,16 @@ impl DataType {
                 DataType::Int8 => Value::Int8(i64::from_le_bytes(arr8(b))),
                 DataType::Float8 => Value::Float8(f64::from_bits(u64::from_le_bytes(arr8(b)))),
                 DataType::Timestamp => Value::Timestamp(i64::from_le_bytes(arr8(b))),
-                DataType::Text | DataType::Varchar(_) => {
+                DataType::Text | DataType::Varchar(_) | DataType::Numeric(_) => {
                     return Err(TypeError::Corrupt("varlena type with fixed length"));
                 }
             };
             return Ok((v, n));
         }
         let (data, used) = varlena::decode(buf)?;
+        if let DataType::Numeric(_) = self {
+            return Ok((Value::Numeric(Numeric::decode(data)?), used));
+        }
         let s = std::str::from_utf8(data).map_err(|_| TypeError::InvalidUtf8)?;
         Ok((Value::Text(s.to_owned()), used))
     }
@@ -232,6 +264,18 @@ mod tests {
         assert_eq!(DataType::Float8.oid(), 701);
         assert_eq!(DataType::Varchar(Some(3)).oid(), 1043);
         assert_eq!(DataType::Timestamp.oid(), 1114);
+        assert_eq!(DataType::Numeric(None).oid(), 1700);
+    }
+
+    #[test]
+    fn numeric_typmod_must_be_applied() {
+        let t = DataType::Numeric(Some((4, 2)));
+        let n = |s: &str| Value::Numeric(Numeric::parse(s).unwrap());
+        t.validate(&n("12.30")).unwrap();
+        assert!(t.validate(&n("12.3")).is_err()); // not rounded to scale 2
+        assert!(t.validate(&n("123.00")).is_err());
+        DataType::Numeric(None).validate(&n("12.3")).unwrap();
+        assert!(DataType::Numeric(None).validate(&Value::Int4(1)).is_err());
     }
 
     #[test]
@@ -298,12 +342,21 @@ mod tests {
             any::<i64>().prop_map(|x| (DataType::Timestamp, Value::Timestamp(x))),
             "[^\u{0}]{0,300}".prop_map(|s| (DataType::Text, Value::Text(s))),
             "[^\u{0}]{0,20}".prop_map(|s| (DataType::Varchar(Some(20)), Value::Text(s))),
+            (any::<bool>(), "[0-9]{1,40}", "[0-9]{0,40}").prop_map(|(neg, i, f)| {
+                let s = format!("{}{i}.{f}", if neg { "-" } else { "" });
+                (
+                    DataType::Numeric(None),
+                    Value::Numeric(Numeric::parse(&s).unwrap()),
+                )
+            }),
+            Just((DataType::Numeric(None), Value::Numeric(Numeric::NaN))),
         ]
     }
 
     fn same(a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Float8(x), Value::Float8(y)) => x.to_bits() == y.to_bits(),
+            (Value::Numeric(x), Value::Numeric(y)) => x.to_string() == y.to_string(),
             _ => a == b,
         }
     }

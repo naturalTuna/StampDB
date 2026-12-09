@@ -9,7 +9,7 @@ use crate::buffer::BufferError;
 use crate::catalog::CatalogError;
 use crate::lock::LockError;
 use crate::txn::TransactionError;
-use crate::types::TypeError;
+use crate::types::{NumericError, TypeError};
 use crate::vacuum::VacuumError;
 
 /// SQLSTATE codes used by this crate (PostgreSQL's errcodes.txt).
@@ -158,9 +158,24 @@ impl From<HeapError> for SqlError {
     }
 }
 
+impl From<NumericError> for SqlError {
+    fn from(e: NumericError) -> Self {
+        let c = match e {
+            NumericError::InvalidSyntax(_) => code::INVALID_TEXT_REPRESENTATION,
+            NumericError::Overflow
+            | NumericError::FieldOverflow { .. }
+            | NumericError::FieldInfinity { .. } => code::NUMERIC_VALUE_OUT_OF_RANGE,
+            NumericError::DivisionByZero => code::DIVISION_BY_ZERO,
+            NumericError::Corrupt(_) => code::INTERNAL_ERROR,
+        };
+        Self::new(c, e.to_string())
+    }
+}
+
 impl From<TypeError> for SqlError {
     fn from(e: TypeError) -> Self {
         let c = match e {
+            TypeError::Numeric(n) => return n.into(),
             TypeError::StringTooLong { .. } => code::STRING_DATA_RIGHT_TRUNCATION,
             TypeError::NulInText | TypeError::InvalidUtf8 => code::CHARACTER_NOT_IN_REPERTOIRE,
             TypeError::ValueTooLarge { .. } => code::FEATURE_NOT_SUPPORTED,

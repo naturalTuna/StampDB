@@ -637,6 +637,71 @@ impl Numeric {
         }))
     }
 
+    /// PostgreSQL's binary send format (`numeric_send`): big-endian i16
+    /// ndigits, i16 weight, u16 sign, i16 dscale, then i16 digits.
+    pub fn to_binary(&self) -> Vec<u8> {
+        let (sign, weight, dscale, digits): (u16, i32, i32, &[u16]) = match self {
+            Numeric::NaN => (SIGN_NAN, 0, 0, &[]),
+            Numeric::PosInf => (SIGN_PINF, 0, 0, &[]),
+            Numeric::NegInf => (SIGN_NINF, 0, 0, &[]),
+            Numeric::Finite(f) => (
+                if f.neg { SIGN_NEG } else { SIGN_POS },
+                f.weight,
+                f.dscale,
+                &f.digits,
+            ),
+        };
+        let mut out = Vec::with_capacity(8 + 2 * digits.len());
+        // Lengths, weight and dscale are range-checked at construction.
+        out.extend_from_slice(&(digits.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(weight as i16).to_be_bytes());
+        out.extend_from_slice(&sign.to_be_bytes());
+        out.extend_from_slice(&(dscale as u16).to_be_bytes());
+        for d in digits {
+            out.extend_from_slice(&d.to_be_bytes());
+        }
+        out
+    }
+
+    /// Reads PostgreSQL's binary format (`numeric_recv`). Digits need not
+    /// be normalized; `None` for malformed input.
+    pub fn from_binary(b: &[u8]) -> Option<Numeric> {
+        let word = |i: usize| b.get(i..i + 2).map(|w| u16::from_be_bytes([w[0], w[1]]));
+        let ndigits = usize::from(word(0)?);
+        let weight = i32::from(word(2)? as i16);
+        let sign = word(4)?;
+        let dscale = i32::from(word(6)?);
+        if b.len() != 8 + 2 * ndigits {
+            return None;
+        }
+        match sign {
+            SIGN_NAN => return Some(Numeric::NaN),
+            SIGN_PINF => return Some(Numeric::PosInf),
+            SIGN_NINF => return Some(Numeric::NegInf),
+            SIGN_POS | SIGN_NEG => {}
+            _ => return None,
+        }
+        if dscale > DSCALE_MAX {
+            return None;
+        }
+        let mut limbs = Vec::with_capacity(ndigits);
+        for i in (0..ndigits).rev() {
+            let d = word(8 + 2 * i)?;
+            if u32::from(d) >= NBASE {
+                return None;
+            }
+            limbs.push(u32::from(d));
+        }
+        let ndigits = i32::try_from(ndigits).ok()?;
+        let d = Dec {
+            neg: sign == SIGN_NEG,
+            mag: Big { limbs },
+            exp: (weight - ndigits + 1) * DEC_DIGITS,
+        };
+        // PostgreSQL rounds to dscale here (digits beyond it are dropped).
+        d.round(dscale).into_numeric(dscale).ok()
+    }
+
     /// Sign, weight and normalized digits of a finite value (for the index
     /// key encoding); `None` for the special values.
     pub fn parts(&self) -> Option<(bool, i32, &[u16])> {
@@ -769,6 +834,20 @@ impl fmt::Display for Numeric {
         }
         out.write_str(&s)
     }
+}
+
+/// atttypmod of `NUMERIC(precision, scale)` (PostgreSQL's encoding).
+pub fn typmod_encode(precision: i32, scale: i32) -> i32 {
+    ((precision << 16) | (scale & 0x7ff)) + 4
+}
+
+/// (precision, scale) of an atttypmod; `None` for an unconstrained type.
+pub fn typmod_decode(typmod: i32) -> Option<(i32, i32)> {
+    if typmod < 4 {
+        return None;
+    }
+    let t = typmod - 4;
+    Some(((t >> 16) & 0xffff, ((t & 0x7ff) ^ 1024) - 1024))
 }
 
 /// PostgreSQL's `select_div_scale`: at least 16 significant digits and no
@@ -1374,6 +1453,39 @@ mod tests {
         assert!(Numeric::decode(&[0, 0, 0, 0, 0, 0]).is_err()); // leading zero digit
         assert!(Numeric::decode(&[0, 0x40, 0, 0]).is_err()); // negative zero
         assert!(Numeric::decode(&[0, 0x80, 0, 0]).is_err()); // bad sign bits
+    }
+
+    #[test]
+    fn binary_format_and_typmod() {
+        for s in [
+            "0",
+            "0.00",
+            "-1234.5678",
+            "1e-20",
+            "123456789012",
+            "NaN",
+            "-Infinity",
+        ] {
+            let v = n(s);
+            let b = v.to_binary();
+            assert_eq!(Numeric::from_binary(&b).unwrap().to_string(), v.to_string());
+        }
+        // numeric_send of -1234.5678: ndigits 2, weight 0, sign 0x4000, dscale 4.
+        assert_eq!(
+            n("-1234.5678").to_binary(),
+            [0, 2, 0, 0, 0x40, 0, 0, 4, 0x04, 0xD2, 0x16, 0x2E]
+        );
+        // Non-normalized digits (leading and trailing zero digits) are accepted.
+        let b = [0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0];
+        assert_eq!(Numeric::from_binary(&b).unwrap().to_string(), "7");
+        assert!(Numeric::from_binary(&[0, 1, 0, 0, 0, 0, 0, 0]).is_none()); // short
+        assert!(Numeric::from_binary(&[0, 1, 0, 0, 0, 0, 0, 0, 0x27, 0x10]).is_none()); // 10000
+        assert!(Numeric::from_binary(&[0, 0, 0, 0, 0x80, 0, 0, 0]).is_none()); // sign
+        for (p, sc) in [(10, 2), (5, -2), (3, 5), (1000, 1000), (1, -1000)] {
+            assert_eq!(typmod_decode(typmod_encode(p, sc)), Some((p, sc)));
+        }
+        assert_eq!(typmod_encode(10, 2), 655366); // SELECT atttypmod ... numeric(10,2)
+        assert_eq!(typmod_decode(-1), None);
     }
 
     #[test]

@@ -441,6 +441,10 @@ mod tests {
             any::<i64>().prop_map(|x| (DataType::Timestamp, Value::Timestamp(x))),
             "[^\u{0}]{0,200}".prop_map(|s| (DataType::Text, Value::Text(s))),
             "[^\u{0}]{0,8}".prop_map(|s| (DataType::Varchar(Some(8)), Value::Text(s))),
+            ("-?[0-9]{1,60}", "[0-9]{0,60}").prop_map(|(i, f)| {
+                let n = crate::types::Numeric::parse(&format!("{i}.{f}")).unwrap();
+                (DataType::Numeric(None), Value::Numeric(n))
+            }),
         ];
         (v, any::<bool>()).prop_map(|((t, v), null)| (t, if null { Value::Null } else { v }))
     }

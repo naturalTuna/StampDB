@@ -11,9 +11,14 @@
 //! | FLOAT8               | -0 → 0 and NaN → one NaN, then: positive → flip   |
 //! |                      | sign bit, negative → flip all bits (NaN greatest) |
 //! | TEXT/VARCHAR         | bytes + `0x00` (text never contains NUL; C order) |
+//! | NUMERIC              | class byte; finite non-zero values add the weight |
+//! |                      | (BE i16, sign flipped), digits as BE u16 of d + 1 |
+//! |                      | and `0x0000`; negative values invert those bytes  |
 //!
 //! Float semantics match PostgreSQL: -0 equals 0, NaN equals NaN and sorts
 //! above every other value. Decoding returns the normalized value.
+//! NUMERIC keys leave out the display scale (1.0 and 1.00 are one key, as in
+//! PostgreSQL's btree); decoding gives the smallest scale showing all digits.
 //!
 //! Index entries append the heap TID (block u32 BE, slot u16 BE) so every
 //! entry is unique and duplicates are ordered by TID.
@@ -21,7 +26,7 @@
 use crate::access::tuple::Tid;
 use crate::storage::page::BlockNumber;
 use crate::storage::slotted::SlotId;
-use crate::types::{DataType, TypeError, Value};
+use crate::types::{DataType, Numeric, TypeError, Value};
 
 /// Marker for a non-null attribute.
 const NOT_NULL: u8 = 0x01;
@@ -36,6 +41,14 @@ pub const TID_LEN: usize = 6;
 const SIGN64: u64 = 1 << 63;
 const SIGN32: u32 = 1 << 31;
 const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
+
+/// NUMERIC class bytes, in sort order.
+const NUM_NEG_INF: u8 = 0x01;
+const NUM_NEG: u8 = 0x02;
+const NUM_ZERO: u8 = 0x03;
+const NUM_POS: u8 = 0x04;
+const NUM_POS_INF: u8 = 0x05;
+const NUM_NAN: u8 = 0x06;
 
 /// Errors from key encoding and decoding.
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -85,6 +98,7 @@ pub fn encode_key(attrs: &[DataType], values: &[Value], out: &mut Vec<u8>) -> Re
                 out.extend_from_slice(s.as_bytes());
                 out.push(TEXT_END);
             }
+            Value::Numeric(n) => numeric_key(n, out),
         }
     }
     Ok(())
@@ -130,6 +144,7 @@ pub fn decode_key(attrs: &[DataType], buf: &[u8]) -> Result<(Vec<Value>, usize)>
                 let s = std::str::from_utf8(&rest[..end]).map_err(|_| TypeError::InvalidUtf8)?;
                 (Value::Text(s.to_owned()), end + 1)
             }
+            DataType::Numeric(_) => numeric_from_key(rest)?,
         };
         values.push(v);
         pos += used;
@@ -159,6 +174,71 @@ fn be_u64(b: &[u8]) -> Result<u64> {
     let mut a = [0u8; 8];
     a.copy_from_slice(b);
     Ok(u64::from_be_bytes(a))
+}
+
+/// Appends the key form of a NUMERIC (no null marker): equal values,
+/// whatever their display scale, give equal bytes.
+pub fn numeric_key(n: &Numeric, out: &mut Vec<u8>) {
+    let Some((neg, weight, digits)) = n.parts() else {
+        out.push(match n {
+            Numeric::NaN => NUM_NAN,
+            Numeric::PosInf => NUM_POS_INF,
+            _ => NUM_NEG_INF,
+        });
+        return;
+    };
+    if digits.is_empty() {
+        out.push(NUM_ZERO);
+        return;
+    }
+    out.push(if neg { NUM_NEG } else { NUM_POS });
+    let start = out.len();
+    // weight fits i16 for every stored value
+    out.extend_from_slice(&((weight as i16 as u16) ^ 0x8000).to_be_bytes());
+    for &d in digits {
+        out.extend_from_slice(&(d + 1).to_be_bytes());
+    }
+    out.extend_from_slice(&[0, 0]);
+    if neg {
+        for b in &mut out[start..] {
+            *b = !*b;
+        }
+    }
+}
+
+fn numeric_from_key(rest: &[u8]) -> Result<(Value, usize)> {
+    let class = *rest.first().ok_or(KeyError::Truncated)?;
+    let special = |n| Ok((Value::Numeric(n), 1));
+    let neg = match class {
+        NUM_NEG_INF => return special(Numeric::NegInf),
+        NUM_POS_INF => return special(Numeric::PosInf),
+        NUM_NAN => return special(Numeric::NaN),
+        NUM_ZERO => return special(Numeric::zero()),
+        NUM_NEG => true,
+        NUM_POS => false,
+        _ => return Err(KeyError::Corrupt("numeric class")),
+    };
+    let flip = if neg { 0xFFFF } else { 0 };
+    let mut words = rest[1..].chunks(2).map(|c| match c {
+        [a, b] => Ok(u16::from_be_bytes([*a, *b]) ^ flip),
+        _ => Err(KeyError::Truncated),
+    });
+    let weight = i32::from((words.next().ok_or(KeyError::Truncated)?? ^ 0x8000) as i16);
+    let mut digits = Vec::new();
+    loop {
+        match words.next().ok_or(KeyError::Truncated)?? {
+            0 => break,
+            d => digits.push(d - 1),
+        }
+    }
+    let used = 1 + 2 * (digits.len() + 2);
+    let n = Numeric::from_parts(neg, weight, digits, 0)
+        .map_err(|_| KeyError::Corrupt("numeric digits"))?;
+    let scale = n.natural_dscale();
+    let n = n
+        .round(scale)
+        .map_err(|_| KeyError::Corrupt("numeric scale"))?;
+    Ok((Value::Numeric(n), used))
 }
 
 fn float_key(x: f64) -> u64 {
@@ -212,6 +292,7 @@ mod tests {
                 (false, false) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
             },
             (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+            (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
             _ => panic!("mixed types"),
         }
     }
@@ -271,6 +352,43 @@ mod tests {
         assert!(
             enc(&t2, &[Value::Text("a".into()), Value::Int4(i32::MAX)])
                 < enc(&t2, &[Value::Text("ab".into()), Value::Int4(i32::MIN)])
+        );
+    }
+
+    #[test]
+    fn numeric_order_prefixes_and_scale() {
+        let t = [DataType::Numeric(None), DataType::Int4];
+        let n = |s: &str| Value::Numeric(Numeric::parse(s).unwrap());
+        let k = |s: &str, i: i32| enc(&t, &[n(s), Value::Int4(i)]);
+        let ordered = [
+            "-Infinity",
+            "-10000",
+            "-1.50001",
+            "-1.5",
+            "-0.0001",
+            "0",
+            "0.00001",
+            "1.5",
+            "1.50001",
+            "9999",
+            "10000",
+            "Infinity",
+            "NaN",
+        ];
+        for w in ordered.windows(2) {
+            // The second attribute must not decide between different numerics.
+            assert!(k(w[0], i32::MAX) < k(w[1], i32::MIN), "{} < {}", w[0], w[1]);
+        }
+        assert_eq!(k("1.5", 0), k("1.500", 0));
+        let (v, used) = decode_key(&t, &k("-12.500", 7)).unwrap();
+        assert_eq!(used, k("-12.500", 7).len());
+        assert_eq!(v[0], n("-12.5"));
+        let Value::Numeric(d) = &v[0] else { panic!() };
+        assert_eq!(d.to_string(), "-12.5");
+        assert!(matches!(decode_key(&t, &[1, 9]), Err(KeyError::Corrupt(_))));
+        assert_eq!(
+            decode_key(&t, &[1, 4, 0x80, 0, 0, 2]),
+            Err(KeyError::Truncated)
         );
     }
 
@@ -336,6 +454,17 @@ mod tests {
             .prop_map(Value::Float8)
             .boxed(),
             DataType::Text | DataType::Varchar(_) => "[^\u{0}]{0,6}".prop_map(Value::Text).boxed(),
+            DataType::Numeric(_) => prop_oneof![
+                8 => (any::<bool>(), "[0-9]{1,12}", "[0-9]{0,12}").prop_map(|(neg, i, f)| {
+                    let s = format!("{}{i}.{f}", if neg { "-" } else { "" });
+                    Numeric::parse(&s).unwrap()
+                }),
+                1 => Just(Numeric::NaN),
+                1 => Just(Numeric::PosInf),
+                1 => Just(Numeric::NegInf),
+            ]
+            .prop_map(Value::Numeric)
+            .boxed(),
         };
         prop_oneof![9 => v, 1 => Just(Value::Null)].boxed()
     }
@@ -349,6 +478,7 @@ mod tests {
                 Just(DataType::Bool),
                 Just(DataType::Float8),
                 Just(DataType::Text),
+                Just(DataType::Numeric(None)),
             ],
             1..4,
         )

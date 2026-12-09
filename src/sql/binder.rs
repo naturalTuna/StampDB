@@ -2822,6 +2822,7 @@ fn data_type_name(t: &ast::DataType) -> Option<&'static str> {
         DataType::Timestamp => "timestamp",
         DataType::Text => "text",
         DataType::Varchar(_) => "varchar",
+        DataType::Numeric(_) => "numeric",
     })
 }
 

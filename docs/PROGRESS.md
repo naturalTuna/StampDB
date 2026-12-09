@@ -18,7 +18,7 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-0. **진행 중: 23번 NUMERIC** (로드맵 이후 첫 항목, 사용자가 선택). 세부 설계는 DESIGN r31. 단위: (1) `types::numeric` 값·연산 모듈 — 완료, (2) 저장 계층 연결(DataType/Value, heap, B+Tree 키, 카탈로그 typmod, 와이어) — 다음, (3) SQL 연결(리터럴, 승격, 캐스트, 연산자, sum/avg, slt).
+0. **진행 중: 23번 NUMERIC** (로드맵 이후 첫 항목, 사용자가 선택). 세부 설계는 DESIGN r31. 단위: (1) `types::numeric` 값·연산 모듈 — 완료, (2) 저장 계층 연결(DataType/Value, heap, B+Tree 키, 카탈로그 typmod, 와이어 text/binary, 파라미터 OID 1700, GROUP BY 키) — 완료, (3) SQL 연결(리터럴, 승격, 캐스트, 연산자, sum/avg, FK의 정수↔numeric 호환, slt) — 다음. 단위 2까지는 SQL에서 numeric을 쓸 수 없다(바인더가 0A000). NumericError의 DETAIL은 SqlError에 DETAIL 필드가 없어 보내지 않는다.
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 22번까지 끝났다).
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
