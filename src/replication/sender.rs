@@ -681,8 +681,9 @@ fn notify_reader(
         let told = Lsn(peer.sent.load(Ordering::SeqCst));
         let flushed = wal.wait_flushed(told, POLL);
         if flushed > told || last_send.is_none_or(|t| t.elapsed() >= cfg.keepalive) {
-            write_msg(s, &Msg::Keepalive { flushed, epoch })?;
+            // Published before the write, as in the standby loop.
             peer.sent.store(flushed.0, Ordering::SeqCst);
+            write_msg(s, &Msg::Keepalive { flushed, epoch })?;
             last_send = Some(Instant::now());
         }
     }
@@ -808,15 +809,14 @@ fn stream_wal(shared: &Shared, id: u64, peer: &Peer, s: &mut TcpStream) -> Resul
                 break;
             }
             let len = chunk.len() as u64;
-            write_msg(
-                s,
-                &Msg::Wal {
-                    start: sent,
-                    data: chunk,
-                },
-            )?;
+            let start = sent;
             sent = Lsn(sent.0 + len);
+            // Published before the write: the standby may answer (and the
+            // feedback thread record its flush) before write_msg returns,
+            // and the status must never show flushed beyond sent. A failed
+            // write ends the connection and removes the peer.
             peer.sent.store(sent.0, Ordering::SeqCst);
+            write_msg(s, &Msg::Wal { start, data: chunk })?;
             last_send = Instant::now();
         }
         if stopping {
