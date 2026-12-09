@@ -437,6 +437,90 @@ fn transaction_blocks() {
 }
 
 #[test]
+fn implicit_transactions() {
+    let db = db();
+    let mut s = db.session();
+    let mut other = db.session();
+    ok(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+
+    // An error rolls back the statements before it in the same message,
+    // and leaves the session idle (not a failed block).
+    let e = fails(&mut s, "INSERT INTO t VALUES (1); INSERT INTO t VALUES (1)");
+    assert_eq!(e.code, code::UNIQUE_VIOLATION);
+    assert_eq!(s.status(), 'I');
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), rows(&[&["0"]]));
+
+    // Later statements see earlier ones; nothing is visible to others
+    // until the message ends.
+    assert_eq!(
+        q(&mut s, "INSERT INTO t VALUES (1); SELECT count(*) FROM t"),
+        rows(&[&["1"]])
+    );
+    assert_eq!(q(&mut other, "SELECT count(*) FROM t"), rows(&[&["1"]]));
+    s.begin_group(false);
+    s.run(&super::session::parse("INSERT INTO t VALUES (2)").unwrap()[0])
+        .unwrap();
+    assert_eq!(s.status(), 'T');
+    assert_eq!(q(&mut other, "SELECT count(*) FROM t"), rows(&[&["1"]]));
+    s.end_group(true).unwrap();
+    assert_eq!(s.status(), 'I');
+    assert_eq!(q(&mut other, "SELECT count(*) FROM t"), rows(&[&["2"]]));
+
+    // COMMIT and ROLLBACK end the implicit transaction with a warning;
+    // what follows starts a new one.
+    let r = s
+        .execute("INSERT INTO t VALUES (3); ROLLBACK; INSERT INTO t VALUES (4)")
+        .unwrap();
+    assert_eq!(
+        r[1].notices,
+        ["WARNING: there is no transaction in progress"]
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id FROM t ORDER BY id"),
+        rows(&[&["1"], &["2"], &["4"]])
+    );
+    assert!(
+        s.execute("INSERT INTO t VALUES (5); COMMIT; INSERT INTO t VALUES (5)")
+            .is_err()
+    );
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), rows(&[&["4"]]));
+
+    // BEGIN turns it into a block that outlives the message.
+    let r = s.execute("INSERT INTO t VALUES (6); BEGIN").unwrap();
+    assert_eq!(r[1].tag, "BEGIN");
+    assert_eq!(s.status(), 'T');
+    ok(&mut s, "INSERT INTO t VALUES (7)");
+    ok(&mut s, "ROLLBACK");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), rows(&[&["4"]]));
+
+    // SET TRANSACTION in a multi-statement message applies to it.
+    assert_eq!(
+        q(
+            &mut s,
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SHOW transaction_isolation"
+        ),
+        rows(&[&["repeatable read"]])
+    );
+
+    // Commands that cannot run in a block are refused in a
+    // multi-statement message, even first, and roll back the rest.
+    for sql in [
+        "VACUUM t; SELECT 1",
+        "INSERT INTO t VALUES (8); VACUUM t",
+        "SELECT 1; SELECT tidemark_base_backup('x')",
+    ] {
+        assert_eq!(
+            fails(&mut s, sql).code,
+            code::ACTIVE_SQL_TRANSACTION,
+            "{sql}"
+        );
+        assert_eq!(s.status(), 'I');
+    }
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), rows(&[&["4"]]));
+    ok(&mut s, "VACUUM t");
+}
+
+#[test]
 fn ddl_statements() {
     let db = db();
     let mut s = db.session();

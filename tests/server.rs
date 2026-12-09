@@ -504,6 +504,37 @@ fn extended_query_protocol() {
     assert_eq!(m[2], "Z E");
     assert_eq!(show(&c.query("ROLLBACK")), ["C ROLLBACK", "Z I"]);
     assert_eq!(show(&c.query("SELECT count(*) FROM t"))[1], "D 3");
+
+    // Outside a block, Executes up to Sync share an implicit transaction:
+    // the error rolls back the insert of 4 before it, and other sessions
+    // see nothing until Sync commits.
+    let exec_ins = |c: &mut Client, id: &str| {
+        c.send(F::Bind(Bind::new(
+            None,
+            Some("ins".into()),
+            vec![],
+            vec![Some(Bytes::from(id.to_owned()))],
+            vec![],
+        )));
+        c.send(F::Execute(Execute::new(None, 0)));
+    };
+    exec_ins(&mut c, "4");
+    exec_ins(&mut c, "1");
+    c.send(F::Sync(SyncMsg::new()));
+    let m = show(&c.until_ready());
+    assert!(m[3].starts_with("E 23505"), "{m:?}");
+    assert_eq!(m[4], "Z I");
+    let mut d = Client::connect(srv.addr);
+    exec_ins(&mut c, "4");
+    c.send(F::Flush(pgwire::messages::extendedquery::Flush::new()));
+    assert_eq!(
+        show(&[c.recv().unwrap(), c.recv().unwrap()]),
+        ["2", "C INSERT 0 1"]
+    );
+    assert_eq!(show(&d.query("SELECT count(*) FROM t"))[1], "D 3");
+    c.send(F::Sync(SyncMsg::new()));
+    assert_eq!(show(&c.until_ready()), ["Z I"]);
+    assert_eq!(show(&d.query("SELECT count(*) FROM t"))[1], "D 4");
 }
 
 #[test]

@@ -4,6 +4,9 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r32 (2026-12-09)
+  - [추가] tasks에 로드맵 이후 항목 24~29번(사용자 지시: PG 복제가 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 비교하는 방향): 묵시적 트랜잭션, SCRAM-SHA-256 인증, 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE, 문장 취소 + statement_timeout, 패키징, 비교 벤치마크.
+  - [수정] [프로토콜]: 블록 밖의 문장은 메시지 그룹(simple query 메시지 하나, extended는 Sync까지) 단위의 묵시적 트랜잭션을 공유한다 (24단계, PG와 같음). 이전의 "Execute마다 자동 커밋"을 대체.
 - r31 (2026-12-09)
   - [추가] NUMERIC 세부(23단계): PG NumericVar 표현과 정규화, 디스크는 PG long format, PG 18 numeric.c의 연산 규칙, 입력 문법(`_` 허용, 진법 접두사 제외), float8 변환, NUMERIC(p,s) typmod, 인덱스 키 인코딩(dscale 제외). decisions [데이터 타입] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
   - [추가] tasks에 로드맵 이후 항목 23번(NUMERIC).
@@ -240,7 +243,13 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   ParameterDescription은 지정된 타입, 지정되지 않았으면 text(25)로 알린다 (PG는 문맥에서 추론).
   근거: 바인더에 파라미터 타입 추론을 넣지 않고 PG의 unknown 리터럴 규칙을 재사용한다. 문장은 Bind마다 다시 바인딩·계획한다 (계획 캐시 없음).
 - Describe P의 결과 컬럼은 실행 없이 바인딩만 해서 구한다 (블록 안이면 그 트랜잭션, 아니면 버리는 트랜잭션).
-- extended query의 Execute도 simple query처럼 블록 밖이면 문장 단위 자동 커밋이다 (PG는 Sync까지 묵시적 트랜잭션 하나).
+- 묵시적 트랜잭션(r32): 블록 밖의 문장은 메시지 그룹(simple query 메시지 하나, extended는 첫 Execute부터 Sync까지)의 트랜잭션 하나를 공유하고, 그룹이 끝날 때 커밋한다 (PG와 같음).
+  - 그룹 안의 오류는 그때까지의 문장을 모두 롤백하고 세션을 idle로 돌린다 (명시 블록과 달리 실패 상태가 남지 않음). Bind/Describe 등 문장 밖의 오류도 같다.
+  - BEGIN은 묵시적 트랜잭션을 명시 블록으로 바꾼다. COMMIT/ROLLBACK은 그것을 끝내고 WARNING "there is no transaction in progress"를 낸다. 뒤 문장은 새 묵시적 트랜잭션이다.
+  - 여러 문장 메시지의 SET TRANSACTION은 그 묵시적 트랜잭션에 적용된다.
+  - VACUUM과 tidemark_base_backup()은 여러 문장 메시지 안(첫 문장이어도)이나 묵시적 트랜잭션이 열린 뒤에는 25001이다 (PG 17의 파이프라인 검사와 같은 효과).
+  - 트랜잭션이 필요 없는 문장(SET/SHOW/RESET, pg_switch_wal())은 묵시적 트랜잭션을 열지 않는다.
+  근거: 한 메시지로 보낸 문장들의 원자성은 클라이언트가 기대하는 의미이고, 드라이버의 파이프라인(여러 Execute 뒤 Sync 하나)도 이를 전제로 한다. 커밋 결과는 CommandComplete 뒤, ReadyForQuery 전에 정해진다 (PG와 같음; 커밋 실패는 ErrorResponse).
 
 [세션 설정] (r15)
 - SET/SHOW/RESET은 고정 목록만 받는다: lock_timeout, deadlock_timeout(SHOW만), application_name, client_encoding(UTF8만), DateStyle(ISO 계열만), TimeZone(UTC만), extra_float_digits(받기만 함, 출력은 항상 최단 표현), search_path(받기만 함), statement_timeout(0만), transaction_isolation(SHOW).
@@ -809,6 +818,12 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 
 [로드맵 이후]
 23. NUMERIC (base-10000, PG 18과 같은 연산 규칙, NUMERIC(p,s), 인덱스 키, sum/avg의 numeric 결과)
+24. 묵시적 트랜잭션 (simple query 메시지, extended의 Sync 단위)
+25. SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙
+26. 카탈로그 조회 뷰(자체 이름) + SHOW TABLES / DESCRIBE
+27. 문장 취소(CancelRequest) + statement_timeout
+28. 패키징 (정적 바이너리, Makefile의 make / make install)
+29. 비교 벤치마크 (같은 하드웨어에서 PG 등과 처리량, 복구 시간, 전환 RTO)
 </tasks>
 
 <rust_guidelines>

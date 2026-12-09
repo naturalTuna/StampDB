@@ -387,6 +387,14 @@ impl Conn {
                     Ok(())
                 }
                 F::Sync(_) => {
+                    // Sync ends the group: its implicit transaction
+                    // commits, or rolls back after an error (DESIGN r32).
+                    if let Err(e) = session.end_group(!skipping) {
+                        self.error(&e)?;
+                    }
+                    // pg_stat_activity: no longer in the implicit
+                    // transaction.
+                    session.end_statement();
                     skipping = false;
                     portals.remove("");
                     self.ready(session)?;
@@ -403,7 +411,8 @@ impl Conn {
             };
             if let Err(e) = r {
                 // Errors outside a statement (Bind, Describe, ...) also
-                // fail the open block, as in PostgreSQL.
+                // fail the open block or roll back the implicit
+                // transaction, as in PostgreSQL.
                 if session.status() == 'T' {
                     let _ = session.fail_block();
                 }
@@ -421,14 +430,22 @@ impl Conn {
                 self.send(B::EmptyQueryResponse(EmptyQueryResponse::new()))?;
             }
             Ok(stmts) => {
+                // The message's statements share an implicit transaction
+                // (DESIGN r32).
+                session.begin_group(stmts.len() > 1);
+                let mut ok = true;
                 for s in &stmts {
                     match session.run(s) {
                         Ok(r) => self.result(&r, Some(&[]), &[])?,
                         Err(e) => {
                             self.error(&e)?;
+                            ok = false;
                             break;
                         }
                     }
+                }
+                if let Err(e) = session.end_group(ok) {
+                    self.error(&e)?;
                 }
             }
         }
@@ -648,6 +665,7 @@ impl Conn {
                     .map_err(io_to_sql);
             };
             session.begin_statement(&p.sql);
+            session.begin_group(false);
             let r = session.run(stmt);
             session.end_statement();
             let r = r?;

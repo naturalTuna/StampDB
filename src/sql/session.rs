@@ -1,8 +1,11 @@
 //! Sessions: statement execution and transaction blocks (DESIGN r11).
 //!
-//! Outside a block every statement runs in its own transaction. After
-//! BEGIN, statements share one transaction; an error puts the block in the
-//! failed state where everything but COMMIT/ROLLBACK is refused (25P02).
+//! Outside a block the statements of one message group (a simple query
+//! message, or the extended protocol's messages up to Sync) share an
+//! implicit transaction, committed when the group ends and rolled back by
+//! any error in it (DESIGN r32). After BEGIN, statements share one
+//! transaction until COMMIT/ROLLBACK; an error puts the block in the failed
+//! state where everything but COMMIT/ROLLBACK is refused (25P02).
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -255,6 +258,7 @@ impl Database {
             user: "tidemark".to_owned(),
             database: "tidemark".to_owned(),
             pid: self.activity.register("tidemark", "tidemark"),
+            group: None,
         }
     }
 
@@ -328,6 +332,9 @@ impl QueryResult {
 #[derive(Debug)]
 enum State {
     Idle,
+    /// The implicit transaction of the open message group: ends with the
+    /// group (commit) or at the first error (rollback, back to `Idle`).
+    Implicit(Box<Transaction>),
     Block(Box<Transaction>),
     /// A block whose transaction failed (and was already aborted, which
     /// released its locks); waits for COMMIT or ROLLBACK.
@@ -344,6 +351,17 @@ pub struct Session {
     database: String,
     /// The session's number (pg_stat_activity.pid, BackendKeyData).
     pid: u32,
+    /// The open message group, if any (see [`Session::begin_group`]).
+    group: Option<Group>,
+}
+
+/// A message group: statements outside a block share an implicit
+/// transaction until the group ends.
+#[derive(Debug, Clone, Copy)]
+struct Group {
+    /// A simple query message with several statements: commands that
+    /// cannot run in a transaction block are refused even as the first.
+    multi: bool,
 }
 
 impl Drop for Session {
@@ -358,14 +376,46 @@ pub fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
 }
 
 impl Session {
-    /// Whether a transaction block is open (`T`) or failed (`E`), else
-    /// idle (`I`) — ReadyForQuery's status byte.
+    /// Whether a transaction is open (`T`: a block, or the implicit
+    /// transaction of an open message group) or a block failed (`E`),
+    /// else idle (`I`) — ReadyForQuery's status byte. A group's implicit
+    /// transaction ends with the group, so ReadyForQuery never shows it.
     pub fn status(&self) -> char {
         match self.state {
             State::Idle => 'I',
-            State::Block(_) => 'T',
+            State::Implicit(_) | State::Block(_) => 'T',
             State::Failed => 'E',
         }
+    }
+
+    /// Opens a message group (DESIGN r32): until [`Session::end_group`],
+    /// statements outside a block share one implicit transaction. `multi`:
+    /// a simple query message with several statements. Opening an open
+    /// group does nothing.
+    pub fn begin_group(&mut self, multi: bool) {
+        if self.group.is_none() {
+            self.group = Some(Group { multi });
+        }
+    }
+
+    /// Ends the message group: commits its implicit transaction if `ok`,
+    /// else rolls it back. An explicit block stays as it is.
+    pub fn end_group(&mut self, ok: bool) -> Result<()> {
+        self.group = None;
+        match std::mem::replace(&mut self.state, State::Idle) {
+            State::Implicit(t) if ok => Ok(t.commit()?),
+            State::Implicit(t) => Ok(t.abort()?),
+            other => {
+                self.state = other;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether a command that cannot run in a transaction block may run
+    /// now: outside any block, implicit or explicit.
+    fn outside_block(&self) -> bool {
+        matches!(self.state, State::Idle) && !self.group.is_some_and(|g| g.multi)
     }
 
     /// Sets who is connected (startup message `user` and `database`).
@@ -553,7 +603,8 @@ impl Session {
         Ok(())
     }
 
-    /// Runs every statement in `sql`, stopping at the first error.
+    /// Runs every statement in `sql` as one message group (as a simple
+    /// query message), stopping at the first error.
     pub fn execute(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
         let stmts = match parse(sql) {
             Ok(s) => s,
@@ -563,9 +614,13 @@ impl Session {
             }
         };
         self.begin_statement(sql);
-        let r = stmts.iter().map(|s| self.run(s)).collect();
+        self.begin_group(stmts.len() > 1);
+        let r: Result<Vec<QueryResult>> = stmts.iter().map(|s| self.run(s)).collect();
+        let ended = self.end_group(r.is_ok());
         self.end_statement();
-        r
+        let r = r?;
+        ended?;
+        Ok(r)
     }
 
     /// The result columns of `stmt` without running it (`None`: it
@@ -617,6 +672,14 @@ impl Session {
             State::Block(mut t) => {
                 let r = bind(self, &mut t);
                 self.state = State::Block(t);
+                if r.is_err() {
+                    self.fail()?;
+                }
+                r.map(Some)
+            }
+            State::Implicit(mut t) => {
+                let r = bind(self, &mut t);
+                self.state = State::Implicit(t);
                 if r.is_err() {
                     self.fail()?;
                 }
@@ -702,7 +765,91 @@ impl Session {
 
     fn run_kind(&mut self, kind: Kind<'_>) -> Result<QueryResult> {
         let state = std::mem::replace(&mut self.state, State::Idle);
+        let (state, kind) = match (state, kind) {
+            (State::Implicit(t), kind) => return self.run_implicit(t, kind),
+            (
+                State::Idle,
+                kind @ Kind::Utility(Utility::Vacuum { .. } | Utility::BaseBackup { .. }),
+            ) if !self.outside_block() => {
+                return Err(cannot_run_in_block(kind));
+            }
+            (State::Idle, Kind::Utility(Utility::SetTransaction(iso)))
+                if self.group.is_some_and(|g| g.multi) =>
+            {
+                // The implicit transaction of a multi-statement message
+                // starts with it, so SET TRANSACTION applies to it.
+                self.state = State::Implicit(Box::new(self.begin(Some(iso))));
+                return Ok(QueryResult::tag("SET"));
+            }
+            (State::Idle, kind) if self.group.is_some() && starts_implicit(&kind) => {
+                let mut t = self.begin(None);
+                let r = self.run_in(&mut t, &kind);
+                return match self.checked_for_conflict(&t, r) {
+                    Ok(r) => {
+                        t.next_command();
+                        self.state = State::Implicit(Box::new(t));
+                        Ok(r)
+                    }
+                    Err(e) => {
+                        t.abort()?;
+                        Err(e)
+                    }
+                };
+            }
+            (state, kind) => (state, kind),
+        };
+        self.run_explicit(state, kind)
+    }
+
+    /// A statement in the implicit transaction `t` of the open message
+    /// group. Any error rolls it back and leaves the session idle.
+    fn run_implicit(&mut self, t: Box<Transaction>, kind: Kind<'_>) -> Result<QueryResult> {
+        match kind {
+            Kind::Utility(Utility::Begin(iso)) => {
+                // BEGIN turns the implicit transaction into a block.
+                let mut t = t;
+                let ok = iso.is_none_or(|iso| t.set_isolation(iso));
+                self.state = State::Block(t);
+                if ok {
+                    Ok(QueryResult::tag("BEGIN"))
+                } else {
+                    self.fail()?;
+                    Err(SqlError::new(
+                        code::ACTIVE_SQL_TRANSACTION,
+                        "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+                    ))
+                }
+            }
+            Kind::Utility(Utility::Commit) => {
+                t.commit()?;
+                Ok(QueryResult::tag("COMMIT")
+                    .with_notice("WARNING: there is no transaction in progress"))
+            }
+            Kind::Utility(Utility::Rollback) => {
+                t.abort()?;
+                Ok(QueryResult::tag("ROLLBACK")
+                    .with_notice("WARNING: there is no transaction in progress"))
+            }
+            Kind::Utility(Utility::Vacuum { .. } | Utility::BaseBackup { .. }) => {
+                t.abort()?;
+                Err(cannot_run_in_block(kind))
+            }
+            kind => {
+                // Otherwise as in a block, except that a failure ends it.
+                let r = self.run_explicit(State::Block(t), kind);
+                self.state = match std::mem::replace(&mut self.state, State::Idle) {
+                    State::Block(t) => State::Implicit(t),
+                    State::Failed | State::Idle => State::Idle,
+                    State::Implicit(t) => State::Implicit(t),
+                };
+                r
+            }
+        }
+    }
+
+    fn run_explicit(&mut self, state: State, kind: Kind<'_>) -> Result<QueryResult> {
         match (state, kind) {
+            (State::Implicit(t), kind) => self.run_implicit(t, kind),
             (State::Failed, Kind::Utility(Utility::Commit | Utility::Rollback)) => {
                 Ok(QueryResult::tag("ROLLBACK"))
             }
@@ -925,13 +1072,15 @@ impl Session {
         })
     }
 
-    /// Aborts an open block's transaction, leaving the block failed.
+    /// Aborts an open block's transaction, leaving the block failed, or
+    /// rolls back the group's implicit transaction (back to idle).
     fn fail(&mut self) -> Result<()> {
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Block(t) => {
                 self.state = State::Failed;
                 t.abort()?;
             }
+            State::Implicit(t) => t.abort()?,
             other => self.state = other,
         }
         Ok(())
@@ -1350,6 +1499,35 @@ impl Session {
         }
         Ok(count)
     }
+}
+
+/// Whether `kind`, run outside a block in a message group, opens the
+/// group's implicit transaction: everything that needs a transaction.
+fn starts_implicit(kind: &Kind<'_>) -> bool {
+    match kind {
+        Kind::Plannable(_) => true,
+        Kind::Utility(u) => matches!(
+            u,
+            Utility::CreateTable { .. }
+                | Utility::DropTable { .. }
+                | Utility::CreateIndex { .. }
+                | Utility::DropIndex { .. }
+        ),
+    }
+}
+
+/// 25001 for a command that cannot run in a transaction block, implicit
+/// (a multi-statement message, or after other statements before Sync) or
+/// explicit.
+fn cannot_run_in_block(kind: Kind<'_>) -> SqlError {
+    let what = match kind {
+        Kind::Utility(Utility::Vacuum { .. }) => "VACUUM",
+        _ => "tidemark_base_backup()",
+    };
+    SqlError::new(
+        code::ACTIVE_SQL_TRANSACTION,
+        format!("{what} cannot run inside a transaction block"),
+    )
 }
 
 fn check_user_relation(oid: u32, name: &str) -> Result<()> {
