@@ -4,6 +4,7 @@
 //! [`varlena`] framing. Values are packed with no alignment padding and are
 //! decoded byte-wise.
 
+pub mod numeric;
 pub mod varlena;
 
 use std::fmt;

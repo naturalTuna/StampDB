@@ -4,6 +4,9 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r31 (2026-12-09)
+  - [추가] NUMERIC 세부(23단계): PG NumericVar 표현과 정규화, 디스크는 PG long format, PG 18 numeric.c의 연산 규칙, 입력 문법(`_` 허용, 진법 접두사 제외), float8 변환, NUMERIC(p,s) typmod, 인덱스 키 인코딩(dscale 제외). decisions [데이터 타입] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
+  - [추가] tasks에 로드맵 이후 항목 23번(NUMERIC).
 - r30 (2026-12-09)
   - [추가] reader 승격(22단계): witness 지시로 같은 프로세스에서 크래시 복구를 거쳐 writer로 기동, 새 timeline 없음, WAL의 EPOCH 레코드, witness의 reader heartbeat와 reader 우선 승격(대기 사본은 reader가 없을 때만), 승격 전 갱신으로 확인, primary_address 주소 목록과 Keepalive의 epoch로 새 writer 찾기. ha_and_backup_design [reader 승격] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
   - [수정] [전환과 fencing]의 "승격 시 timeline 증가"는 대기 사본 승격에 한정한다. r25의 "WAL의 epoch는 22번에서" 한계를 EPOCH 레코드로 해소.
@@ -251,6 +254,13 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 가변 길이 타입은 공통 varlena 형식(1바이트 또는 4바이트 길이 헤더, 외부 저장 포인터용 플래그 예약)으로 일반화한다.
 - NUMERIC은 9단계 이후 PG처럼 base-10000 digit 배열로 구현한다.
   근거: rust_decimal은 28자리 제한으로 PG와 결과가 달라 sqllogictest 비교가 깨진다.
+  - 표현은 PG의 NumericVar(부호, weight, dscale, base-10000 digit, NaN과 ±Infinity는 PG 14+와 같음)이다. digit은 정규화해(앞뒤 0 digit 없음) 비교와 해시는 dscale을 무시한다 (`1.0 = 1.00`).
+  - 디스크는 varlena 안에 PG의 long format(u16 부호|dscale, i16 weight, u16 digit, little endian)이다. short format은 두지 않는다.
+    근거: 작은 값에서 PG보다 2바이트 크지만 디코드 형식이 하나다.
+  - 연산은 PG 18 numeric.c를 따른다: 덧셈·뺄셈은 큰 dscale, 곱셈은 정확(dscale 합, 16383을 넘을 때만 반올림), 나눗셈은 select_div_scale(유효 자리 16 이상)로 자리를 정하고 0에서 먼 쪽으로 반올림, 나머지는 `x - trunc(x/y)*y`. 특수값은 PG의 표를 따른다.
+  - 구현은 base-10000 학교식 곱셈과 긴 나눗셈(몫 digit마다 이진 탐색)이다. PG와 같은 O(n²)이지만 상수배 느리다. 수만 자리끼리의 나눗셈은 느릴 수 있다.
+  - 입력은 PG 문법(PG 16+의 `_` 구분자 포함)이고 `0x`/`0o`/`0b` 접두사는 받지 않는다. float8 → numeric은 PG의 float8_numeric처럼 유효 15자리로 출력한 뒤 읽고, numeric → float8은 텍스트를 다시 읽는다.
+  - NUMERIC(p, s)는 p 1..1000, s -1000..1000(PG 15+)이고 atttypmod에 PG 인코딩 `((p << 16) | (s & 0x7ff)) + 4`로 저장한다.
 - 타입 OID는 PG 값으로 고정한다 (bool=16, int8=20, int4=23, text=25, float8=701, varchar=1043, timestamp=1114, numeric=1700).
   근거: RowDescription에 실려 드라이버가 해석하므로 PG와 같아야 한다.
 
@@ -296,6 +306,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: 동시성 하의 merge는 구현 난이도에 비해 OLTP 이득이 작다.
 - 키는 memcomparable 인코딩으로 저장하고 바이트 비교(memcmp)한다.
   속성마다 NULL 표시 바이트, 정수/TIMESTAMP는 부호 비트를 뒤집은 big-endian, FLOAT8은 -0과 NaN을 정규화한 뒤 순서 보존 변환(NaN이 가장 큼), TEXT는 원본 바이트 + 0x00 종료.
+  NUMERIC은 분류 바이트(-Inf, 음수, 0, 양수, +Inf, NaN) 뒤에 0이 아닌 유한 값이면 weight(부호 비트를 뒤집은 big-endian i16), digit마다 d + 1의 big-endian u16, 0x0000 종료를 쓰고 음수는 이 바이트를 모두 반전한다 (r31). dscale은 키에 넣지 않는다: 같은 값은 같은 키라 unique 인덱스는 1.0과 1.00을 중복으로 본다(PG와 같음). 키에서 복원한 값의 dscale은 digit을 모두 보이는 최소값이다.
   근거: B+Tree가 타입을 몰라도 되고 비교가 빠르다. C collation이므로 텍스트 바이트 순서가 곧 정렬 순서다. Oracle의 NUMBER/DATE 내부 형식과 같은 발상이다. heap과 인덱스의 키 형식이 다르고, NUMERIC도 같은 성질의 인코딩을 별도로 설계해야 하는 비용을 감수한다.
 - 엔트리 키 끝에 heap TID를 붙여 모든 엔트리를 고유하게 한다 (PG 12+ heapkeyspace, Oracle non-unique 인덱스와 동일).
   근거: vacuum이 지울 엔트리를 정확히 찾을 수 있고, 같은 키가 여러 페이지에 걸치는 경우를 따로 다루지 않아도 된다.
@@ -794,6 +805,9 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 20. writer의 flush 제약 + reader 지연 한도 관리
 21. running-xacts 기록과 reader 스냅샷, xmin 피드백
 22. writer 장애 시 reader 승격 (fencing 적용)
+
+[로드맵 이후]
+23. NUMERIC (base-10000, PG 18과 같은 연산 규칙, NUMERIC(p,s), 인덱스 키, sum/avg의 numeric 결과)
 </tasks>
 
 <rust_guidelines>
