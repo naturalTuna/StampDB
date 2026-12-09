@@ -671,6 +671,8 @@ struct Writer {
     flush: Arc<dyn FlushControl>,
     /// In ha mode: the thread renewing the writer lease.
     keeper: Option<LeaseKeeper>,
+    /// In ha mode: the epoch of that lease, which the start logs.
+    epoch: Option<u64>,
 }
 
 /// A writer lease that is being renewed.
@@ -736,6 +738,7 @@ fn writer(
             backend,
             flush: Arc::new(SingleModeFlush::new(FENCE)),
             keeper: None,
+            epoch: None,
         }));
     };
     let (_, data) = ControlFile::open(backend.clone(), Arc::new(FixedFence(FENCE)))
@@ -782,6 +785,7 @@ fn writer(
     }
     Ok(Some(Writer {
         backend: fenced,
+        epoch: Some(lease.epoch()),
         flush: Arc::new(LeaseFlush(lease)),
         keeper: Some(keeper),
     }))
@@ -797,6 +801,7 @@ fn primary(
         backend,
         flush,
         keeper,
+        epoch,
     }) = writer(dir, backend, &cfg, held)?
     else {
         log("LOG", None, "stopped before the writer lease was granted");
@@ -819,6 +824,7 @@ fn primary(
             cfg.shared_buffers,
             StartOptions {
                 keep_wal: archive.is_some(),
+                epoch,
             },
         )
         .map_err(|e| e.to_string())?,

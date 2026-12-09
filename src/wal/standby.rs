@@ -811,7 +811,10 @@ mod tests {
                 Arc::new(SingleModeFlush::new(FENCE)),
                 cfg(),
                 32,
-                StartOptions { keep_wal: true },
+                StartOptions {
+                    keep_wal: true,
+                    ..StartOptions::default()
+                },
             )
             .unwrap(),
         );

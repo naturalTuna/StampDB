@@ -6,6 +6,63 @@ moved into `DESIGN.md`.
 
 ## Open
 
+### Reader promotion (step 22) — proposals for DESIGN
+
+Chosen by recommendation; to be moved into `DESIGN.md` (r30) when the
+user says so. Compared with PolarDB for PostgreSQL (online promote of a
+replica on the shared storage) and Oracle RAC (instance recovery by a
+surviving instance).
+
+- What a promotion is: the witness orders a reader to lead the next
+  epoch; the reader ends reader mode and starts as a writer in the same
+  process, on the same shared directory, under the lease that came with
+  the order. The start is the normal one: crash recovery from the control
+  file's redo point, then the end-of-recovery checkpoint (like the
+  promoted standby, r22, which also goes through the normal start).
+  Trade-off: PolarDB keeps the replica's buffer pool and only replays the
+  WAL it has not applied (faster); here the RTO is the crash recovery
+  time (bounded by the checkpoint distance), and nothing new can go
+  wrong that a writer restart does not already exercise.
+- No new timeline: the shared WAL has one history and the new writer
+  continues it where recovery ends. A standby of the old writer stays a
+  valid prefix and follows the new writer without a timeline switch.
+  (PolarDB's promote of a shared-storage replica keeps the timeline too;
+  a PG standby promotion forks one because its WAL may diverge.)
+- Fencing is r25 unchanged: the witness orders the promotion only after
+  the old leader's lease and margin have run out, and a writer that was
+  frozen aborts at its next write. The shared control file now really is
+  the shared record of the epoch (DESIGN: "공유 control 파일").
+- Epoch in the WAL: a writer under a lease logs an EPOCH record (Xlog
+  rmgr, info 4, main data = epoch u64 LE, nothing to redo) at every
+  start, after recovery and before the end-of-recovery checkpoint. At
+  every start rather than only when the epoch changes: there is then no
+  crash window between the control file write and the record. A reader
+  keeps the highest epoch it has seen (control file at its start, then
+  the records). Use (unit 4): a reader does not count itself attached to
+  a writer whose epoch is older than that — a frozen old writer that
+  wakes up still answers on the network until its next write aborts it.
+- Candidates at the witness: a reader heartbeats like a standby, with
+  its role. A reader is always eligible (the shared storage has every
+  commit; the sync list is about standbys' private WAL) and is preferred:
+  a standby is promoted only when no reader has heartbeated within one
+  lease time. Among readers the first to ask after the expiry wins (they
+  would recover the same WAL). A reader heartbeats from its start, also
+  before it is attached or has snapshots: its promotion does not use its
+  reader state.
+  Limit: if the shared storage itself is broken while readers are alive,
+  a reader is promoted first, fails, and the standby follows only after
+  that reader's lease has run out as well.
+- Finding the new writer (unit 4): primary_address takes a list; a
+  reader or standby tries the addresses in turn (libpq's multi-host
+  connection strings; no address registry at the witness).
+- The old writer: started again as a writer it is refused by the
+  witness (another leader); it joins again with `--role reader`.
+- Units: (1) EPOCH record and the reader's writer epoch; (2) witness:
+  reader heartbeats and preference; (3) reader process: heartbeats,
+  promotion in the same process, process test with kill -9; (4) other
+  readers and the standby follow the new writer (address list, epoch
+  check), frozen-writer test; (5) docs.
+
 ### Reader snapshots and xmin feedback (step 21) — proposals for DESIGN
 
 Chosen by recommendation; to be moved into `DESIGN.md` when the user says

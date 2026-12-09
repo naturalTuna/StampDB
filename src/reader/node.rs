@@ -25,7 +25,7 @@
 //! (step 20) are what prevent it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,9 @@ struct Shared {
     stop: AtomicBool,
     progress: Mutex<Progress>,
     cv: Condvar,
+    /// The highest writer epoch seen: the control file's when the reader
+    /// started, then the EPOCH records of the WAL.
+    writer_epoch: AtomicU64,
 }
 
 /// Why a reader cannot answer a statement.
@@ -146,6 +149,15 @@ impl Follower {
                 if !was_ready && known.is_ready() {
                     log("LOG", None, &format!("reader has snapshots as of {start}"));
                 }
+            }
+            if let Some(epoch) = crate::wal::record_epoch(&d.record)
+                && shared.writer_epoch.fetch_max(epoch, Ordering::SeqCst) < epoch
+            {
+                log(
+                    "LOG",
+                    None,
+                    &format!("the WAL at {start} is written by the writer of epoch {epoch}"),
+                );
             }
             if is_checkpoint(&d.record)
                 && let Some(redo) = checkpoint_redo(&d.record)
@@ -227,6 +239,8 @@ impl Reader {
         let txn = Arc::new(ReaderTxnManager::new(pool.clone())?);
         let shared = Arc::new(Shared::default());
         shared.progress.lock().replayed = redo;
+        // The control file may be ahead of the WAL read from `redo`.
+        shared.writer_epoch.store(data.epoch, Ordering::SeqCst);
         let mut follower = Follower {
             pool: pool.clone(),
             replay: replay.clone(),
@@ -287,6 +301,12 @@ impl Reader {
     /// The timeline the reader follows.
     pub fn timeline(&self) -> u32 {
         self.timeline
+    }
+
+    /// The epoch of the newest writer the reader knows of (0 without
+    /// fencing): no writer of an older epoch may write any more.
+    pub fn writer_epoch(&self) -> u64 {
+        self.shared.writer_epoch.load(Ordering::SeqCst)
     }
 
     /// End of the last record taken in.
@@ -677,6 +697,44 @@ mod tests {
         assert!(rt.snapshot().running.is_empty());
         assert_eq!(rt.status(lost).unwrap(), XidStatus::Aborted);
         assert_eq!(rt.status(done).unwrap(), XidStatus::Committed);
+    }
+
+    #[test]
+    fn learns_the_writers_epoch_from_the_control_file_and_the_wal() {
+        use crate::wal::StartOptions;
+        let start = |mem: &Arc<MemBackend>, epoch| {
+            Engine::start_with(
+                mem.clone(),
+                Arc::new(SingleModeFlush::new(FENCE)),
+                cfg(),
+                512,
+                StartOptions {
+                    epoch: Some(epoch),
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let (mem, e) = writer();
+        let r0 = Reader::start(mem.clone(), cfg(), 32).unwrap();
+        assert_eq!(r0.writer_epoch(), 0, "no fencing");
+        drop(e);
+
+        // The record is before the redo point a new reader starts from:
+        // it has the epoch from the control file.
+        let e = start(&mem, 2);
+        let r = Reader::start(mem.clone(), cfg(), 32).unwrap();
+        assert_eq!(r.writer_epoch(), 2);
+        // A reader that was running reads the record.
+        caught_up(&e, &r0);
+        assert_eq!(r0.writer_epoch(), 2);
+
+        // Another node takes over at the next epoch and recovers.
+        drop(e);
+        let e = start(&mem, 3);
+        caught_up(&e, &r);
+        caught_up(&e, &r0);
+        assert_eq!((r.writer_epoch(), r0.writer_epoch()), (3, 3));
     }
 
     #[test]

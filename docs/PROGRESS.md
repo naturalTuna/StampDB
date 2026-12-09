@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 21번 완료)
+마지막 갱신: 2026-12-09 (3단계 22번 단위 1)
 
 ## 진행률
 
@@ -18,7 +18,7 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **다음은 3단계 22번(writer 장애 시 reader 승격, fencing 적용).** 새 단계이므로 `DESIGN.md`의 22번 tasks와 관련 decisions(fencing, writer/reader 조율; "WAL에 epoch를 남기는 것은 22번에서")를 읽고 설계와 단위 나눔을 먼저 제시한다. 21번은 끝났다(아래 "완료: 3단계 21번").
+1. **3단계 22번(writer 장애 시 reader 승격, fencing 적용) 진행 중: 단위 1/5 완료, 다음은 단위 2(witness의 reader heartbeat와 우선 승격).** 설계와 단위 나눔은 `docs/notes.md` "Reader promotion (step 22)"(추천대로 정함, DESIGN 반영 대기 r30), 단위별 상태는 아래 "진행 중: 3단계 22번".
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 22번으로 갱신 (아직 16번으로 적혀 있다).
 3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에, 20번의 것이 "Flush constraint and reader lag limit (step 20)"에, 21번의 것이 "Reader snapshots and xmin feedback (step 21)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번), r28(20번), r29(21번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
@@ -158,6 +158,14 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - (이 문서와 같은 커밋) reader/access/buffer/sql: 재생과 질의의 충돌. 재생은 질의를 기다리지 않고, 질의가 40001 "canceling statement due to conflict with recovery"로 실패한다(열린 블록은 실패 상태). (1) vacuum 충돌: heap PRUNE 레코드의 main data에 "지운 버전을 죽게 만든 가장 새로운 xid"(`heap::prune_conflict_xid`; 아무도 볼 수 없던 버전뿐이면 0)를 싣는다(레코드 형식 변경, redo는 무시). reader의 follow 스레드는 레코드를 적용하기 전에 xmin이 그 xid 이하인 열린 스냅샷을 표시하고(`KnownXids::conflict`/`has_conflict`), 세션은 문장이 끝난 뒤 표시를 확인한다(`Session::checked_for_conflict`; 새 스냅샷은 표시가 없다). (2) DROP 충돌: `WalIndex`가 삭제된 relation을 기억하고(`is_dropped`), `PageSource::dropped`/`LazyReplay::load`와 읽기 전용 풀의 `nblocks`가 그 relation과 없는 파일을 `BufferError::Dropped`로 거절한다(→ 40001). 재생은 pin된 버퍼를 건너뛰고 버린다(`BufferPool::discard_relation_buffers`; 이전에는 재생이 FATAL로 멈췄다). reader는 재생한 DROP의 파일 핸들을 닫는다(`StorageBackend::forget`). 테스트: heap 1개 확장(PRUNE 레코드의 xid), known xids 1개, 풀 1개, 인덱스 1개 확장, sql 2개(vacuum이 지운 행이 필요한 스냅샷의 실패와 새 스냅샷, DROP된 테이블과 pin된 페이지), tests/standby.rs 1개(두 프로세스: reader 스냅샷이 writer의 vacuum을 붙잡았다가 풀림, DROP 충돌 뒤에도 재생 계속). 프로세스 테스트가 찾은 문제: DROP 뒤에도 reader가 열어 둔 파일에서 옛 페이지를 읽어 옛 스냅샷이 0행을 돌려주었다(삭제된 relation을 기억해 거절하도록 고침).
 
 남은 단위: 없음. 설계 세부는 `docs/notes.md` "Reader snapshots and xmin feedback (step 21)"에 있고 DESIGN 반영 대기 중이다(r29).
+
+## 진행 중: 3단계 22번 (writer 장애 시 reader 승격)
+
+설계는 `docs/notes.md` "Reader promotion (step 22)": witness가 지시하면 reader가 같은 프로세스에서 일반 기동(크래시 복구)으로 writer가 된다, 새 timeline 없음, WAL의 EPOCH 레코드, witness는 reader를 대기 사본보다 먼저 승격, primary_address 목록.
+
+- 단위 1 (이 문서와 같은 커밋) wal/reader: EPOCH 레코드(Xlog rmgr info 4, main data = epoch u64 LE, redo 없음, `wal::record_epoch`). `StartOptions::epoch`가 있으면(ha 모드: 서버가 lease의 epoch를 넘김) `Engine::start_with`가 복구 뒤, 복구 종료 체크포인트 전에 매 기동마다 기록하고 control 파일의 epoch도 그 체크포인트로 기록한다. reader는 본 것 중 가장 높은 writer epoch를 유지한다(`Reader::writer_epoch`: 기동 때 control 파일 값, 이후 EPOCH 레코드). 테스트: recovery 1개(lease 없으면 무기록, 매 기동 기록, redo 지점 앞, control 파일), reader 1개(control 파일과 WAL에서 배움).
+
+남은 단위: (2) witness: 역할이 붙은 heartbeat, reader 우선·항상 자격 있음. (3) reader 프로세스: heartbeat, 승격 지시를 받으면 같은 프로세스에서 writer로 기동, kill -9 프로세스 테스트. (4) 다른 reader와 대기 사본이 새 writer를 따라감(primary_address 목록, 붙을 때 epoch 검사), 얼었다 깨어난 옛 writer 테스트. (5) 문서(SETUP, 한계).
 
 ## 이전 단계에서 넘어온 한계와 미결 사항
 

@@ -42,6 +42,10 @@ pub mod xlog_info {
     /// End of the segment's records: the next record starts at the next
     /// segment boundary (the rest of the segment stays zero).
     pub const SWITCH: u8 = 3;
+    /// A writer started under the lease of the epoch in main data (u64
+    /// LE). Nothing to redo: readers on the shared storage learn the
+    /// writer's epoch from it.
+    pub const EPOCH: u8 = 4;
 }
 
 /// Where the record after one ending at `end` starts: past a SWITCH

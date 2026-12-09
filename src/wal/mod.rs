@@ -18,7 +18,7 @@ pub use background::{Background, BackgroundConfig};
 pub use control::{ControlData, ControlFile, DbState};
 pub use log::{RecordFetcher, Wal, WalConfig, WalReader};
 pub use readers::ReaderSet;
-pub use recovery::{Engine, RecoveryError, RecoveryInfo, StartOptions, initdb};
+pub use recovery::{Engine, RecoveryError, RecoveryInfo, StartOptions, initdb, record_epoch};
 pub use standby::Standby;
 pub use syncrep::{SyncMode, SyncRep, SyncWait};
 pub use timeline::TimelineHistory;

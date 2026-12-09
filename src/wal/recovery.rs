@@ -167,6 +167,11 @@ pub struct StartOptions {
     /// [`Wal::set_floor`] says otherwise: archive_mode=on, whose archiver
     /// sets the floor once segments are archived.
     pub keep_wal: bool,
+    /// The epoch of the writer lease this start runs under (ha mode):
+    /// logged as an EPOCH record once recovery has found the end of the
+    /// WAL, and recorded in the control file by the end-of-recovery
+    /// checkpoint.
+    pub epoch: Option<u64>,
 }
 
 /// What the startup recovery of a base backup or a requested recovery
@@ -414,6 +419,12 @@ impl Engine {
             running_logged: AtomicU64::new(0),
             recovered,
         };
+        if let Some(epoch) = opts.epoch {
+            // At every start, so that no crash can leave an epoch that
+            // the control file has and the WAL does not.
+            engine.wal.insert(&epoch_record(epoch))?;
+            engine.control.lock().1.epoch = epoch;
+        }
         // End-of-recovery checkpoint: every replayed page is on disk now.
         // For an archive recovery this also records the new timeline and
         // clears the request, in one control file write.
@@ -610,7 +621,7 @@ fn apply(
         RmgrId::Xlog
             if matches!(
                 rec.info,
-                xlog_info::CHECKPOINT | xlog_info::NEXTOID | xlog_info::SWITCH
+                xlog_info::CHECKPOINT | xlog_info::NEXTOID | xlog_info::SWITCH | xlog_info::EPOCH
             ) =>
         {
             return Ok(());
@@ -782,6 +793,22 @@ pub(crate) fn checkpoint_redo(rec: &Record) -> Option<Lsn> {
     Some(Lsn(u64::from_le_bytes(b)))
 }
 
+fn epoch_record(epoch: u64) -> Record {
+    let mut rec = Record::new(RmgrId::Xlog, xlog_info::EPOCH);
+    rec.main = epoch.to_le_bytes().to_vec();
+    rec
+}
+
+/// The epoch an EPOCH record announces: the lease its writer started
+/// under.
+pub fn record_epoch(rec: &Record) -> Option<u64> {
+    if rec.rmgr != RmgrId::Xlog || rec.info != xlog_info::EPOCH {
+        return None;
+    }
+    let b: [u8; 8] = rec.main.as_slice().try_into().ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
 fn rel_from_main(rec: &Record) -> Option<RelFileId> {
     let b: [u8; 4] = rec.main.as_slice().try_into().ok()?;
     Some(RelFileId(u32::from_le_bytes(b)))
@@ -840,6 +867,64 @@ mod tests {
         let (start, _, d) = rd.next_record().unwrap().unwrap();
         assert_eq!(start, lsn);
         crate::txn::RunningXacts::from_record(&d.record).unwrap()
+    }
+
+    fn start_at_epoch(mem: &Arc<MemBackend>, epoch: Option<u64>) -> Engine {
+        Engine::start_with(
+            mem.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            32,
+            StartOptions {
+                epoch,
+                ..StartOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// The epochs announced in the WAL from `from` on.
+    fn epochs_from(mem: &Arc<MemBackend>, from: Lsn) -> Vec<u64> {
+        let mut rd = WalReader::new(mem.clone(), cfg(), from, None).unwrap();
+        let mut found = Vec::new();
+        while let Some((_, _, d)) = rd.next_record().unwrap() {
+            found.extend(record_epoch(&d.record));
+        }
+        found
+    }
+
+    #[test]
+    fn a_start_under_a_lease_logs_its_epoch() {
+        let mem = fresh();
+        let from = ControlFile::read(mem.as_ref()).unwrap().checkpoint;
+        // Without a lease (single mode) nothing is logged.
+        let e = start(&mem, 32);
+        assert_eq!(e.control_data().epoch, 0);
+        drop(e);
+        assert!(epochs_from(&mem, from).is_empty());
+
+        let e = start_at_epoch(&mem, Some(3));
+        assert_eq!(e.control_data().epoch, 3);
+        assert_eq!(ControlFile::read(mem.as_ref()).unwrap().epoch, 3);
+        let before_redo = e.control_data().redo;
+        drop(e);
+        assert_eq!(epochs_from(&mem, from), [3]);
+        assert!(
+            epochs_from(&mem, before_redo).is_empty(),
+            "logged before the end-of-recovery checkpoint's redo point"
+        );
+
+        // Every start logs it, also at an unchanged epoch; recovery reads
+        // over the records.
+        let e = start_at_epoch(&mem, Some(3));
+        drop(e);
+        let e = start_at_epoch(&mem, Some(4));
+        assert_eq!(e.control_data().epoch, 4);
+        drop(e);
+        assert_eq!(epochs_from(&mem, from), [3, 3, 4]);
+        // A start without a lease keeps the recorded epoch.
+        let e = start(&mem, 32);
+        assert_eq!(e.control_data().epoch, 4);
     }
 
     #[test]
