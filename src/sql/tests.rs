@@ -1012,7 +1012,7 @@ fn cascades_wait_for_and_follow_concurrent_child_updates() {
 
 /// The oid of table `name`.
 pub(super) fn table_oid(db: &Database, name: &str) -> u32 {
-    let tm: Arc<dyn crate::txn::TransactionManager> = db.engine().txn().clone();
+    let tm = db.catalog().txn_manager().clone();
     let mut t = crate::txn::Transaction::begin(
         tm,
         Arc::new(crate::lock::LockManager::new()),
@@ -1594,4 +1594,217 @@ fn wal_functions() {
         .unwrap();
     assert_eq!(r[0].columns.len(), 2);
     assert_eq!(r[0].rows[0][0], r[0].rows[0][1]);
+}
+
+// ---- reader node (read-only sessions) ----
+
+const READER_WAIT: Duration = Duration::from_secs(10);
+
+/// A writer's database and a reader node on the same storage, not
+/// attached yet.
+fn writer_and_reader() -> (Arc<Database>, Arc<crate::reader::Reader>, Arc<Database>) {
+    let mem = Arc::new(MemBackend::default());
+    crate::catalog::initdb(mem.clone(), Arc::new(SingleModeFlush::new(FENCE)), cfg()).unwrap();
+    let engine = Arc::new(
+        Engine::start(
+            mem.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            128,
+        )
+        .unwrap(),
+    );
+    let policy = WaitPolicy {
+        lock_timeout: Some(Duration::from_secs(10)),
+        deadlock_timeout: Duration::from_millis(100),
+    };
+    let w = Database::new(engine, policy).unwrap();
+    let r = Arc::new(crate::reader::Reader::start(mem, cfg(), 128).unwrap());
+    let rdb = Database::open_reader(
+        r.clone(),
+        DbOptions {
+            policy,
+            max_connections: 100,
+            max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
+            backup_directory: None,
+            config_file: None,
+        },
+    )
+    .unwrap();
+    (w, r, rdb)
+}
+
+/// The reader has taken in everything the writer wrote.
+fn reader_caught_up(w: &Database, r: &crate::reader::Reader) {
+    let wal = w.engine().unwrap().wal();
+    wal.flush_all();
+    let end = wal.flushed_lsn();
+    r.notify_flushed(end);
+    assert_eq!(r.wait_replayed(end, READER_WAIT), end);
+    assert_eq!(r.error(), None);
+}
+
+/// Attaches the reader as the link does, and lets it get its snapshots.
+fn reader_attached(w: &Database, r: &crate::reader::Reader) {
+    let e = w.engine().unwrap();
+    e.wal().flush_all();
+    r.attached(e.wal().flushed_lsn());
+    e.log_running_xacts().unwrap();
+    reader_caught_up(w, r);
+    assert!(r.is_safe() && r.has_snapshots());
+}
+
+#[test]
+fn a_reader_answers_queries_as_of_what_it_replayed() {
+    let (w, r, rdb) = writer_and_reader();
+    let mut ws = w.session();
+    ok(&mut ws, "CREATE TABLE t (id int PRIMARY KEY, v text)");
+    ok(&mut ws, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+
+    // Not attached: its pages cannot be trusted, nobody is served.
+    let mut rs = rdb.session();
+    assert_eq!(rdb.accepting(), Err(crate::reader::NotServing::NotSafe));
+    let e = fails(&mut rs, "SELECT count(*) FROM t");
+    assert_eq!(e.code, code::CANNOT_CONNECT_NOW);
+
+    reader_attached(&w, &r);
+    assert_eq!(rdb.accepting(), Ok(()));
+    assert_eq!(q(&mut rs, "SELECT count(*) FROM t"), rows(&[&["3"]]));
+    assert_eq!(q(&mut rs, "SELECT v FROM t WHERE id = 2"), rows(&[&["b"]]));
+    assert_eq!(
+        nodes(&rs.plan("SELECT v FROM t WHERE id = 2").unwrap()),
+        ["Project", "IndexScan t_pkey"]
+    );
+
+    // The writer's open transaction is not seen until it commits.
+    ok(&mut ws, "BEGIN");
+    ok(&mut ws, "INSERT INTO t VALUES (4, 'd')");
+    ok(&mut ws, "UPDATE t SET v = 'B' WHERE id = 2");
+    reader_caught_up(&w, &r);
+    assert_eq!(
+        q(&mut rs, "SELECT id, v FROM t ORDER BY id"),
+        rows(&[&["1", "a"], &["2", "b"], &["3", "c"]])
+    );
+    ok(&mut ws, "COMMIT");
+    reader_caught_up(&w, &r);
+    assert_eq!(
+        q(&mut rs, "SELECT id, v FROM t ORDER BY id"),
+        rows(&[&["1", "a"], &["2", "B"], &["3", "c"], &["4", "d"]])
+    );
+
+    // A rolled back one never is.
+    ok(&mut ws, "BEGIN");
+    ok(&mut ws, "DELETE FROM t");
+    ok(&mut ws, "ROLLBACK");
+    reader_caught_up(&w, &r);
+    assert_eq!(q(&mut rs, "SELECT count(*) FROM t"), rows(&[&["4"]]));
+
+    // A block under snapshot isolation keeps its snapshot while the
+    // reader replays on; DDL of the writer arrives like data.
+    ok(&mut rs, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert_eq!(q(&mut rs, "SELECT count(*) FROM t"), rows(&[&["4"]]));
+    ok(&mut ws, "DELETE FROM t WHERE id = 1");
+    ok(&mut ws, "CREATE TABLE u (k int)");
+    ok(&mut ws, "INSERT INTO u VALUES (7)");
+    reader_caught_up(&w, &r);
+    assert_eq!(q(&mut rs, "SELECT count(*) FROM t"), rows(&[&["4"]]));
+    assert_eq!(
+        fails(&mut rs, "SELECT * FROM u").code,
+        code::UNDEFINED_TABLE
+    );
+    ok(&mut rs, "ROLLBACK");
+    assert_eq!(q(&mut rs, "SELECT count(*) FROM t"), rows(&[&["3"]]));
+    assert_eq!(q(&mut rs, "SELECT k FROM u"), rows(&[&["7"]]));
+    assert_eq!(r.future_reads(), 0);
+}
+
+#[test]
+fn a_reader_refuses_to_change_anything() {
+    let (w, r, rdb) = writer_and_reader();
+    let mut ws = w.session();
+    ok(&mut ws, "CREATE TABLE t (id int PRIMARY KEY, v text)");
+    ok(&mut ws, "INSERT INTO t VALUES (1, 'a')");
+    reader_attached(&w, &r);
+
+    let mut rs = rdb.session();
+    for (sql, what) in [
+        ("INSERT INTO t VALUES (2, 'b')", "INSERT"),
+        ("UPDATE t SET v = 'x'", "UPDATE"),
+        ("DELETE FROM t", "DELETE"),
+        ("CREATE TABLE u (k int)", "CREATE TABLE"),
+        ("DROP TABLE t", "DROP TABLE"),
+        ("CREATE INDEX t_v ON t (v)", "CREATE INDEX"),
+        ("DROP INDEX t_pkey", "DROP INDEX"),
+        ("VACUUM t", "VACUUM"),
+        ("SELECT pg_switch_wal()", "pg_switch_wal()"),
+        ("SELECT tidemark_base_backup('b')", "tidemark_base_backup()"),
+    ] {
+        let e = fails(&mut rs, sql);
+        assert_eq!(e.code, code::READ_ONLY_SQL_TRANSACTION, "{sql}: {e}");
+        assert_eq!(
+            e.to_string(),
+            format!("cannot execute {what} in a read-only transaction"),
+            "{sql}"
+        );
+    }
+    // Session commands and transaction blocks work; a refused statement
+    // fails its block.
+    ok(&mut rs, "SET lock_timeout = '1s'");
+    assert_eq!(q(&mut rs, "SHOW lock_timeout"), rows(&[&["1s"]]));
+    ok(&mut rs, "BEGIN");
+    assert_eq!(q(&mut rs, "SELECT v FROM t"), rows(&[&["a"]]));
+    assert_eq!(
+        fails(&mut rs, "INSERT INTO t VALUES (2, 'b')").code,
+        code::READ_ONLY_SQL_TRANSACTION
+    );
+    assert_eq!(
+        fails(&mut rs, "SELECT v FROM t").code,
+        code::IN_FAILED_SQL_TRANSACTION
+    );
+    assert_eq!(ok(&mut rs, "COMMIT"), "ROLLBACK");
+    assert_eq!(q(&mut rs, "SELECT v FROM t"), rows(&[&["a"]]));
+
+    // Nothing reached the writer.
+    reader_caught_up(&w, &r);
+    assert_eq!(q(&mut ws, "SELECT id, v FROM t"), rows(&[&["1", "a"]]));
+}
+
+#[test]
+fn a_reader_that_cannot_vouch_for_its_pages_fails_the_query() {
+    let (w, r, rdb) = writer_and_reader();
+    let mut ws = w.session();
+    ok(&mut ws, "CREATE TABLE t (id int)");
+    ok(&mut ws, "INSERT INTO t VALUES (1)");
+    ok(&mut ws, "CREATE TABLE late (id int)");
+    reader_attached(&w, &r);
+    let mut rs = rdb.session();
+
+    // Detached (the link went down): the open block fails, and the
+    // session can end it and go on once the reader is back.
+    ok(&mut rs, "BEGIN");
+    assert_eq!(q(&mut rs, "SELECT id FROM t"), rows(&[&["1"]]));
+    r.detached();
+    let e = fails(&mut rs, "SELECT id FROM t");
+    assert_eq!(e.code, code::CANNOT_CONNECT_NOW);
+    assert_eq!(rs.status(), 'E');
+    assert_eq!(ok(&mut rs, "ROLLBACK"), "ROLLBACK");
+    assert_eq!(rdb.accepting(), Err(crate::reader::NotServing::NotSafe));
+    reader_attached(&w, &r);
+    assert_eq!(q(&mut rs, "SELECT id FROM t"), rows(&[&["1"]]));
+
+    // A reader that stopped following without knowing it is detached
+    // (frozen, then woken): the writer, no longer held back, puts a page
+    // on disk that the reader has not replayed. The query that reads it
+    // fails instead of answering from the reader's future.
+    r.freeze();
+    std::thread::sleep(Duration::from_millis(300));
+    ok(&mut ws, "INSERT INTO late VALUES (1)");
+    w.engine().unwrap().checkpoint().unwrap();
+    let e = fails(&mut rs, "SELECT id FROM late");
+    assert_eq!(e.code, code::CANNOT_CONNECT_NOW);
+    assert_eq!(
+        e.to_string(),
+        "the reader read a page newer than the WAL it has replayed"
+    );
+    assert_eq!(r.future_reads(), 1);
 }

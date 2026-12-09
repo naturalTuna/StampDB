@@ -37,7 +37,7 @@ impl<'a> Writer<'a> {
     pub fn new(cat: &'a Catalog) -> Self {
         Self {
             cat,
-            pool: cat.engine().pool().clone(),
+            pool: cat.pool().clone(),
             tables: HashMap::new(),
         }
     }

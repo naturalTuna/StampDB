@@ -90,7 +90,7 @@ fn committed_sql_survives_a_crash() {
             .unwrap();
         // Crash: everything is dropped without a shutdown checkpoint. The
         // open transactions' WAL may or may not have reached disk.
-        db.engine().wal().flush_all();
+        db.engine().unwrap().wal().flush_all();
     }
     let db = start(dir.path());
     assert_eq!(
@@ -198,7 +198,7 @@ fn autovacuum_alongside_concurrent_updates() {
         .unwrap();
         assert!(n > 0, "autovacuum never ran");
         check(&db);
-        db.engine().wal().flush_all();
+        db.engine().unwrap().wal().flush_all();
     }
     let db = start(dir.path());
     check(&db);

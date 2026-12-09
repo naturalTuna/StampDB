@@ -48,7 +48,7 @@ fn start(dir: &Path) -> Env {
 
 impl Env {
     fn begin(&self) -> Transaction {
-        let tm: Arc<dyn TransactionManager> = self.cat.engine().txn().clone();
+        let tm: Arc<dyn TransactionManager> = self.cat.engine().unwrap().txn().clone();
         Transaction::begin(
             tm,
             self.locks.clone(),

@@ -70,6 +70,22 @@ struct Shared {
     cv: Condvar,
 }
 
+/// Why a reader cannot answer a statement.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotServing {
+    #[error("the reader has stopped following the WAL: {0}")]
+    Failed(String),
+
+    #[error("the reader is not attached to the writer or has not caught up with it")]
+    NotSafe,
+
+    #[error("the reader has no snapshot of the writer's transactions yet")]
+    NoSnapshots,
+
+    #[error("the reader read a page newer than the WAL it has replayed")]
+    FutureRead,
+}
+
 /// A running reader node.
 #[derive(Debug)]
 pub struct Reader {
@@ -331,6 +347,40 @@ impl Reader {
     pub fn is_safe(&self) -> bool {
         let p = self.shared.progress.lock();
         p.safe_point.is_some_and(|s| p.replayed >= s)
+    }
+
+    /// Whether the reader can answer a statement now: it follows the
+    /// WAL, is safe, and has snapshots. Returns a mark for
+    /// [`Reader::end_read`].
+    pub fn begin_read(&self) -> Result<u64, NotServing> {
+        {
+            let p = self.shared.progress.lock();
+            if let Some(e) = &p.error {
+                return Err(NotServing::Failed(e.clone()));
+            }
+            if !p.safe_point.is_some_and(|s| p.replayed >= s) {
+                return Err(NotServing::NotSafe);
+            }
+        }
+        if !self.has_snapshots() {
+            return Err(NotServing::NoSnapshots);
+        }
+        Ok(self.future_reads())
+    }
+
+    /// Whether what was read since [`Reader::begin_read`] returned `mark`
+    /// can be trusted: the reader stayed safe, and no page came from
+    /// disk newer than the replay position. The count is the reader's,
+    /// not the statement's: another statement's such read fails this one
+    /// too.
+    pub fn end_read(&self, mark: u64) -> Result<(), NotServing> {
+        if self.future_reads() != mark {
+            return Err(NotServing::FutureRead);
+        }
+        if !self.is_safe() {
+            return Err(NotServing::NotSafe);
+        }
+        Ok(())
     }
 
     /// Waits until the reader has taken in the WAL up to `lsn` (or

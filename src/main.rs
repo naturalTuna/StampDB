@@ -24,8 +24,9 @@
 //! attaches to the writer at primary_address so that the writer keeps the
 //! WAL it needs. Its settings (port, primary_address, cluster_name) come
 //! from `--config <file>` instead of the directory's tidemark.conf, which
-//! is the writer's. Until snapshots exist on readers (step 21) it refuses
-//! clients like a standby.
+//! is the writer's. It serves read-only sessions once it is attached, has
+//! caught up with the writer, and has snapshots of its transactions;
+//! until then, and without primary_address, clients are refused (57P03).
 //!
 //! `tidemark witness` is the process that grants the writer lease and
 //! decides automatic failover (DESIGN r25); its directory holds
@@ -544,8 +545,23 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         }
     };
     install_signal_handlers();
-    // Clients are refused until readers have snapshots (step 21).
-    let server = Server::bind_standby(cfg).map_err(|e| e.to_string())?;
+    // Read-only sessions; clients are turned away (57P03) until the
+    // reader is attached, has caught up, and has snapshots.
+    let db = Database::open_reader(
+        reader.clone(),
+        DbOptions {
+            policy: WaitPolicy {
+                lock_timeout: cfg.lock_timeout,
+                deadlock_timeout: cfg.deadlock_timeout,
+            },
+            max_connections: cfg.max_connections,
+            max_key_locks: cfg.max_key_locks,
+            backup_directory: None,
+            config_file: None,
+        },
+    )
+    .map_err(|e| format!("reader: {e}"))?;
+    let server = Server::bind(db.clone(), cfg).map_err(|e| e.to_string())?;
     let halt = AtomicBool::new(false);
     let failed = std::thread::scope(|s| {
         let watcher = s.spawn(|| {
@@ -575,6 +591,8 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         l.stop();
     }
     let at = reader.replayed();
+    drop(server);
+    drop(db);
     drop(reader);
     if let Some(e) = failed {
         return Err(e);

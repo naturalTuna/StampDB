@@ -19,7 +19,7 @@ use super::error::{Result, SqlError, code};
 use super::session::Database;
 use crate::lock::WaitPolicy;
 use crate::stats::TableStats;
-use crate::txn::{Isolation, Transaction, TransactionManager};
+use crate::txn::{Isolation, Transaction};
 
 /// Autovacuum settings.
 #[derive(Debug, Clone, Copy)]
@@ -90,7 +90,7 @@ impl Database {
 
     /// Table `oid` as the latest committed catalogs describe it.
     fn lookup_table(&self, oid: u32) -> Result<Option<crate::catalog::RelationInfo>> {
-        let tm: Arc<dyn TransactionManager> = self.engine().txn().clone();
+        let tm = self.catalog().txn_manager().clone();
         let mut t = Transaction::begin(
             tm,
             self.lock_manager().clone(),

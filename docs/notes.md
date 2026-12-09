@@ -65,6 +65,20 @@ hot_standby_feedback) and PolarDB (the same mechanism on shared storage).
   safe fails. A page found on disk newer than the replay position while
   serving (`future_reads`) is an error for that statement instead of a
   count. Hint bits set on a reader stay in memory (read-only pool).
+  Done (unit 3), with these details chosen while implementing:
+  - a statement refused or failed because the reader cannot vouch for
+    its pages gets 57P03 (cannot_connect_now) as an ERROR and fails an
+    open block; PostgreSQL has no such state (its standby replays
+    eagerly), 57P03 tells a client to retry or go elsewhere;
+  - the check is per statement: safe and with snapshots before it
+    starts, still safe and no future read (the reader's count, shared
+    by its sessions) when it ends; results are collected before they
+    are sent, so nothing read in between reaches the client;
+  - 25006 wording is PostgreSQL's for every refused command, also
+    VACUUM and the WAL functions (PostgreSQL words those "cannot
+    execute VACUUM during recovery" / 55000 "recovery is in progress");
+  - pg_current_wal_lsn() on a reader returns its replay position
+    (PostgreSQL: an error during recovery, pg_last_wal_replay_lsn()).
 - xmin feedback (unit 4): the reader's `Feedback` carries its xmin: the
   smallest xmin of its open snapshots, or the oldest known running xid
   (`next` if none). The writer's sender keeps it in the running set's

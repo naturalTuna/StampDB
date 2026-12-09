@@ -3,7 +3,7 @@ use crate::buffer::SingleModeFlush;
 use crate::lock::{LockManager, WaitPolicy};
 use crate::storage::backend::FenceToken;
 use crate::storage::mem::MemBackend;
-use crate::txn::{Isolation, TransactionManager};
+use crate::txn::Isolation;
 use std::ops::Bound;
 
 const FENCE: FenceToken = FenceToken::new(1);
@@ -23,7 +23,7 @@ pub(super) struct Env {
 
 impl Env {
     pub fn begin(&self) -> Transaction {
-        let tm: Arc<dyn TransactionManager> = self.cat.engine().txn().clone();
+        let tm = self.cat.txn_manager().clone();
         Transaction::begin(
             tm,
             self.locks.clone(),
@@ -330,14 +330,14 @@ fn put(
         email.map_or(Value::Null, |s| Value::Text(s.into())),
     ];
     let tuple = form_tuple(&table.desc(), &row, xid, t.command_id())?;
-    let heap = HeapFile::open(table.rel, e.cat.engine().pool().clone())?;
+    let heap = HeapFile::open(table.rel, e.cat.pool().clone())?;
     let tid = heap.insert(&tuple)?;
     e.cat.insert_index_entries(t, table, &row, tid)?;
     Ok(tid)
 }
 
 fn index_entries(e: &Env, idx: &IndexInfo) -> usize {
-    BTree::open(idx.rel, e.cat.engine().pool().clone())
+    BTree::open(idx.rel, e.cat.pool().clone())
         .unwrap()
         .scan(Bound::Unbounded, Bound::Unbounded)
         .unwrap()
@@ -409,7 +409,7 @@ fn unique_indexes_reject_duplicates() {
 
     // NULLs never conflict; a deleted (committed) row frees its key.
     let mut t = e.begin();
-    let heap = HeapFile::open(tab.rel, e.cat.engine().pool().clone()).unwrap();
+    let heap = HeapFile::open(tab.rel, e.cat.pool().clone()).unwrap();
     let mut snap_t = e.begin();
     let me = Me {
         xid: None,

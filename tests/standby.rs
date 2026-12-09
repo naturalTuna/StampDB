@@ -1180,8 +1180,8 @@ fn wait_reader_caught_up(c: &mut Client) -> Vec<String> {
 /// A writer and a reader node as two processes on one data directory
 /// (DESIGN: shared storage, developed on one server): the reader attaches
 /// to the writer, follows its WAL across a crash and restart of the
-/// writer and a restart of its own, refuses clients, and leaves the
-/// directory to the writer.
+/// writer and a restart of its own, answers read-only sessions once it
+/// has snapshots, and leaves the directory to the writer.
 #[test]
 fn a_reader_node_follows_the_writer_on_its_directory() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -1223,14 +1223,42 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
 
     let mut reader = Server::spawn_reader(&data, &conf, qport);
     reader.wait_log("reader attached to the writer");
-    // No snapshots on a reader yet: clients are turned away.
-    assert_eq!(Client::refused(qport).0, "57P03");
+    // Clients are turned away until the reader has met a list of the
+    // writer's running transactions after it attached (the writer logs
+    // one every 15 s when WAL was written).
+    let (code, msg) = Client::refused(qport);
+    assert_eq!(code, "57P03");
+    assert!(msg.contains("not yet accepting connections"), "{msg}");
     let row = wait_reader_caught_up(&mut c);
     assert_eq!(row[..3], ["r1", "streaming", "async"]);
     // With only a reader attached, a sync writer commits without
     // waiting (degraded, no standby).
     insert(&mut c, 300..600);
     wait_reader_caught_up(&mut c);
+
+    // Read-only sessions on the reader: the writer's commits, its open
+    // transactions not, no writes.
+    reader.wait_log("reader has snapshots");
+    let mut rc = Client::connect(qport);
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "600");
+    assert_eq!(rc.one("SELECT v FROM t WHERE id = 599"), "row 599");
+    c.query("BEGIN");
+    insert(&mut c, 2000..2010);
+    c.query("UPDATE t SET v = 'changed' WHERE id = 599");
+    wait_reader_caught_up(&mut c);
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "600");
+    c.query("ROLLBACK");
+    c.query("UPDATE t SET v = 'kept' WHERE id = 599");
+    wait_reader_caught_up(&mut c);
+    assert_eq!(rc.one("SELECT v FROM t WHERE id = 599"), "kept");
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "600");
+    rc.send(F::Query(Query::new("DELETE FROM t".into())));
+    let (code, msg) = rc.until_ready().unwrap_err();
+    assert_eq!(code, "25006");
+    assert!(
+        msg.starts_with("cannot execute DELETE in a read-only transaction"),
+        "{msg}"
+    );
 
     // The writer is killed and recovers; the reader stays up and
     // attaches again.
@@ -1242,6 +1270,8 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     insert(&mut c, 600..900);
     wait_reader_caught_up(&mut c);
     assert!(reader.child.try_wait().unwrap().is_none(), "reader is up");
+    assert_eq!(rc.one("SELECT count(*) FROM t"), "900");
+    drop(rc);
 
     // The reader restarts and starts over from the writer's checkpoint.
     let log = reader.stop();

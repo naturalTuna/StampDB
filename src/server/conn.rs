@@ -250,6 +250,15 @@ impl Conn {
             )?;
             return Ok(None);
         };
+        if let Err(e) = db.accepting() {
+            // A reader node before it can vouch for what it reads.
+            self.fatal_detail(
+                "57P03",
+                "the database system is not yet accepting connections",
+                Some(&e.to_string()),
+            )?;
+            return Ok(None);
+        }
         if !shared.cfg.allows(peer.ip()) {
             let host = crate::server::config::canonical(peer.ip());
             self.fatal(

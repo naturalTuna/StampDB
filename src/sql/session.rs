@@ -31,6 +31,7 @@ use crate::backup::{BackupError, BaseBackups};
 use crate::catalog::{Catalog, Column, ConstraintKind, NewConstraint, RelKind, RelationInfo};
 use crate::lock::LockMode;
 use crate::lock::{LockManager, WaitPolicy};
+use crate::reader::{NotServing, Reader};
 use crate::replication::sender::SenderStatusSource;
 use crate::stats::now_micros;
 use crate::stats::{StatsCollector, VacuumReport};
@@ -54,6 +55,47 @@ pub struct Database {
     config_file: Option<PathBuf>,
     /// The WAL senders' standbys (pg_stat_replication), once started.
     replication: OnceLock<SenderStatusSource>,
+    /// On a reader node: the node whose pool and snapshots the catalogs
+    /// are read with. Sessions are read-only there.
+    reader: Option<Arc<Reader>>,
+}
+
+fn read_only(what: &str) -> SqlError {
+    SqlError::new(
+        code::READ_ONLY_SQL_TRANSACTION,
+        format!("cannot execute {what} in a read-only transaction"),
+    )
+}
+
+fn not_serving(e: NotServing) -> SqlError {
+    SqlError::new(code::CANNOT_CONNECT_NOW, e.to_string())
+}
+
+/// What `kind` would change, by the name PostgreSQL's error gives it;
+/// `None` for what a reader node can run.
+fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
+    Some(match kind {
+        Kind::Plannable(ast::Statement::Insert(_)) => "INSERT",
+        Kind::Plannable(ast::Statement::Update(_)) => "UPDATE",
+        Kind::Plannable(ast::Statement::Delete(_)) => "DELETE",
+        Kind::Plannable(_) => return None,
+        Kind::Utility(u) => match u {
+            Utility::Begin(_)
+            | Utility::Commit
+            | Utility::Rollback
+            | Utility::SetTransaction(_)
+            | Utility::Set { .. }
+            | Utility::Show(_)
+            | Utility::Reset(_) => return None,
+            Utility::CreateTable { .. } => "CREATE TABLE",
+            Utility::DropTable { .. } => "DROP TABLE",
+            Utility::CreateIndex { .. } => "CREATE INDEX",
+            Utility::DropIndex { .. } => "DROP INDEX",
+            Utility::Vacuum { .. } => "VACUUM",
+            Utility::SwitchWal { .. } => "pg_switch_wal()",
+            Utility::BaseBackup { .. } => "tidemark_base_backup()",
+        },
+    })
 }
 
 /// Settings of a database instance.
@@ -85,8 +127,25 @@ impl Database {
     }
 
     pub fn open(engine: Arc<Engine>, opts: DbOptions) -> Result<Arc<Self>> {
+        Self::open_on(Catalog::open(engine)?, None, opts)
+    }
+
+    /// The database of a reader node: sessions read the writer's data
+    /// through `reader` and change nothing (25006).
+    pub fn open_reader(reader: Arc<Reader>, opts: DbOptions) -> Result<Arc<Self>> {
+        let tm: Arc<dyn TransactionManager> = reader.txn().clone();
+        let catalog = Catalog::open_read_only(reader.pool().clone(), tm)?;
+        Self::open_on(catalog, Some(reader), opts)
+    }
+
+    fn open_on(
+        catalog: Catalog,
+        reader: Option<Arc<Reader>>,
+        opts: DbOptions,
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            catalog: Catalog::open(engine)?,
+            catalog,
+            reader,
             locks: Arc::new(LockManager::with_key_limit(opts.max_key_locks)),
             policy: opts.policy,
             stats: Arc::new(StatsCollector::new()),
@@ -118,8 +177,23 @@ impl Database {
         &self.catalog
     }
 
-    pub fn engine(&self) -> &Arc<Engine> {
-        self.catalog.engine()
+    /// The storage engine of a writer (25006 on a reader node).
+    pub fn engine(&self) -> Result<&Arc<Engine>> {
+        Ok(self.catalog.engine()?)
+    }
+
+    /// The reader node this database runs on, if it does.
+    pub fn reader(&self) -> Option<&Arc<Reader>> {
+        self.reader.as_ref()
+    }
+
+    /// Whether a new client can be served: always on a writer; on a
+    /// reader node once it is safe and has snapshots.
+    pub fn accepting(&self) -> std::result::Result<(), NotServing> {
+        match &self.reader {
+            Some(r) => r.begin_read().map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     /// Vacuums one table in its own transaction and records the result in
@@ -135,7 +209,8 @@ impl Database {
         } else {
             self.policy
         };
-        let tm: Arc<dyn TransactionManager> = self.engine().txn().clone();
+        let pool = self.engine()?.pool().clone();
+        let tm = self.catalog.txn_manager().clone();
         let mut t = Transaction::begin(tm, self.locks.clone(), Isolation::ReadCommitted, policy)
             .with_stats(self.stats.clone());
         t.lock_relation(table.rel, LockMode::ShareUpdateExclusive)?;
@@ -146,7 +221,7 @@ impl Database {
         let stats = if table.oid < FIRST_OID {
             self.catalog.vacuum_system_table(&mut t, table.rel)?
         } else {
-            let heap = HeapFile::open(table.rel, self.engine().pool().clone())?;
+            let heap = HeapFile::open(table.rel, pool)?;
             let indexes = self.catalog.table_indexes(&mut t, table)?;
             let trees: Vec<&BTree> = indexes.iter().map(|(_, b)| b).collect();
             vacuum::vacuum(&heap, &trees, &mut t)?
@@ -189,7 +264,7 @@ impl Database {
     }
 
     fn begin(&self, isolation: Isolation, policy: WaitPolicy) -> Transaction {
-        let tm: Arc<dyn TransactionManager> = self.engine().txn().clone();
+        let tm = self.catalog.txn_manager().clone();
         Transaction::begin(tm, self.locks.clone(), isolation, policy).with_stats(self.stats.clone())
     }
 }
@@ -357,7 +432,13 @@ impl Session {
             user: &self.user,
             database: &self.database,
             pid: self.pid,
-            wal_lsn: self.db.engine().wal().flushed_lsn(),
+            wal_lsn: match (&self.db.reader, self.db.catalog.engine()) {
+                // A reader node has no WAL of its own: the position it
+                // has replayed.
+                (Some(r), _) => r.replayed(),
+                (None, Ok(e)) => e.wal().flushed_lsn(),
+                (None, Err(_)) => crate::storage::page::Lsn::INVALID,
+            },
             replication: self.db.replication.get(),
         }
     }
@@ -576,6 +657,11 @@ impl Session {
     }
 
     /// Runs one statement.
+    ///
+    /// On a reader node, statements that would change something fail
+    /// with 25006, and a query runs only while the reader can vouch for
+    /// its pages (57P03 otherwise, also for a query during which that
+    /// stopped being true); either failure fails an open block.
     pub fn run(&mut self, stmt: &ast::Statement) -> Result<QueryResult> {
         let kind = match classify(stmt) {
             Ok(k) => k,
@@ -584,6 +670,37 @@ impl Session {
                 return Err(e);
             }
         };
+        let Some(reader) = self.db.reader.clone() else {
+            return self.run_kind(kind);
+        };
+        if matches!(self.state, State::Failed) {
+            return self.run_kind(kind);
+        }
+        if let Some(what) = write_command(&kind) {
+            self.fail()?;
+            return Err(read_only(what));
+        }
+        if !matches!(kind, Kind::Plannable(_)) {
+            return self.run_kind(kind);
+        }
+        let mark = match reader.begin_read() {
+            Ok(m) => m,
+            Err(e) => {
+                self.fail()?;
+                return Err(not_serving(e));
+            }
+        };
+        let r = self.run_kind(kind);
+        if r.is_ok()
+            && let Err(e) = reader.end_read(mark)
+        {
+            self.fail()?;
+            return Err(not_serving(e));
+        }
+        r
+    }
+
+    fn run_kind(&mut self, kind: Kind<'_>) -> Result<QueryResult> {
         let state = std::mem::replace(&mut self.state, State::Idle);
         match (state, kind) {
             (State::Failed, Kind::Utility(Utility::Commit | Utility::Rollback)) => {
@@ -743,7 +860,7 @@ impl Session {
     /// archived. Returns the end of the switch record, or the current
     /// position if the segment was empty.
     fn switch_wal(&self, columns: Vec<String>) -> Result<QueryResult> {
-        let wal = self.db.engine().wal();
+        let wal = self.db.engine()?.wal();
         let lsn = match wal.switch_segment() {
             Ok(Some(end)) => end,
             Ok(None) => wal.insert_lsn(),
@@ -769,7 +886,7 @@ impl Session {
             .db
             .backups
             .run(
-                self.db.engine(),
+                self.db.engine()?,
                 root,
                 label,
                 self.db.config_file.as_deref(),
@@ -1084,10 +1201,9 @@ impl Session {
     }
 
     fn env(&self, txn: &mut Transaction) -> Arc<ExecEnv> {
-        let tm: Arc<dyn TransactionManager> = self.db.engine().txn().clone();
         Arc::new(ExecEnv {
-            pool: self.db.engine().pool().clone(),
-            tm,
+            pool: self.db.catalog.pool().clone(),
+            tm: self.db.catalog.txn_manager().clone(),
             snap: txn.snapshot(),
             me: Me {
                 xid: txn.xid(),
@@ -1163,7 +1279,7 @@ impl Session {
         };
         let env = self.env(txn);
         let mut rows = exec::table_scan(&plan, &env)?;
-        let heap = HeapFile::open(table.rel, self.db.engine().pool().clone())?;
+        let heap = HeapFile::open(table.rel, self.db.catalog.pool().clone())?;
         let mut w = Writer::new(&self.db.catalog);
         let tw = w.table(txn, table, Some(rules))?;
         let desc = table.desc();

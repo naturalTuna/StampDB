@@ -69,6 +69,8 @@ pub mod code {
     pub const OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
     pub const IO_ERROR: &str = "58030";
     pub const DUPLICATE_FILE: &str = "58P02";
+    pub const READ_ONLY_SQL_TRANSACTION: &str = "25006";
+    pub const CANNOT_CONNECT_NOW: &str = "57P03";
 }
 
 /// An error reported to the client: SQLSTATE plus message.
@@ -222,6 +224,7 @@ impl From<CatalogError> for SqlError {
             CatalogError::IndexRequiredByConstraint { .. } => {
                 Self::new(code::DEPENDENT_OBJECTS_STILL_EXIST, msg)
             }
+            CatalogError::ReadOnly => Self::new(code::READ_ONLY_SQL_TRANSACTION, msg),
             CatalogError::Recovery(_) | CatalogError::Corrupt(_) => Self::internal(msg),
         }
     }

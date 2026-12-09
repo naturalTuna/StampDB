@@ -14,7 +14,7 @@ pub mod replay;
 pub mod xids;
 
 pub use index::{Pending, WalIndex};
-pub use node::Reader;
+pub use node::{NotServing, Reader};
 pub use replay::{LazyReplay, NeverFlush, ReaderError};
 pub use xids::{Known, KnownXids, ReaderTxnManager};
 

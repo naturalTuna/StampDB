@@ -18,10 +18,10 @@ use crate::access::heap::TmResult;
 use crate::access::heap::{HeapError, HeapFile};
 use crate::access::tuple::{Tid, TupleDesc, TupleError, deform_tuple, form_tuple};
 use crate::access::visibility::Me;
-use crate::buffer::FlushControl;
+use crate::buffer::{BufferPool, FlushControl};
 use crate::lock::LockMode;
 use crate::storage::backend::{FenceSource, RelFileId, StorageBackend};
-use crate::txn::{CommandId, Transaction, TransactionError, Xid};
+use crate::txn::{CommandId, Transaction, TransactionError, TransactionManager, Xid};
 use crate::types::{DataType, Value};
 use crate::wal::{Engine, RecoveryError, WalConfig};
 
@@ -94,6 +94,10 @@ pub enum CatalogError {
 
     #[error("corrupt catalog: {0}")]
     Corrupt(&'static str),
+
+    /// A change was asked of the catalogs of a reader node.
+    #[error("cannot change the catalogs of a read-only node")]
+    ReadOnly,
 }
 
 /// Result alias for this module.
@@ -404,7 +408,10 @@ fn desc_of(table: RelFileId) -> Result<TupleDesc> {
 /// Access to the system catalogs.
 #[derive(Debug)]
 pub struct Catalog {
-    engine: Arc<Engine>,
+    pool: Arc<BufferPool>,
+    tm: Arc<dyn TransactionManager>,
+    /// `None` on a reader node, whose catalogs are read-only.
+    engine: Option<Arc<Engine>>,
     class: HeapFile,
     attribute: HeapFile,
     index: HeapFile,
@@ -414,7 +421,22 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn open(engine: Arc<Engine>) -> Result<Self> {
-        let pool = engine.pool().clone();
+        let tm: Arc<dyn TransactionManager> = engine.txn().clone();
+        Self::open_on(engine.pool().clone(), tm, Some(engine))
+    }
+
+    /// The catalogs of a reader node: read through its `pool` with the
+    /// snapshots of `tm`. Everything that changes them fails with
+    /// [`CatalogError::ReadOnly`].
+    pub fn open_read_only(pool: Arc<BufferPool>, tm: Arc<dyn TransactionManager>) -> Result<Self> {
+        Self::open_on(pool, tm, None)
+    }
+
+    fn open_on(
+        pool: Arc<BufferPool>,
+        tm: Arc<dyn TransactionManager>,
+        engine: Option<Arc<Engine>>,
+    ) -> Result<Self> {
         let indexes = SYS_INDEXES
             .iter()
             .map(|i| Ok((*i, BTree::open(i.rel, pool.clone())?)))
@@ -423,14 +445,28 @@ impl Catalog {
             class: HeapFile::open(SYS_CLASS, pool.clone())?,
             attribute: HeapFile::open(SYS_ATTRIBUTE, pool.clone())?,
             index: HeapFile::open(SYS_INDEX, pool.clone())?,
-            constraint: HeapFile::open(SYS_CONSTRAINT, pool)?,
+            constraint: HeapFile::open(SYS_CONSTRAINT, pool.clone())?,
             indexes,
+            pool,
+            tm,
             engine,
         })
     }
 
-    pub fn engine(&self) -> &Arc<Engine> {
-        &self.engine
+    /// The storage engine of a writer; [`CatalogError::ReadOnly`] on a
+    /// reader node.
+    pub fn engine(&self) -> Result<&Arc<Engine>> {
+        self.engine.as_ref().ok_or(CatalogError::ReadOnly)
+    }
+
+    /// The buffer pool the relations are read through.
+    pub fn pool(&self) -> &Arc<BufferPool> {
+        &self.pool
+    }
+
+    /// Where transactions on these catalogs get snapshots and outcomes.
+    pub fn txn_manager(&self) -> &Arc<dyn TransactionManager> {
+        &self.tm
     }
 
     fn heap(&self, table: RelFileId) -> Result<&HeapFile> {
@@ -615,7 +651,7 @@ impl Catalog {
         }
         let columns = &columns[..];
         txn.write_xid()?;
-        let oid = self.engine.allocate_oid()?;
+        let oid = self.engine()?.allocate_oid()?;
         let rel = RelFileId(oid);
         self.insert_row_checked(
             txn,
@@ -626,7 +662,7 @@ impl Catalog {
         for (i, c) in columns.iter().enumerate() {
             self.insert_row_checked(txn, SYS_ATTRIBUTE, &attribute_row(oid, i + 1, c), name)?;
         }
-        self.engine.create_relation(rel)?;
+        self.engine()?.create_relation(rel)?;
         txn.drop_on_abort(rel);
         txn.lock_relation(rel, LockMode::AccessExclusive)?;
         txn.next_command();
@@ -687,7 +723,7 @@ impl Catalog {
                     });
                 }
             }
-            let coid = self.engine.allocate_oid()?;
+            let coid = self.engine()?.allocate_oid()?;
             self.insert_row_checked(txn, SYS_CONSTRAINT, &constraint_row(coid, &con), &c.name)?;
             // Later constraints (a self-referencing foreign key) see it.
             txn.next_command();
@@ -966,7 +1002,7 @@ impl Catalog {
         primary: bool,
     ) -> Result<IndexInfo> {
         txn.write_xid()?;
-        let oid = self.engine.allocate_oid()?;
+        let oid = self.engine()?.allocate_oid()?;
         let rel = RelFileId(oid);
         self.insert_row_checked(
             txn,
@@ -980,9 +1016,9 @@ impl Catalog {
             &index_row(oid, t.oid, &attnums, unique, primary),
             name,
         )?;
-        self.engine.create_relation(rel)?;
+        self.engine()?.create_relation(rel)?;
         txn.drop_on_abort(rel);
-        let tree = BTree::create(rel, self.engine.pool().clone())?;
+        let tree = BTree::create(rel, self.pool.clone())?;
         let info = IndexInfo {
             oid,
             name: name.to_owned(),
@@ -994,7 +1030,7 @@ impl Catalog {
         };
 
         // Index every version some snapshot may still see.
-        let heap = HeapFile::open(t.rel, self.engine.pool().clone())?;
+        let heap = HeapFile::open(t.rel, self.pool.clone())?;
         let horizon = txn.tm().oldest_xmin();
         let desc = t.desc();
         for blk in 0..heap.nblocks()? {
@@ -1102,9 +1138,9 @@ impl Catalog {
         row: &[Value],
         tid: Tid,
     ) -> Result<()> {
-        let heap = HeapFile::open(table.rel, self.engine.pool().clone())?;
+        let heap = HeapFile::open(table.rel, self.pool.clone())?;
         for idx in self.indexes_of(txn, table.oid)? {
-            let tree = BTree::open(idx.rel, self.engine.pool().clone())?;
+            let tree = BTree::open(idx.rel, self.pool.clone())?;
             self.insert_entry(txn, table, &idx, &tree, &heap, row, tid)?;
         }
         Ok(())
@@ -1120,7 +1156,7 @@ impl Catalog {
         self.indexes_of(txn, table.oid)?
             .into_iter()
             .map(|i| {
-                let tree = BTree::open(i.rel, self.engine.pool().clone())?;
+                let tree = BTree::open(i.rel, self.pool.clone())?;
                 Ok((i, tree))
             })
             .collect()
