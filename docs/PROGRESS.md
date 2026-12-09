@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 22번 완료)
+마지막 갱신: 2026-12-09 (DESIGN r26~r30 반영)
 
 ## 진행률
 
@@ -10,17 +10,17 @@
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
-| 작업량 가중 추정 (전체) | 100% (로드맵 기준; 아래 한계와 DESIGN 반영 대기는 남아 있다) |
+| 작업량 가중 추정 (전체) | 100% (로드맵 기준; 아래 한계는 남아 있다) |
 
-로드맵의 22개 항목을 모두 구현했다. 남은 것은 DESIGN 반영 대기(r26~r30)와 아래 한계들이다.
+로드맵의 22개 항목을 모두 구현했다. 18~22번에서 추천대로 정한 세부는 DESIGN.md r26~r30으로 옮겼다. 남은 것은 아래 한계들이다.
 
 ## 다음에 이어서 할 일 (재개 지점)
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: DESIGN 반영 r26~r30, 아래 한계 중 고를 것, open_questions).
+1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 22번까지 끝났다).
-3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에, 20번의 것이 "Flush constraint and reader lag limit (step 20)"에, 21번의 것이 "Reader snapshots and xmin feedback (step 21)"에, 22번의 것이 "Reader promotion (step 22)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번), r28(20번), r29(21번), r30(22번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
+3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. 확인할 것: 2026-12-07에 `cargo test` 전체 실행 중 단위 테스트 1개가 한 번 실패했으나 이름을 남기지 못했고, 이후 단위 12회·전체 2회는 통과했다. `cluster::node`의 keeper 테스트 lease를 300ms에서 1s로 늘렸지만 원인이었는지는 모른다. 다시 실패하면 출력을 파일로 남겨 테스트를 특정한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
@@ -49,7 +49,7 @@
 | 1-6 | 트랜잭션 + MVCC + lock manager: TxnId/ProcArray/스냅샷/trait, CLOG(버퍼 풀 relation)와 커밋·abort WAL, 가시성 판단(스냅샷 우선), PG 8모드 lock manager, deadlock 검출, lock_timeout, Transaction(RC/SI), heap MVCC DML(TM_Result, xid 대기, SI 직렬화 오류, 갱신 체인), 가시 스캔과 hint 일괄 설정, 격리 수준 시나리오 테스트 | `0ecc010`..(이 커밋) |
 | 1-5 | WAL + 복구: 레코드 형식, 세그먼트/control 파일, FPW, hint FPI, WAL-before-data, heap/btree physiological 로깅과 redo, INCOMPLETE_SPLIT 마무리, 복구, 체크포인트, pending sync, 체크포인트 스레드, bgwriter, 세그먼트 삭제, kill -9 테스트 | `1f9ca23`..`a9432b5` |
 
-DESIGN.md 변경 이력: r3(블록 크기 sysfs, CRC32C, sync 토큰) / r4(hint bit 설정 방식, cmin/cmax, 패딩 없음, NUMERIC·타입 OID) / r5(B+Tree 키·TID·NULL·split) / r6(WAL 방식, abort 정책, control 파일, 세그먼트, kill -9 테스트) / r7(CLOG, lock 모드, 행 대기, xid 발급 시점, 동기 커밋, SAVEPOINT 제외) / r8(vacuum horizon, ShareUpdateExclusive, 메모리 FSM, B+Tree 페이지 삭제 범위) / r9(트랜잭션 DDL) / r10(카탈로그 이름·캐시 없음·relname unique·부트스트랩 xid·pending deletes·OID·CREATE INDEX lock) / r11(SQL 범위, 규칙 기반 플래너, 메모리 내 처리, 타입 규칙과 NUMERIC 전 처리, 출력 형식, 세션 규칙, sqllogictest용 PG) / r12(sys_constraint, CHECK·DEFAULT 텍스트 저장, PK 구성, 10단계 범위) / r13(키 잠금, FK 검사 방식, CASCADE/SET NULL/SET DEFAULT를 open_questions에서 이동) / r14(테이블 통계, VACUUM 명령, autovacuum, pg_stat_user_tables, 플래너 통계 제외) / r15(서버 실행·설정, 프로토콜 범위, 접속 제어, 세션 설정, 통계 뷰, 종료, 로그) / r16(채널 인증 결정, 세그먼트 전환, 아카이브, 베이스 백업, 복원과 PITR, 커밋 시각) / r17(아카이브 세그먼트 내용 비교) / r18(이름 Tidemark) / r19(WAL 스트리밍 복제 채널·sender·대기 사본 모드·restartpoint) / r20(대기 사본 기동·클라이언트 거절·설정) / r21(pg_stat_replication, 뒤처진 대기 사본) / r22(수동 전환과 timeline) / r23(승격 세부: 대기 조건, 남은 promote 파일, 목표 timeline 고정, 일관 지점 전 거절).
+DESIGN.md 변경 이력: r3(블록 크기 sysfs, CRC32C, sync 토큰) / r4(hint bit 설정 방식, cmin/cmax, 패딩 없음, NUMERIC·타입 OID) / r5(B+Tree 키·TID·NULL·split) / r6(WAL 방식, abort 정책, control 파일, 세그먼트, kill -9 테스트) / r7(CLOG, lock 모드, 행 대기, xid 발급 시점, 동기 커밋, SAVEPOINT 제외) / r8(vacuum horizon, ShareUpdateExclusive, 메모리 FSM, B+Tree 페이지 삭제 범위) / r9(트랜잭션 DDL) / r10(카탈로그 이름·캐시 없음·relname unique·부트스트랩 xid·pending deletes·OID·CREATE INDEX lock) / r11(SQL 범위, 규칙 기반 플래너, 메모리 내 처리, 타입 규칙과 NUMERIC 전 처리, 출력 형식, 세션 규칙, sqllogictest용 PG) / r12(sys_constraint, CHECK·DEFAULT 텍스트 저장, PK 구성, 10단계 범위) / r13(키 잠금, FK 검사 방식, CASCADE/SET NULL/SET DEFAULT를 open_questions에서 이동) / r14(테이블 통계, VACUUM 명령, autovacuum, pg_stat_user_tables, 플래너 통계 제외) / r15(서버 실행·설정, 프로토콜 범위, 접속 제어, 세션 설정, 통계 뷰, 종료, 로그) / r16(채널 인증 결정, 세그먼트 전환, 아카이브, 베이스 백업, 복원과 PITR, 커밋 시각) / r17(아카이브 세그먼트 내용 비교) / r18(이름 Tidemark) / r19(WAL 스트리밍 복제 채널·sender·대기 사본 모드·restartpoint) / r20(대기 사본 기동·클라이언트 거절·설정) / r21(pg_stat_replication, 뒤처진 대기 사본) / r22(수동 전환과 timeline) / r23(승격 세부: 대기 조건, 남은 promote 파일, 목표 timeline 고정, 일관 지점 전 거절) / r24(복제 모드와 sync/sync_strict 세부) / r25(fencing과 자동 전환) / r26(witness 프로토콜과 노드 동작) / r27(reader 노드) / r28(flush 제약과 reader 지연 한도) / r29(reader 스냅샷, xmin 피드백, 복구 충돌) / r30(reader 승격).
 
 ## 모듈 지도
 
@@ -111,21 +111,21 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 완료한 단위:
 - `94f18f8` cluster: 새 모듈 `cluster` — `fence::Lease`(epoch와 만료 시각, 요청 시각 기준의 단조 시계, FenceSource 구현), `fence::FencedBackend`(StorageBackend를 감싸 write/create/remove/truncate 직전에 epoch와 lease를 검사; 서버용은 abort, 테스트용은 `StorageError::Fenced` 반환), `failpoint`(TIDEMARK_FAILPOINTS=`이름=동작;...`, 동작 abort/sleep:ms/wait:파일, debug 빌드에만). 검사 직후의 failpoint `fence-checked`로 TOCTOU 창을 단위 테스트에서 재현. 아직 서버에는 연결하지 않았다.
 
-- `097a31f` cluster: witness — 복제 프레임에 메시지 5개 추가(Renew{name, epoch, sync 목록} → Lease{epoch, time} 또는 Leader{epoch, leader}; Beat{name, flushed} → Leader 또는 Promote{epoch, time}), `witness::Core`(시각을 인자로 받는 판단 로직: 첫 요청 노드가 leader, leader의 현재 epoch 갱신만 승인, lease + margin 뒤 동기 상태였던 대기 사본 중 flush가 가장 앞선 것을 승격, 재시작 뒤 lease + margin 대기, 승격 지시 뒤 대기 사본으로 돌아온 leader에게 다시 지시), 상태 파일 `witness.state`(임시 파일 → fsync → rename → 디렉터리 fsync, 응답 전에), `Witness`(리스너와 연결당 스레드, HMAC 인증, allowed_nodes), `tidemark witness -D <dir>`(witness.conf: listen_addresses, port 5434, secret_file, allowed_nodes, lease_time, lease_margin, failover_allow_data_loss), 노드 쪽 `WitnessClient`(renew/heartbeat, 요청을 보낸 시각을 함께 돌려줌, 실패 시 다음 요청에서 재접속). 테스트: Core 단위 11개, TCP 4개, tests/witness.rs(프로세스 재시작 뒤 상태 유지와 승격). 노드에는 아직 연결하지 않았다. 구현 중 정한 세부는 docs/notes.md "Witness protocol details".
+- `097a31f` cluster: witness — 복제 프레임에 메시지 5개 추가(Renew{name, epoch, sync 목록} → Lease{epoch, time} 또는 Leader{epoch, leader}; Beat{name, flushed} → Leader 또는 Promote{epoch, time}), `witness::Core`(시각을 인자로 받는 판단 로직: 첫 요청 노드가 leader, leader의 현재 epoch 갱신만 승인, lease + margin 뒤 동기 상태였던 대기 사본 중 flush가 가장 앞선 것을 승격, 재시작 뒤 lease + margin 대기, 승격 지시 뒤 대기 사본으로 돌아온 leader에게 다시 지시), 상태 파일 `witness.state`(임시 파일 → fsync → rename → 디렉터리 fsync, 응답 전에), `Witness`(리스너와 연결당 스레드, HMAC 인증, allowed_nodes), `tidemark witness -D <dir>`(witness.conf: listen_addresses, port 5434, secret_file, allowed_nodes, lease_time, lease_margin, failover_allow_data_loss), 노드 쪽 `WitnessClient`(renew/heartbeat, 요청을 보낸 시각을 함께 돌려줌, 실패 시 다음 요청에서 재접속). 테스트: Core 단위 11개, TCP 4개, tests/witness.rs(프로세스 재시작 뒤 상태 유지와 승격). 노드에는 아직 연결하지 않았다. 구현 중 정한 세부는 DESIGN r26.
 
-- `146b8c5` cluster: 운영 노드 연결 — 설정 `witness_address`(있으면 ha 모드; cluster_name과 replication_secret_file 필수, 비밀은 복제 채널과 같은 파일), control 파일에 epoch(오프셋 2128, 0 = lease를 가진 적 없음; 이전 파일은 0으로 읽힘), `cluster::node::acquire`(기동 복구 전에 control 파일의 epoch로 lease 요청; witness에 닿지 못하면 1초마다 다시 시도하고 신호로 끝남; 다른 leader나 거절이면 기동 거부), `LeaseKeeper`(lease 시간의 1/3마다 갱신, 실패 뒤에는 1/10마다; 요청 timeout도 1/3; 갱신마다 `SyncRep::sync_standbys()`를 sync 목록으로 보고; 다른 leader라는 응답이면 lease를 버리고 FATAL 뒤 abort), `LeaseFlush`(토큰이 lease의 epoch인 flush gate). 서버의 운영 노드 경로는 lease를 받은 뒤 갱신 스레드를 먼저 띄우고(복구가 lease보다 길 수 있음) `FencedBackend`로 감싼 저장소로 기동하며, 받은 epoch가 control 파일과 다르면 그것을 첫 쓰기로 기록한다. 테스트: node 단위 4개, 설정 1개, tests/fencing.rs(프로세스: 첫 기동의 epoch 1 기록, 다른 노드 기동 거부, 여러 lease 시간 동안 쓰기, 재시작 시 같은 epoch, witness 종료 뒤 다음 쓰기에서 SIGABRT와 그 커밋이 없는 것, witness 복귀 뒤 복구). 구현 중 정한 세부는 docs/notes.md "Writer node details".
+- `146b8c5` cluster: 운영 노드 연결 — 설정 `witness_address`(있으면 ha 모드; cluster_name과 replication_secret_file 필수, 비밀은 복제 채널과 같은 파일), control 파일에 epoch(오프셋 2128, 0 = lease를 가진 적 없음; 이전 파일은 0으로 읽힘), `cluster::node::acquire`(기동 복구 전에 control 파일의 epoch로 lease 요청; witness에 닿지 못하면 1초마다 다시 시도하고 신호로 끝남; 다른 leader나 거절이면 기동 거부), `LeaseKeeper`(lease 시간의 1/3마다 갱신, 실패 뒤에는 1/10마다; 요청 timeout도 1/3; 갱신마다 `SyncRep::sync_standbys()`를 sync 목록으로 보고; 다른 leader라는 응답이면 lease를 버리고 FATAL 뒤 abort), `LeaseFlush`(토큰이 lease의 epoch인 flush gate). 서버의 운영 노드 경로는 lease를 받은 뒤 갱신 스레드를 먼저 띄우고(복구가 lease보다 길 수 있음) `FencedBackend`로 감싼 저장소로 기동하며, 받은 epoch가 control 파일과 다르면 그것을 첫 쓰기로 기록한다. 테스트: node 단위 4개, 설정 1개, tests/fencing.rs(프로세스: 첫 기동의 epoch 1 기록, 다른 노드 기동 거부, 여러 lease 시간 동안 쓰기, 재시작 시 같은 epoch, witness 종료 뒤 다음 쓰기에서 SIGABRT와 그 커밋이 없는 것, witness 복귀 뒤 복구). 구현 중 정한 세부는 DESIGN r26.
 
-- `c075efe` cluster: 자동 승격과 계획 전환 — 대기 사본은 일관 지점에 닿은 뒤 1초마다 heartbeat(`node::Heartbeats`, flush 위치 포함)를 보내고, Promote 응답을 받으면 함께 온 lease를 바로 갱신하기 시작한 뒤(남은 재생이 lease보다 길 수 있음) 16단계의 승격 절차를 같은 프로세스에서 실행한다. `Standby::promote(Some(epoch))`는 복구 요청 교체와 새 epoch를 control 파일 쓰기 한 번에 기록한다. 정상 종료: 종료 체크포인트 뒤 갱신을 멈추고, sender가 남은 WAL을 보낸 뒤 Resign{이름, epoch, sync 목록, WAL 끝}을 보낸다 — witness는 lease 만료를 기다리지 않고, 그 WAL 끝까지 flush한 sync 대기 사본만 다음 heartbeat에서 승격한다(상태 파일은 그때까지 그대로라 먼저 재기동한 leader는 lease를 되찾는다). sync 강등: `SyncRep`의 대기 사본 집합에 세대 번호를 두고, ha 모드에서는 빈 집합을 witness가 확인(갱신 응답)한 뒤에만 Degraded로 커밋을 푼다; keeper는 집합이 바뀌면 다음 갱신을 기다리지 않고 50ms 안에 보고한다. `tidemark promote`는 설정 파일에 witness_address가 있으면 거절하고, 서버는 ha 모드에서 promote 파일을 무시한다(WARNING). 테스트: witness resign 단위 1개, SyncRep 게이트 1개, node(keeper 보고·resign·heartbeat), tests/fencing.rs 두 번째 시나리오(kill -9 뒤 lease + margin 이후 자동 승격과 커밋 보존, 옛 운영 노드 기동 거부와 새 베이스 백업으로 대기 사본 재구성, 정상 종료에 의한 전환과 make-standby 복귀, 대기 사본 종료 뒤 강등된 커밋). 구현 중 정한 세부는 docs/notes.md "Failover details".
+- `c075efe` cluster: 자동 승격과 계획 전환 — 대기 사본은 일관 지점에 닿은 뒤 1초마다 heartbeat(`node::Heartbeats`, flush 위치 포함)를 보내고, Promote 응답을 받으면 함께 온 lease를 바로 갱신하기 시작한 뒤(남은 재생이 lease보다 길 수 있음) 16단계의 승격 절차를 같은 프로세스에서 실행한다. `Standby::promote(Some(epoch))`는 복구 요청 교체와 새 epoch를 control 파일 쓰기 한 번에 기록한다. 정상 종료: 종료 체크포인트 뒤 갱신을 멈추고, sender가 남은 WAL을 보낸 뒤 Resign{이름, epoch, sync 목록, WAL 끝}을 보낸다 — witness는 lease 만료를 기다리지 않고, 그 WAL 끝까지 flush한 sync 대기 사본만 다음 heartbeat에서 승격한다(상태 파일은 그때까지 그대로라 먼저 재기동한 leader는 lease를 되찾는다). sync 강등: `SyncRep`의 대기 사본 집합에 세대 번호를 두고, ha 모드에서는 빈 집합을 witness가 확인(갱신 응답)한 뒤에만 Degraded로 커밋을 푼다; keeper는 집합이 바뀌면 다음 갱신을 기다리지 않고 50ms 안에 보고한다. `tidemark promote`는 설정 파일에 witness_address가 있으면 거절하고, 서버는 ha 모드에서 promote 파일을 무시한다(WARNING). 테스트: witness resign 단위 1개, SyncRep 게이트 1개, node(keeper 보고·resign·heartbeat), tests/fencing.rs 두 번째 시나리오(kill -9 뒤 lease + margin 이후 자동 승격과 커밋 보존, 옛 운영 노드 기동 거부와 새 베이스 백업으로 대기 사본 재구성, 정상 종료에 의한 전환과 make-standby 복귀, 대기 사본 종료 뒤 강등된 커밋). 구현 중 정한 세부는 DESIGN r26.
 
 - `66f36d5` cluster: 통합 테스트와 문서 — tests/fencing.rs에 두 시나리오 추가: kill -STOP으로 얼린 운영 노드 → 대기 사본 자동 승격 → kill -CONT 뒤 옛 운영 노드는 커밋하지 못하고 SIGABRT; failpoint(`fence-checked=wait:파일`, 새 지점 `lease-lost=sleep`)로 fence 검사를 지난 쓰기를 붙잡아 둔 채 전환한 뒤 깨우면 그 쓰기가 옛 운영 노드의 WAL에 그대로 들어가는 것(TOCTOU 한계, 사본을 witness 없이 기동해 확인하고 새 운영 노드에는 없음). docs/SETUP.md에 witness 구성, 자동 승격, 계획 전환, failpoint 사용법.
 
-남은 단위: 없음. 구현 중 정한 세부(docs/notes.md의 "Witness protocol details", "Writer node details", "Failover details")는 DESIGN 반영 대기 중이다.
+남은 단위: 없음. 구현 중 정한 세부는 DESIGN r26 [witness 프로토콜과 노드 동작]으로 옮겼다.
 
 1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
 
 ## 완료: 3단계 19번 (reader 노드: WAL 인덱스 + 지연 재생)
 
-설계는 `docs/notes.md` "Reader node design (step 19)" (추천대로 정함, DESIGN 반영 대기). reader는 공유 스토리지의 WAL을 직접 읽고 복제 채널로는 위치만 주고받는다(PolarDB 방식).
+설계는 DESIGN r27 [reader 노드] (추천대로 정함). reader는 공유 스토리지의 WAL을 직접 읽고 복제 채널로는 위치만 주고받는다(PolarDB 방식).
 
 - `1f498ed` reader: `reader::WalIndex`(페이지 → 레코드 시작 LSN 목록; full page image나 초기화 레코드가 앞선 항목을 대체; 체크포인트 redo로 trim), `reader::redo_for_page`, 복구·대기 사본과 공유하는 `access::redo_page`.
 - `2ca651c` reader: 읽기 전용 버퍼 풀(`BufferPool::with_source`, `PageSource`, `apply_if_resident`; dirty 표시와 extend는 동작하지 않음), `reader::LazyReplay`(풀에 없는 페이지는 fetch 때 rebuild 레코드 또는 디스크 + 인덱스의 레코드로 만들고, 풀에 있는 페이지는 레코드가 올 때 따라가기 스레드가 바로 적용), 체크섬 불일치 재읽기(2ms × 50), trim 경쟁 검출(`Pending::floor`), `wal::RecordFetcher`.
@@ -137,7 +137,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 ## 완료: 3단계 20번 (writer의 flush 제약 + reader 지연 한도)
 
-설계는 `docs/notes.md` "Flush constraint and reader lag limit (step 20)" (추천대로 정함, DESIGN 반영 대기).
+설계는 DESIGN r28 [flush 제약과 reader 지연 한도] (추천대로 정함).
 
 - `a4f1ade` wal: `wal::ReaderSet`(reader별 재생 위치, 최소값 이하 LSN의 페이지만 flush 허용, `wait_for`가 `reader_flush_timeout` 뒤 뒤처진 reader 제외, `reader_max_lag` 초과 시 보고 시점에 제외), 버퍼 풀의 flush 검사와 victim 대기, 체크포인트의 대기 후 재시도, sender의 join/report/leave와 제외된 reader 끊기, reader 보고 주기 10ms, `Reader::future_reads`.
 - (이 문서와 같은 커밋) reader: 설정 `reader_flush_timeout`(기본 5s)·`reader_max_lag`(기본 0)를 tidemark.conf로 노출하고 서버가 `ReaderSet::configure` 호출. 안전 지점: 붙은 뒤 writer가 처음 알려 준 flush 위치(`Reader::attached`)까지 재생하면 `Reader::is_safe()`, 연결이 끊기면 해제(`detached`). 제외된 reader는 프로세스를 유지하고 알고 있는 WAL을 따라잡은 뒤 다시 붙는다. 필요한 WAL이 지워졌다는 거절을 받으면 `ReaderLink::failed` → 프로세스가 FATAL로 종료. reader link가 EINTR(SIGCONT)에 연결을 끊던 문제 수정. 테스트: link 단위 3개(안전 지점, 제외 뒤 재부착, WAL 삭제 시 실패), 설정 1개, tests/standby.rs 프로세스 시나리오(kill -STOP으로 얼린 reader가 한도 뒤 제외되고 writer는 계속 진행, kill -CONT 뒤 재부착과 안전 지점).
@@ -146,7 +146,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 ## 완료: 3단계 21번 (running-xacts 기록과 reader 스냅샷, xmin 피드백)
 
-설계는 `docs/notes.md` "Reader snapshots and xmin feedback (step 21)" (추천대로 정함, DESIGN 반영 대기).
+설계는 DESIGN r29 [reader 스냅샷과 xmin 피드백] (추천대로 정함).
 
 - `226fac6` txn: running-xacts 레코드(`txn::RunningXacts`, Xact rmgr info 3, 블록 없음, `next_xid`와 실행 중 xid 목록; redo 없음). `Engine::log_running_xacts`: 체크포인트가 redo 지점을 정한 직후 기록하고(기동·종료 체크포인트 포함), checkpointer가 15초마다(`BackgroundConfig::running_xacts_interval`) 그 뒤로 WAL이 쓰였을 때만 기록 후 flush한다. 테스트: 레코드 단위 3개, 체크포인트의 redo 지점 레코드와 재기동 뒤 빈 목록, 주기 기록과 유휴 시 무기록.
 
@@ -158,11 +158,11 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 - (이 문서와 같은 커밋) reader/access/buffer/sql: 재생과 질의의 충돌. 재생은 질의를 기다리지 않고, 질의가 40001 "canceling statement due to conflict with recovery"로 실패한다(열린 블록은 실패 상태). (1) vacuum 충돌: heap PRUNE 레코드의 main data에 "지운 버전을 죽게 만든 가장 새로운 xid"(`heap::prune_conflict_xid`; 아무도 볼 수 없던 버전뿐이면 0)를 싣는다(레코드 형식 변경, redo는 무시). reader의 follow 스레드는 레코드를 적용하기 전에 xmin이 그 xid 이하인 열린 스냅샷을 표시하고(`KnownXids::conflict`/`has_conflict`), 세션은 문장이 끝난 뒤 표시를 확인한다(`Session::checked_for_conflict`; 새 스냅샷은 표시가 없다). (2) DROP 충돌: `WalIndex`가 삭제된 relation을 기억하고(`is_dropped`), `PageSource::dropped`/`LazyReplay::load`와 읽기 전용 풀의 `nblocks`가 그 relation과 없는 파일을 `BufferError::Dropped`로 거절한다(→ 40001). 재생은 pin된 버퍼를 건너뛰고 버린다(`BufferPool::discard_relation_buffers`; 이전에는 재생이 FATAL로 멈췄다). reader는 재생한 DROP의 파일 핸들을 닫는다(`StorageBackend::forget`). 테스트: heap 1개 확장(PRUNE 레코드의 xid), known xids 1개, 풀 1개, 인덱스 1개 확장, sql 2개(vacuum이 지운 행이 필요한 스냅샷의 실패와 새 스냅샷, DROP된 테이블과 pin된 페이지), tests/standby.rs 1개(두 프로세스: reader 스냅샷이 writer의 vacuum을 붙잡았다가 풀림, DROP 충돌 뒤에도 재생 계속). 프로세스 테스트가 찾은 문제: DROP 뒤에도 reader가 열어 둔 파일에서 옛 페이지를 읽어 옛 스냅샷이 0행을 돌려주었다(삭제된 relation을 기억해 거절하도록 고침).
 
-남은 단위: 없음. 설계 세부는 `docs/notes.md` "Reader snapshots and xmin feedback (step 21)"에 있고 DESIGN 반영 대기 중이다(r29).
+남은 단위: 없음. 설계 세부는 DESIGN r29.
 
 ## 완료: 3단계 22번 (writer 장애 시 reader 승격)
 
-설계는 `docs/notes.md` "Reader promotion (step 22)": witness가 지시하면 reader가 같은 프로세스에서 일반 기동(크래시 복구)으로 writer가 된다, 새 timeline 없음, WAL의 EPOCH 레코드, witness는 reader를 대기 사본보다 먼저 승격, primary_address 목록.
+설계는 DESIGN r30 [reader 승격]: witness가 지시하면 reader가 같은 프로세스에서 일반 기동(크래시 복구)으로 writer가 된다, 새 timeline 없음, WAL의 EPOCH 레코드, witness는 reader를 대기 사본보다 먼저 승격, primary_address 목록.
 
 - 단위 1 `22cb52d` wal/reader: EPOCH 레코드(Xlog rmgr info 4, main data = epoch u64 LE, redo 없음, `wal::record_epoch`). `StartOptions::epoch`가 있으면(ha 모드: 서버가 lease의 epoch를 넘김) `Engine::start_with`가 복구 뒤, 복구 종료 체크포인트 전에 매 기동마다 기록하고 control 파일의 epoch도 그 체크포인트로 기록한다. reader는 본 것 중 가장 높은 writer epoch를 유지한다(`Reader::writer_epoch`: 기동 때 control 파일 값, 이후 EPOCH 레코드). 테스트: recovery 1개(lease 없으면 무기록, 매 기동 기록, redo 지점 앞, control 파일), reader 1개(control 파일과 WAL에서 배움).
 

@@ -4,6 +4,20 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r30 (2026-12-09)
+  - [추가] reader 승격(22단계): witness 지시로 같은 프로세스에서 크래시 복구를 거쳐 writer로 기동, 새 timeline 없음, WAL의 EPOCH 레코드, witness의 reader heartbeat와 reader 우선 승격(대기 사본은 reader가 없을 때만), 승격 전 갱신으로 확인, primary_address 주소 목록과 Keepalive의 epoch로 새 writer 찾기. ha_and_backup_design [reader 승격] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
+  - [수정] [전환과 fencing]의 "승격 시 timeline 증가"는 대기 사본 승격에 한정한다. r25의 "WAL의 epoch는 22번에서" 한계를 EPOCH 레코드로 해소.
+- r29 (2026-12-09)
+  - [추가] reader 스냅샷과 xmin 피드백(21단계): running-xacts 레코드와 기록 시점, reader의 알려진 xid와 준비 조건, reader 트랜잭션 관리자, 읽기 전용 질의(25006, 문장 단위 57P03), Feedback의 xmin, 복구 충돌(40001: vacuum이 지운 행, drop된 relation). ha_and_backup_design [reader 스냅샷과 xmin 피드백] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
+  - [수정] heap PRUNE 레코드에 main data(충돌 기준 xid)를 추가한다.
+- r28 (2026-12-09)
+  - [추가] flush 제약과 reader 지연 한도(20단계): ReaderSet, 보류된 victim과 체크포인트의 대기, reader_flush_timeout·reader_max_lag에 의한 제외, 안전 지점, 제외된 reader의 재합류, WAL이 없을 때의 종료. ha_and_backup_design [flush 제약과 reader 지연 한도] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
+  - [수정] flush 제약의 대상은 붙어 있는 reader다. docs/notes.md의 미결 "모든 victim의 flush가 보류될 때"는 제한 시간 대기 뒤 제외로 정한다.
+- r27 (2026-12-09)
+  - [추가] reader 노드(19단계): 공유 스토리지에서 WAL을 직접 읽고 채널은 위치만, 쓰지 않는 reader와 읽기 전용 풀, WalIndex와 trim, 상주 페이지 즉시 적용, Attach 메시지, `--role reader`. ha_and_backup_design [reader 노드] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
+  - [수정] [공유 스토리지에서 writer/reader 조율]의 지연 재생: 풀에 있는 페이지에는 바로 적용하고, 풀에 없는 페이지만 지연 재생한다.
+- r26 (2026-12-09)
+  - [추가] witness 프로토콜과 노드 동작(18단계 보충): lease 시간의 출처와 갱신 주기, 요청-응답 교환, 갱신 승인 조건, 첫 leader의 epoch, 재지시, 노드 이름과 비밀, 운영 노드 기동과 lease 상실, 대기 사본 heartbeat와 승격 시 epoch 기록, resign(계획 전환), ha 모드의 수동 승격 거절, 강등 확인. ha_and_backup_design [witness 프로토콜과 노드 동작] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
 - r25 (2026-12-07)
   - [수정] open_questions "다중 서버 공유 스토리지 방식과 스토리지 레벨 fencing 방식"의 결정 시점을 "18단계 전"에서 "실제 다중 서버 배포 전"으로 옮긴다 (답변: 추천 A). 18단계는 한 서버의 프로세스들로 epoch + lease와 witness를 구현하고, 스토리지 레벨 fencing은 fencing 토큰을 연결 지점으로 남긴다.
   - [추가] fencing과 자동 전환(18단계) 세부: witness가 주는 lease, 쓰기 직전 검사와 abort, lease 시간, witness 프로세스와 상태 파일, 자동 승격 규칙(동기 상태였던 대기 사본만), 자체 failpoint. ha_and_backup_design [fencing과 자동 전환 세부] 참고. (답변: 추천)
@@ -497,12 +511,12 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
     이는 다중 서버 공유 스토리지 방식 결정 때 함께 정한다. 파일 접근 trait의 fencing 토큰이 그 연결 지점이다 (Oracle RAC가 I/O fencing과 node eviction을 함께 쓰는 이유와 같다).
   - 테스트는 failpoint로 이 창을 의도적으로 재현해, 현재 구현의 보호 범위와 한계를 문서화한다.
 - 자동 전환의 판단은 두 노드가 아닌 별도의 witness가 한다 (split-brain 방지).
-- 승격 시 timeline ID를 증가시켜 WAL 이력의 분기점을 기록한다 (PG timeline과 동일).
+- 승격 시 timeline ID를 증가시켜 WAL 이력의 분기점을 기록한다 (PG timeline과 동일). 대기 사본의 승격에 해당한다. 공유 스토리지의 reader 승격은 timeline을 유지한다 (r30).
 
 [fencing과 자동 전환 세부] (r25, 18단계)
 - 켜기: 노드 설정에 witness_address가 있으면 fencing과 자동 전환이 켜진다 (ha 설치 모드). 없으면 지금까지와 같다 (고정 토큰, 검사 없음, 수동 전환만).
 - lease의 권위는 witness다: 운영 노드는 witness에 갱신을 요청해 lease를 받는다. 2단계의 운영 노드와 대기 사본은 저장소를 공유하지 않으므로 공유 control 파일 대신 witness의 상태 파일이 현재 epoch와 leader를 갖는다. 각 노드는 자기 control 파일에 epoch를 기록한다.
-  한계: WAL에 epoch를 남기는 것은 공유 스토리지의 reader가 필요로 하는 3단계(22번)에서 추가한다.
+  WAL의 epoch는 22단계에서 EPOCH 레코드로 남긴다(r30). 공유 스토리지 구성(3단계)에서는 공유 control 파일이 epoch의 공유 기록이다.
 - lease 시간: lease_time(기본 10s), 갱신 주기는 그 1/3. 노드는 요청을 보낸 시각부터 lease_time만 유효하다고 보고, witness는 응답한 시각부터 lease_time + lease_margin(기본 2s, 시계 속도 오차 여유)이 지나야 다른 노드를 leader로 만든다. 단조 시계의 경과 시간만 쓰고 노드 사이의 벽시계는 비교하지 않는다.
   근거: RTO 30초 목표(r24)에서 감지 12초 + 승격 수 초로 여유가 있다. 요청 시각 기준이라 노드 쪽이 항상 먼저 만료된다.
 - 쓰기 직전 검사: ha 모드의 저장소 backend(cluster::FencedBackend)는 모든 변경 연산(write, create, remove, truncate) 직전에 토큰의 epoch가 현재 epoch와 같은지, lease가 유효한지 검사하고, 아니면 프로세스를 abort한다 (FATAL 로그). sync와 읽기는 검사하지 않는다.
@@ -518,15 +532,123 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
   근거: 통합 테스트는 서버 바이너리를 따로 띄우므로 프로세스 밖에서 켤 수 있어야 하고, `cargo test`가 만드는 dev 빌드에서 그대로 동작해야 한다. release 빌드에는 코드가 없다.
   검사 직후 쓰기 직전의 지점(`fence-checked`)에서 멈춘 옛 운영 노드의 쓰기는 깨어난 뒤 그대로 나간다. 이 한계(TOCTOU)는 테스트로 재현해 문서화하고, 막는 것은 스토리지 레벨 fencing의 몫이다.
 
+[witness 프로토콜과 노드 동작] (r26, 18단계)
+- 설정 위치: lease_time과 lease_margin은 witness의 설정이다. lease 시간은 승인(Lease, Promote 응답)에 실려 가므로 노드가 witness가 가정하는 것보다 긴 lease를 쓸 수 없다. 노드는 받은 시간의 1/3마다 갱신한다. 갱신 요청의 timeout도 1/3이고, 실패한 뒤 다음 시도는 1/10 뒤다.
+- 교환: 모든 교환은 노드의 요청 하나와 witness의 응답 하나다. witness는 대기 사본의 heartbeat(Beat)에 답하면서 승격을 정하므로 노드에 먼저 접속하지 않는다. "연결된 대기 사본"은 마지막 heartbeat가 lease_time 이내이고 연결이 열려 있는 것이다. flush 위치가 같으면 먼저 요청한 대기 사본을 승격한다.
+- Promote 응답은 새 leader의 첫 lease를 함께 실어, 승격 자체의 쓰기도 lease 아래에 있게 한다.
+- 갱신은 leader 이름과 정확히 현재 epoch일 때만 승인한다. leader 이름에 다른 epoch이면 오류다 (같은 이름의 두 번째 노드, 다른 클러스터의 상태 파일). 그래서 노드는 lease를 쓰기 전에 epoch를 control 파일에 기록한다.
+  결과: 첫 leader가 승인 뒤 epoch 1을 기록하기 전에 죽으면 운영자가 witness.state를 지울 때까지 막힌다 (새 클러스터에서만 생기므로 해가 없다).
+- leader가 없는 클러스터의 첫 운영 노드는 epoch = max(witness의 epoch, 노드 control 파일의 epoch) + 1을 받는다. witness 디렉토리를 잃어도 epoch가 뒤로 가지 않는다.
+- 승격 지시를 받고 운영 노드로 올라오기 전에 죽은 대기 사본(leader 이름으로, leader의 lease가 만료된 뒤 heartbeat하는 대기 사본)에는 같은 epoch로 다시 승격을 지시한다. 이때 다른 대기 사본은 failover_allow_data_loss가 아니면 승격하지 않는다 (새 leader가 sync 목록을 보고한 적이 없다).
+- sync 목록은 저장하지 않는다: witness가 재시작하면 leader가 한 번 갱신할 때까지 승격 대상이 없다.
+- 노드 이름(cluster_name): 1~63바이트, 공백과 제어 문자 없음, 클러스터 안에서 유일. witness_address가 있으면 cluster_name과 replication_secret_file이 필수다. witness 채널의 비밀은 replication_secret_file이다 (r16의 노드 간 공유 비밀 하나; 별도 설정 없음).
+- 운영 노드 기동: witness에 닿지 못하면 1초마다 다시 요청하고(서로 다른 실패는 한 번씩 로그) 응답이나 신호를 기다린다. 다른 leader를 알려 주는 응답이나 거절(leader 이름에 다른 epoch, 인증 실패)이면 기동이 실패한다.
+  근거: 노드와 witness를 어떤 순서로 띄워도 되게 한다.
+  갱신 스레드는 기동 복구 전에 시작한다 (복구가 lease보다 길 수 있다).
+- 갱신 응답이 다른 leader를 알려 주면 lease를 버리고 바로 abort한다 (FATAL "lost the writer lease"). 다음 쓰기까지 기다리지 않는다.
+  근거: 그동안 클러스터가 떠난 이력을 읽기 결과로 내보낸다.
+- fencing은 운영 노드 경로에만 건다. 대기 사본은 lease 없이 고정 토큰으로 쓰고, 첫 lease는 Promote 응답으로 받는다. restore, initdb, make-standby는 어떤 서버도 열지 않은 클러스터에서 돌므로 witness에 묻지 않고 control 파일의 epoch를 유지한다.
+- 대기 사본의 heartbeat: 일관 지점에 닿은 뒤부터 1초마다(설정 아닌 상수) 보낸다. 승격될 수 없는 대기 사본은 후보가 아니다.
+- 승격되는 대기 사본은 Promote 응답의 lease를 남은 재생보다 먼저 갱신하기 시작하고, 대기 사본 모드를 끝내는 control 파일 쓰기 한 번에 새 epoch를 함께 기록한다. 그 쓰기 전에 죽으면 witness가 다시 승격을 지시하고, 뒤에 죽으면 그 epoch의 lease를 요청하는 운영 노드로 기동한다.
+- 계획 전환(resign): 운영 노드의 정상 종료는 종료 체크포인트와 sender의 남은 WAL 전송 뒤에 Resign{이름, epoch, sync 목록, WAL 끝}을 보내 lease를 바로 만료시킨다. witness는 heartbeat의 flush 위치가 그 WAL 끝 이상인 동기 대기 사본만 다음 heartbeat에서 승격한다. resign의 sync 목록은 갱신을 멈춘 순간(sender가 끊기기 전)의 것이다.
+  근거: 종료 때 기다리던 커밋은 대기 사본의 flush 없이 풀리고(r24), WAL 끝이 없는 대기 사본은 옛 운영 노드가 따라갈 수도 없다.
+  witness는 resign 때 상태 파일을 쓰지 않는다: 대기 사본이 승격될 때까지 leader가 기록에 남으므로, 먼저 다시 기동한 leader는 lease를 되찾는다.
+- ha 모드의 수동 승격: `tidemark promote`는 tidemark.conf에 witness_address가 있으면 거절한다. witness_address를 -c로 받은 서버는 promote 파일을 무시한다 (WARNING). 전환은 운영 노드의 정상 종료로 한다.
+- 강등(r25 보충): 커밋은 빈 sync 목록을 보고한 갱신의 응답을 받은 뒤에 풀린다. 대기 사본이 sync 목록에 들어온 것도 같은 방법으로 보고하지만 기다리지 않는다 (witness가 알기 전까지는 승격 대상이 아닐 뿐이다).
+
 [공유 스토리지에서 writer/reader 조율] (PolarDB for PostgreSQL 방식)
-- flush 제약: writer는 페이지 LSN이 모든 reader의 재생 완료 LSN 이하일 때만 해당 페이지를 디스크에 쓴다.
+- flush 제약: writer는 페이지 LSN이 붙어 있는(attached) 모든 reader의 재생 완료 LSN 이하일 때만 해당 페이지를 디스크에 쓴다 (r28: 붙기 전의 페이지는 reader의 안전 지점으로 다룬다).
   근거: reader가 디스크에서 자신이 보는 시점보다 미래 상태의 페이지를 읽는 일을 원천 차단한다.
   hint bit 변경은 FPI 정책에 따라 LSN을 전진시키므로 이 제약을 우회하지 않는다. 같은 체크포인트 주기 내의 이후 hint 변경은 LSN을 바꾸지 않지만, 가시성 판단이 스냅샷 우선이므로 정합성에 영향이 없다.
-- 지연 재생: reader는 WAL을 받으면 "페이지 → 해당 페이지를 변경한 WAL 위치 목록" 인덱스만 갱신하고, 실제 페이지 접근 시 page LSN부터 필요한 만큼만 적용한다.
-- reader 지연 한도를 두고, 초과한 reader는 클러스터에서 제외해 writer의 flush와 체크포인트가 막히지 않게 한다.
+- 지연 재생: reader는 WAL을 읽으면 "페이지 → 해당 페이지를 변경한 WAL 위치 목록" 인덱스만 갱신하고, 실제 페이지 접근 시 page LSN부터 필요한 만큼만 적용한다.
+  r27: reader는 WAL을 공유 스토리지에서 직접 읽는다 (복제 채널은 위치만 나른다). 버퍼 풀에 이미 있는 페이지에는 레코드를 바로 적용하고, 풀에 없는 페이지만 로드할 때 지연 재생한다. [reader 노드] 참고.
+- reader 지연 한도를 두고, 초과한 reader는 클러스터에서 제외해 writer의 flush와 체크포인트가 막히지 않게 한다. [flush 제약과 reader 지연 한도](r28) 참고.
 - 쓰는 도중의 페이지를 읽은 경우 체크섬 불일치로 감지하고 재시도한다.
 - writer는 진행 중인 트랜잭션 정보를 주기적으로 WAL에 기록해 reader가 MVCC 스냅샷을 구성할 수 있게 한다 (PG hot standby의 running-xacts와 동일).
 - reader는 자신의 가장 오래된 스냅샷 xmin을 writer에 보고하고, writer의 vacuum과 autovacuum은 이를 고려한다 (PG hot_standby_feedback과 동일).
+  두 항목의 세부는 [reader 스냅샷과 xmin 피드백](r29).
+
+[reader 노드] (r27, 19단계)
+- WAL의 출처: reader는 공유 스토리지의 WAL(writer의 세그먼트 파일)을 직접 읽는다. 복제 채널은 위치만 나른다: writer의 flush 위치를 reader로, reader의 재생 위치와 아직 필요한 가장 오래된 LSN을 writer로.
+  근거: PolarDB 방식. Aurora식 WAL 바이트 전송은 공유 스토리지에 이미 있는 것을 다시 보내고 reader에 개인 저장소가 필요하다.
+- reader는 공유 스토리지에 아무것도 쓰지 않는다: 데이터 페이지, WAL, control 파일 모두. control 파일은 시작할 redo 지점을 찾으려고 읽기만 한다.
+  reader의 버퍼 풀은 읽기 전용이다: dirty 표시는 아무 일도 하지 않고(메모리에서 설정한 hint bit는 eviction 때 사라진다), extend는 오류다.
+- 인덱스(reader::WalIndex): 페이지 → 그 페이지를 바꾼 레코드의 시작 LSN 목록. full page image나 페이지 초기화를 담은 레코드는 그 페이지의 이전 항목을 대체한다. 레코드는 페이지를 쓸 때 WAL에서 다시 읽는다.
+  체크포인트 레코드를 색인하면 그 redo 지점 이전 항목을 지운다 (디스크가 그 내용을 갖고 있다). 지우는 중에 디스크에서 읽은 페이지는 trim 지점이 바뀐 것으로 감지해 다시 읽는다.
+- 상주 페이지: WAL을 따라가는 스레드가 레코드를 버퍼 풀에 있는 페이지에는 바로 적용하고, 풀에 없는 페이지만 로드할 때 지연 재생한다.
+  근거: fetch가 따라잡으려고 페이지의 exclusive lock을 잡지 않으므로 다른 페이지를 쥔 질의와 lock 순서 문제가 없고, 풀을 통해 보는 페이지는 재생 위치보다 오래되지 않는다.
+- 체크섬이 맞지 않는 페이지는 2ms 간격으로 50번 다시 읽은 뒤 오류로 보고한다 (쓰는 도중의 페이지).
+- 따라가기: 체크섬과 prev_lsn 체인이 맞는 레코드는 writer가 flush를 알리기 전이라도 받아들인다. 알림이 없으면 50ms마다 WAL을 확인한다.
+- 채널: reader는 Start 대신 Attach{timeline, needed, name}을 보낸다. 역할이 다르므로 reader는 동기 대기 사본이 되지 않는다. writer는 flush 위치가 전진할 때와 유휴 시 Keepalive{flushed}를 보내고, reader는 매번 답하며 자기 위치가 바뀌면 스스로도 보고한다(10ms마다 확인, r28): Feedback{flushed: needed, replayed}.
+  sender는 reader가 필요로 하는 가장 오래된 LSN의 세그먼트부터 지우지 않는다 (대기 사본의 hold와 같음). timeline이 다르거나 지워진 세그먼트가 필요한 reader는 거절한다. reader도 max_wal_senders 하나를 차지한다.
+- pg_stat_replication: reader는 state 'streaming', sync_state 'async', flush_lsn = replay_lsn인 행으로 보인다.
+  한계: reader와 대기 사본을 구분하는 컬럼이나 state 값이 없다 (docs/notes.md 미결).
+- 서버: `tidemark server -D <공유 디렉토리> --role reader [--config <파일>] [-c name=value]...`. 디렉토리의 tidemark.conf는 writer의 것이므로 reader의 설정(port, primary_address, cluster_name, replication_secret_file)은 --config에서 읽는다. --config가 없으면 디렉토리의 파일을 읽고 다른 값은 -c로 덮어쓴다.
+  --role은 writer(기본) | reader. 대기 사본은 여전히 control 파일로 정해진다. 대기 사본의 디렉토리에서 reader는 거절한다. primary_address가 없으면 경고와 함께 붙지 않은 채로 실행한다 (안전하지 않으므로 질의를 받지 않는다, r28).
+- 한계: 생성하는 WAL을 아직 읽지 않은 relation은 디스크에서 0으로 채운 블록으로 보인다 (reader의 카탈로그도 아직 그 relation을 모른다).
+
+[flush 제약과 reader 지연 한도] (r28, 20단계)
+- 제약: writer는 페이지 LSN이 붙어 있는 reader들의 재생 위치 최솟값 이하일 때만 그 페이지를 쓴다. 최솟값은 wal::ReaderSet(WAL이 소유, SyncRep과 같은 자리)에 reader의 sender가 넣고, BufferPool::flush_frame이 검사한다. reader가 없으면 atomic load 하나다. bgwriter는 보류된 페이지를 건너뛴다.
+- 꼭 써야 하는 쓰기는 기다린다: eviction의 victim이 보류되면 WAL을 그 페이지 LSN까지 flush하고(reader는 flush된 WAL만 재생한다) reader를 기다린다. 체크포인트는 reader가 flush 위치까지 재생하기를 기다린 뒤 다시 쓴다 (최대 20회).
+- 지연 한도: reader_flush_timeout(기본 5s, 0은 허용하지 않음) 뒤에도 뒤처진 reader는 제외한다. reader_max_lag(MB, 단위 없이; 기본 0 = 한도 없음)보다 뒤처진 reader는 보고하는 즉시 제외한다. 제외된 reader는 더 이상 최솟값에 들지 않고, sender가 오류를 보낸 뒤 연결을 끊는다.
+  근거: "모든 victim의 flush가 보류될 때"의 선택지 (a) Exhausted, (b) 대기, (c) 뒤처진 reader 제외 중 (b)를 제한 시간까지 한 뒤 (c). Exhausted는 세션이 어쩔 수 없는 이유로 실패하는데, reader는 보통 수 ms 뒤처져 있을 뿐이다.
+- reader는 위치가 바뀌면 10ms 안에 보고한다 (eviction이 그것을 기다린다).
+- 안전 지점: 제약은 reader가 붙어 있는 동안만 성립한다. 붙기 전에 쓰인 페이지는 그때 writer의 flush 위치까지의 것이다. writer가 reader를 제약에 넣은 뒤 처음 보내는 flush 위치가 그 reader의 안전 지점이다(Reader::attached). reader는 붙어 있고 안전 지점까지 재생했으면 안전하다(Reader::is_safe; 로그 "reader is consistent with the writer's disk at X"). 연결을 잃으면 이유와 관계없이 해제된다. primary_address가 없는 reader는 안전하지 않다. 질의는 안전한 reader만 받는다 (r29).
+- 제외된 reader는 끊긴 reader와 같이 다루고 프로세스는 유지한다: 들은 WAL까지 재생한 뒤 다시 붙어 새 안전 지점을 받는다. 제외 알림(sender::EXCLUDED)에는 의존하지 않는다 (writer가 바로 닫으므로 reset에 묻힐 수 있다).
+  근거: 레코드는 디스크 내용과 관계없이 LSN 순으로 적용되므로 풀의 페이지는 유효하고, 재시작은 redo 지점부터 WAL을 다시 색인할 뿐이다.
+- WAL 없음: 필요한 세그먼트가 지워져 writer가 attach를 거절하면 reader는 따라잡을 수 없다: FATAL 로그 뒤 오류로 종료한다. 다시 기동하면 writer의 현재 redo 지점부터 시작한다 (재기동은 운영자나 supervisor의 몫; 프로세스 안에서 다시 시작하지 않는다).
+- 한계: reader는 다시 실행되거나 연결 timeout(wal_receiver_timeout)이 되어야 자신이 붙어 있지 않음을 안다. 멈췄다 깨어난 reader는 그전에 미래의 페이지를 읽을 수 있다 (Reader::future_reads로 센다; r29에서 그 문장의 오류).
+
+[reader 스냅샷과 xmin 피드백] (r29, 21단계; PG hot standby, PolarDB와 비교)
+- running-xacts 레코드: Xact rmgr, info 3, 블록 없음, main data `next_xid u64 | count u32 | xids u64...`. redo할 것이 없고 복구와 대기 사본은 지나친다. 기록 시점:
+  - 모든 체크포인트가 redo 지점을 정한 직후 (복구 종료와 종료 체크포인트 포함; PG는 종료 때 생략하고 "실행 중 없음"으로 본다). control 파일의 redo 지점에서 시작하는 reader는 먼저 하나를 읽는다.
+  - checkpointer가 15초마다, 마지막 기록 뒤 WAL이 늘었으면 flush와 함께 (running_xacts_interval, 설정 아님; PG LOG_SNAPSHOT_INTERVAL_MS, PG에서는 bgwriter가 한다).
+  - reader가 붙을 때 (아래 "준비").
+  reader가 없어도 항상 기록한다 (wal_level 없음; 체크포인트마다 작은 레코드 하나).
+  목록은 커밋을 막지 않고 뜬다 (PG와 같음): 목록의 xid의 COMMIT/ABORT 레코드가 목록 레코드보다 앞에 있을 수 있다.
+  기각: 목록을 정확히 하려고 커밋 레코드 삽입 동안 실행 중 목록의 lock을 잡는 것 (그 lock 아래에서 commit log 페이지 I/O가 날 수 있다).
+- reader의 알려진 xid: next(본 가장 큰 xid + 1)와 실행 중으로 보는 xid 집합. WAL을 따라가는 스레드가 관리한다.
+  - xid >= next인 레코드는 적용하기 전에 next부터 그 xid까지 모두 추가한다 (PG RecordKnownAssignedTransactionIds).
+  - COMMIT/ABORT는 commit log 페이지를 바꾼 뒤 그 xid를 뺀다 (상태 조회는 writer처럼 집합을 먼저, 그다음 commit log를 본다).
+  - running-xacts 레코드는 그 next_xid 미만이면서 목록에 없는 xid를 모두 뺀다 (끝났거나 writer 크래시로 잃은 것; PG는 가장 오래된 실행 중 xid 미만만 정리). 집합이 준비된 뒤에는 목록의 xid를 추가하지 않는다.
+  스냅샷은 그 복사본이다: xmax = next, 실행 중 = 집합.
+- 준비: 집합은 안전한 동안(r28) 처음 만난 running-xacts 레코드에서 시작한다: commit log 상태가 아직 진행 중인 목록의 xid + 시작 이후 본, 목록의 next_xid 이상인 xid. commit log는 그때부터만 정확하다 (안전 지점 전에는 디스크의 페이지가 reader의 미래일 수 있다).
+  15초를 기다리지 않도록 reader가 붙으면 writer가 기록한다: reader는 writer의 첫 Keepalive(안전 지점) 전에는 보고하지 않고, writer는 reader의 첫 보고 때 기록하고 flush한다.
+  근거: 붙은 직후에 기록하면 레코드가 안전 지점 앞에 놓이고, 첫 Keepalive 직후에 기록하면 공유 WAL을 앞서 읽는 reader가 안전 지점을 알기 전에 그 레코드를 지나칠 수 있다.
+- reader의 트랜잭션 관리자: 알려진 xid와 reader 풀로 읽는 commit log 위의 TransactionManager 구현. xid 발급은 오류다. 상태: 알려진 실행 중이면 진행 중, 아니면 commit log, 거기서 진행 중인데 next 미만이면 abort (크래시 뒤와 같음).
+- reader의 질의: SQL 계층이 reader의 풀과 트랜잭션 관리자 위에서 읽기 전용으로 돈다. 쓰기, DDL, VACUUM, 베이스 백업, WAL 함수는 25006 "cannot execute X in a read-only transaction" (PG 문구; PG는 VACUUM과 WAL 함수를 "... during recovery"/55000으로 낸다). pg_current_wal_lsn()은 재생 위치를 돌려준다 (PG는 복구 중 오류이고 pg_last_wal_replay_lsn()을 쓴다).
+  클라이언트는 reader가 안전하고 준비됐을 때만 받고, 아니면 전과 같이 57P03으로 거절한다.
+  검사는 문장마다 한다: 시작 전에 안전하고 스냅샷이 있어야 하고, 끝날 때 여전히 안전하며 미래 읽기(재생 위치보다 새로운 디스크 페이지, reader의 세션이 함께 쓰는 수)가 없어야 한다. 결과는 문장이 끝날 때까지 모은 뒤 보내므로 그 사이에 읽은 것은 클라이언트에 가지 않는다. 실패하면 57P03 ERROR이고 열린 블록을 실패시킨다.
+  근거: PG 대기 사본은 즉시 재생하므로 이런 상태가 없다. 57P03은 클라이언트에게 다시 시도하거나 다른 노드로 가라는 뜻이다.
+  reader에서 설정한 hint bit는 메모리에만 남는다 (읽기 전용 풀).
+- xmin 피드백: Feedback의 세 번째 필드 xmin(u64, 0 = 없음: 대기 사본이거나 아직 스냅샷이 없는 reader). 값은 열린 스냅샷의 가장 작은 xmin, 없으면 가장 오래된 알려진 실행 중 xid(없으면 next). 바뀔 때마다(최대 10ms마다, 재생 위치와 함께) 다시 보낸다.
+  writer의 sender는 그 값을 reader 연결 몫으로 실행 중 목록의 등록된 xmin에 넣고 연결이 끝나면 뺀다. 그래서 writer의 vacuum과 autovacuum이 지킨다 (hot_standby_feedback = on 고정; 슬롯이 없어 reader가 떨어진 동안은 지키지 않는다). writer의 horizon보다 오래된 값도 그대로 받는다 (PG도 슬롯 없이는 같다): 이미 지운 튜플은 아래 충돌로 처리한다.
+- 충돌: 재생은 문장을 기다리지 않는다 (PG는 max_standby_streaming_delay까지 기다린 뒤 취소). 문장은 40001 "canceling statement due to conflict with recovery"로 실패하고 다시 시도할 수 있다. 열린 블록도 실패한다.
+  - vacuum이 지운 행: writer의 vacuum은 보고된 xmin을 지키므로 writer가 모르는 스냅샷(첫 보고 전에 뜬 것, reader가 끊긴 동안 유지한 것)에서만 생긴다.
+    heap PRUNE 레코드는 main data로 지운 버전들을 죽게 만든 커밋된 삭제의 가장 새로운 xid를 싣는다 (u64, 아무도 볼 수 없던 것뿐이면 0: abort된 삽입, 한 트랜잭션이 넣고 지운 것; PG snapshotConflictHorizon). 레코드 형식 변경이다: PRUNE에는 main data가 없었고, redo는 이 값을 무시한다.
+    따라가는 스레드는 레코드를 적용하기 전에 xmin이 그 xid 이하인 열린 스냅샷을 모두 표시한다 (PG 규칙). 문장의 결과는 끝날 때까지 보내지 않으므로 표시는 문장이 끝난 뒤 한 번 본다: 표시되었으면 결과나 오류와 관계없이 40001. 새 스냅샷(READ COMMITTED의 다음 문장, 새 트랜잭션)은 표시 없이 시작한다.
+    기각: 가시성 검사마다 확인하는 것 (더 일찍 취소하지만 스냅샷이 공유 플래그를 access method 끝까지 들고 다녀야 한다).
+  - writer에서 drop된 relation: reader의 인덱스는 그 relation을 지우는 COMMIT에서 relation의 레코드를 잊고 파일 id를 dropped로 영구히 기억한다 (id는 재사용하지 않는다). 버퍼는 pin된 것을 빼고 버리며, pin된 것은 그대로 두었다가 다른 안 쓰는 페이지처럼 나중에 나간다.
+    이후 풀에 없는 그 relation의 페이지와 길이는 거절한다 (BufferError::Dropped → 40001). 파일은 아직 읽힐 수 있지만(reader가 열어 두었고 writer는 unlink만 한다) 잊은 레코드 없이는 낡은 페이지다. 파일이 없는 것도 같은 오류다 (writer는 커밋 직후 unlink하므로 reader가 재생하기 전일 수 있다). reader는 drop을 재생할 때 파일 핸들을 닫는다(StorageBackend::forget).
+    기각: PG처럼 relation lock을 재생하는 것 (AccessExclusive의 WAL 기록, reader의 lock 테이블, 대기와 취소 정책). 모든 reader가 커밋을 재생할 때까지 writer가 unlink를 미루는 것 (reader 위치에 묶인 pending-delete 큐가 필요).
+  - B+Tree 페이지 재사용 충돌은 없다 (삭제된 페이지를 재사용하지 않는다, r8).
+
+[reader 승격] (r30, 22단계; PolarDB for PostgreSQL의 공유 스토리지 replica online promote, Oracle RAC의 instance recovery와 비교)
+- 승격: witness가 reader에게 다음 epoch의 leader를 지시하면, reader는 reader 모드를 끝내고 같은 프로세스에서 같은 공유 디렉토리로, 지시와 함께 온 lease 아래 writer로 기동한다. 기동은 일반 기동이다: control 파일의 redo 지점부터 크래시 복구 → 복구 종료 체크포인트 (승격된 대기 사본(r22)이 일반 기동 경로를 쓰는 것과 같다).
+  트레이드오프: PolarDB는 replica의 버퍼 풀을 유지하고 적용하지 않은 WAL만 재생한다 (더 빠르다). 여기서는 RTO가 크래시 복구 시간(체크포인트 거리로 제한)이고, writer 재시작이 이미 검증하는 것 밖의 새 위험이 없다.
+- 새 timeline 없음: 공유 WAL의 이력은 하나이고 새 writer는 복구가 끝난 곳에서 이어 쓴다. 옛 writer의 대기 사본은 그 이력의 유효한 접두이므로 timeline 전환 없이 새 writer를 따른다 (PolarDB도 timeline을 유지한다. PG 대기 사본 승격은 WAL이 갈라질 수 있어 timeline을 나눈다).
+- fencing은 r25 그대로다: witness는 옛 leader의 lease와 margin이 끝난 뒤에만 승격을 지시하고, 멈췄던 writer는 다음 쓰기에서 abort한다. 공유 control 파일이 실제로 epoch의 공유 기록이 된다.
+- WAL의 epoch: lease 아래의 writer는 기동할 때마다 복구 뒤, 복구 종료 체크포인트 전에 EPOCH 레코드(Xlog rmgr, info 4, main data = epoch u64 LE, redo 없음)를 쓴다. epoch가 바뀔 때만이 아니라 매번 쓰므로 control 파일 쓰기와 레코드 사이의 크래시 창이 없다.
+  reader는 본 가장 높은 epoch(시작 시 control 파일, 이후 레코드)를 유지하고, 그보다 오래된 epoch의 writer에는 붙은 것으로 치지 않는다: 멈췄다 깨어난 옛 writer는 다음 쓰기에서 abort할 때까지 네트워크에서 응답한다.
+- witness의 후보: reader는 대기 사본처럼 heartbeat하며 역할을 싣는다: Beat{name, flushed, reader}. reader는 항상 대상이고(공유 스토리지에 모든 커밋이 있다; sync 목록은 대기 사본의 개인 WAL에 관한 것) 대기 사본보다 우선한다: 대기 사본은 lease_time 안에 heartbeat한 reader가 없을 때만 승격한다. reader끼리는 만료 뒤 먼저 요청한 것이 된다 (같은 WAL을 복구한다).
+  reader는 시작부터(붙기 전, 스냅샷 전에도) heartbeat한다: 승격은 reader 상태를 쓰지 않는다. writer의 정상 종료(resign, r26)도 동기 대기 사본처럼 reader에게 바로 넘긴다.
+  공유 스토리지 자체가 고장인데 reader가 살아 있으면 reader가 먼저 승격되어 실패하고, 그 reader의 lease도 만료된 뒤 대기 사본이 승격된다. 이를 위해 witness는 reader 승격을 지나서도 옛 leader의 sync 목록을 reader의 첫 갱신까지 유지하고, reader는 무엇이든 쓰기 전에 그 갱신을 보낸다: 갱신하지 못한 reader는 대기 사본에 없는 커밋을 만들지 않았다.
+- 승격되는 reader: 쓰기 전에 갱신으로 지시를 확인한다 (실패하면 프로세스를 끝낸다; witness가 그 reader나 다른 후보에게 다시 지시한다). 그다음 lease 갱신 스레드를 시작하고, 세션과 리스너를 닫고, reader로서 가진 설정으로 writer 기동을 실행한다. 그래서 공유 스토리지 클러스터의 모든 노드는 자기 설정 파일에 writer 설정(max_wal_senders, replication_port)을 갖는다.
+  reader의 세션은 끊긴다 (PolarDB는 유지한다; 여기서는 프로세스가 다시 시작하는 것과 같다).
+- 새 writer 찾기: primary_address는 주소 목록을 받는다. reader와 대기 사본은 주소를 차례로 시도한다 (libpq 다중 호스트 연결 문자열; witness에 주소 등록 없음). 매 시도는 마지막으로 쓴 주소의 다음부터 시작해, 접속은 받지만 writer가 아닌 노드가 다른 주소를 가리지 않게 한다.
+  writer의 epoch는 모든 Keepalive에 실린다. reader는 keepalive마다, 그리고 붙어 있는 동안 10ms마다 자기 WAL에서 본 최신 epoch와 비교해 더 오래된 writer를 떠난다. 대기 사본은 보지 않는다 (WAL을 저장소가 아니라 연결에서 받는다).
+  한계: 새 EPOCH 레코드를 아직 읽지 않은 reader는 깨어난 옛 writer에 붙을 수 있다. 그 reader의 첫 보고가 옛 writer에게 running-xacts를 기록하게 하고, 그 쓰기가 옛 writer를 abort시킨다.
+- 옛 writer: writer로 다시 기동하면 witness가 거절한다 (다른 leader). `--role reader`로 다시 합류한다.
 
 [백업]
 - 복제본은 백업이 아니다. 논리적 오류(DROP TABLE 등) 대응을 위해 백업 + WAL 아카이브 기반 PITR을 제공한다.

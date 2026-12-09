@@ -274,7 +274,7 @@ cluster_name = 'reader1'
 
 ## writer 장애 시 reader 승격 (공유 스토리지, 3단계 22번)
 
-witness가 있는 공유 스토리지 구성에서는 writer가 죽거나 멈추면 reader 하나가 같은 프로세스에서 writer가 된다. 설계는 `docs/notes.md` "Reader promotion (step 22)".
+witness가 있는 공유 스토리지 구성에서는 writer가 죽거나 멈추면 reader 하나가 같은 프로세스에서 writer가 된다. 설계는 DESIGN r30 (ha_and_backup_design [reader 승격]).
 
 ```sh
 # 모든 노드의 설정 파일 (writer의 tidemark.conf, reader의 ~/readerN.conf): 누구나 writer가 될 수 있으므로
