@@ -1223,12 +1223,12 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
 
     let mut reader = Server::spawn_reader(&data, &conf, qport);
     reader.wait_log("reader attached to the writer");
-    // Clients are turned away until the reader has met a list of the
-    // writer's running transactions after it attached (the writer logs
-    // one every 15 s when WAL was written).
-    let (code, msg) = Client::refused(qport);
-    assert_eq!(code, "57P03");
-    assert!(msg.contains("not yet accepting connections"), "{msg}");
+    // The writer logs its running transactions for the reader that has
+    // attached: the reader has snapshots without waiting for the list
+    // the writer logs every 15 s.
+    let attached = Instant::now();
+    reader.wait_log("reader has snapshots");
+    assert!(attached.elapsed() < Duration::from_secs(5));
     let row = wait_reader_caught_up(&mut c);
     assert_eq!(row[..3], ["r1", "streaming", "async"]);
     // With only a reader attached, a sync writer commits without
@@ -1238,7 +1238,6 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
 
     // Read-only sessions on the reader: the writer's commits, its open
     // transactions not, no writes.
-    reader.wait_log("reader has snapshots");
     let mut rc = Client::connect(qport);
     assert_eq!(rc.one("SELECT count(*) FROM t"), "600");
     assert_eq!(rc.one("SELECT v FROM t WHERE id = 599"), "row 599");

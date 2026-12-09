@@ -38,6 +38,7 @@ use super::sender::{EXCLUDED, REMOVED};
 use crate::reader::Reader;
 use crate::server::log::log;
 use crate::storage::page::Lsn;
+use crate::txn::Xid;
 
 /// How often the reader's positions are looked at for a report.
 const REPORT: Duration = Duration::from_millis(10);
@@ -217,7 +218,7 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
         },
     )?;
     let mut heard = Instant::now();
-    let mut reported: Option<(Lsn, Lsn)> = None;
+    let mut reported: Option<(Lsn, Lsn, Xid)> = None;
     let mut safe = false;
     loop {
         // Wait for the start of a message only briefly, so that progress
@@ -286,13 +287,24 @@ fn session(reader: &Reader, cfg: &ReceiverConfig, shared: &Shared) -> Result<(),
                 ),
             );
         }
-        let now = (reader.needed(), reader.replayed());
+        // Nothing is reported before the writer's first message: the
+        // writer takes the first report as the sign that the reader knows
+        // its safe point, and logs the running transactions behind it.
+        if !shared.connected.load(Ordering::SeqCst) {
+            continue;
+        }
+        // The xmin is read before any snapshot taken later, whose xmin
+        // cannot be older: the writer never holds a newer one than the
+        // reader's snapshots have.
+        let xmin = reader.txn().known().oldest_xmin().unwrap_or(Xid::INVALID);
+        let now = (reader.needed(), reader.replayed(), xmin);
         if answer || reported != Some(now) {
             write_msg(
                 &mut s,
                 &Msg::Feedback {
                     flushed: now.0,
                     replayed: now.1,
+                    xmin: now.2,
                 },
             )?;
             reported = Some(now);
@@ -309,7 +321,7 @@ mod tests {
     use crate::replication::sender::{SenderConfig, SenderStatus, WalSenders};
     use crate::storage::backend::{FenceToken, FileKey, FixedFence, RelFileId, StorageBackend};
     use crate::storage::mem::MemBackend;
-    use crate::txn::{CommandId, Xid};
+    use crate::txn::{CommandId, TransactionManager};
     use crate::types::{DataType, Value};
     use crate::wal::{Engine, SyncMode, WalConfig, initdb};
 
@@ -674,6 +686,87 @@ mod tests {
         wait_until("the safe point again", || r.is_safe());
         assert_eq!(l.failed(), None);
         l.stop();
+    }
+
+    #[test]
+    fn a_reader_has_snapshots_soon_after_it_attaches() {
+        let (mem, e) = writer();
+        let tm = e.txn();
+        let a = tm.assign_xid().unwrap();
+        let b = tm.assign_xid().unwrap();
+        tm.commit(b).unwrap();
+        e.wal().flush_all();
+        // No checkpoint and no periodic record here: only the record the
+        // writer logs for the attaching reader can give it snapshots.
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 64).unwrap());
+        let ws = senders(&e);
+        let l = link(&r, &ws);
+        wait_until("snapshots", || r.has_snapshots());
+        assert!(r.is_safe());
+        let snap = r.txn().snapshot();
+        assert_eq!(snap.running, [a]);
+        assert!(snap.xmax > b);
+        tm.abort(a).unwrap();
+
+        // Attached again, it gets a new list.
+        ws.stop();
+        wait_until("the link to notice", || !l.connected());
+        l.stop();
+        let before = e.wal().insert_lsn();
+        let ws = senders(&e);
+        let l = link(&r, &ws);
+        wait_until("the record of the second attach", || {
+            e.wal().insert_lsn() > before
+        });
+        wait_until("the abort", || r.txn().snapshot().running.is_empty());
+        l.stop();
+        drop(ws);
+    }
+
+    #[test]
+    fn the_writers_vacuum_horizon_respects_a_readers_snapshots() {
+        let (mem, e) = writer();
+        let tm = e.txn();
+        let r = Arc::new(Reader::start(mem.clone(), cfg(), 64).unwrap());
+        let ws = senders(&e);
+        let l = link(&r, &ws);
+        wait_until("snapshots", || r.has_snapshots());
+
+        // A reader session holds a snapshot while the writer moves on.
+        let rt = r.txn().clone();
+        let session = rt.begin();
+        let held = rt.snapshot_for(session);
+        for _ in 0..3 {
+            let x = tm.assign_xid().unwrap();
+            tm.commit(x).unwrap();
+        }
+        e.wal().flush_all();
+        let next = tm.next_xid();
+        assert!(held.xmin < next);
+        wait_until("the reader to replay the commits", || {
+            rt.snapshot().xmax == next
+        });
+        // Whatever the reader reported in between, the horizon stays at
+        // its open snapshot.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(tm.oldest_xmin(), held.xmin);
+
+        // The snapshot released, the horizon follows the reader's replay.
+        rt.release_snapshot(session);
+        wait_until("the horizon to advance", || tm.oldest_xmin() == next);
+
+        // A reader that is away holds nothing.
+        let session = rt.begin();
+        let held = rt.snapshot_for(session);
+        let x = tm.assign_xid().unwrap();
+        tm.commit(x).unwrap();
+        e.wal().flush_all();
+        wait_until("the horizon to be held again", || {
+            rt.snapshot().xmax == x.next() && tm.oldest_xmin() == held.xmin
+        });
+        l.stop();
+        wait_until("the horizon to be let go", || tm.oldest_xmin() == x.next());
+        drop(ws);
     }
 
     #[test]

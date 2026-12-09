@@ -11,6 +11,7 @@ use std::io::{self, Read, Write};
 use thiserror::Error;
 
 use crate::storage::page::Lsn;
+use crate::txn::Xid;
 
 /// Protocol version sent in [`Msg::Hello`].
 pub const VERSION: u32 = 1;
@@ -89,7 +90,15 @@ pub enum Msg {
     /// Primary → standby when idle: the primary's flushed position.
     Keepalive { flushed: Lsn },
     /// Standby → primary: how far the standby has flushed and replayed.
-    Feedback { flushed: Lsn, replayed: Lsn },
+    /// From a reader, `xmin` is the oldest xid its snapshots may still
+    /// see as running, which the writer's vacuum keeps for it
+    /// (PostgreSQL's hot_standby_feedback); `Xid::INVALID` when it has
+    /// none to report.
+    Feedback {
+        flushed: Lsn,
+        replayed: Lsn,
+        xmin: Xid,
+    },
     /// Either side, then the connection closes.
     Error { message: String },
 
@@ -191,9 +200,14 @@ impl Msg {
                 p.extend_from_slice(data);
             }
             Msg::Keepalive { flushed } => p.extend_from_slice(&flushed.0.to_be_bytes()),
-            Msg::Feedback { flushed, replayed } => {
+            Msg::Feedback {
+                flushed,
+                replayed,
+                xmin,
+            } => {
                 p.extend_from_slice(&flushed.0.to_be_bytes());
                 p.extend_from_slice(&replayed.0.to_be_bytes());
+                p.extend_from_slice(&xmin.0.to_be_bytes());
             }
             Msg::Error { message } => p.extend_from_slice(message.as_bytes()),
             Msg::Renew { name, epoch, sync } => {
@@ -262,6 +276,7 @@ impl Msg {
             b'F' => Msg::Feedback {
                 flushed: Lsn(c.u64()?),
                 replayed: Lsn(c.u64()?),
+                xmin: Xid(c.u64()?),
             },
             b'E' => Msg::Error {
                 message: c.rest_str()?,
@@ -448,6 +463,7 @@ mod tests {
             Msg::Feedback {
                 flushed: Lsn(8),
                 replayed: Lsn(6),
+                xmin: Xid(41),
             },
             Msg::Error {
                 message: "nope".into(),

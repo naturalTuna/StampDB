@@ -143,6 +143,7 @@ fn a_standby_receives_the_wal_up_to_the_shutdown() {
             &Msg::Feedback {
                 flushed: end,
                 replayed: end,
+                xmin: tidemark::txn::Xid::INVALID,
             },
         )
         .unwrap();

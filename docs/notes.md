@@ -86,6 +86,20 @@ hot_standby_feedback) and PolarDB (the same mechanism on shared storage).
   connection ends, so vacuum and autovacuum on the writer respect it
   (hot_standby_feedback = on, always; no slot, so nothing holds while
   the reader is away).
+  Done (unit 4), with these details chosen while implementing:
+  - `Feedback` has a third field `xmin` (u64, 0 = none: a standby, or a
+    reader without snapshots yet); the reader sends it again whenever it
+    changes (at most every 10 ms, with its replay position);
+  - the writer takes the reported value as it is, also when it is older
+    than its horizon (PostgreSQL does the same without a slot): tuples
+    already removed are the conflicts of unit 5;
+  - the record for an attaching reader: the reader reports nothing
+    before the writer's first `Keepalive` (its safe point), and the
+    writer logs and flushes the running transactions at the reader's
+    first report. Logging right after the join would put the record
+    before the safe point; logging right after the first `Keepalive`
+    could let the reader, which reads ahead in the shared WAL, meet the
+    record before it knows its safe point and pass it over.
 - Conflicts (unit 5): a relation dropped on the writer while a reader
   statement has its pages pinned, and tuples removed by vacuum that a
   reader snapshot still needs (possible only in the window before the

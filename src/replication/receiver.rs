@@ -32,6 +32,7 @@ use super::auth;
 use super::protocol::{Msg, ProtoError, read_msg, write_msg};
 use crate::server::log::log;
 use crate::storage::page::Lsn;
+use crate::txn::Xid;
 use crate::wal::{Wal, WalError};
 
 /// Longest wait for a TCP connection to the primary.
@@ -271,6 +272,8 @@ fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvEr
             &Msg::Feedback {
                 flushed: wal.flushed_lsn(),
                 replayed: Lsn(shared.replayed.load(Ordering::SeqCst)),
+                // A standby serves no queries.
+                xmin: Xid::INVALID,
             },
         )?;
     }

@@ -37,6 +37,12 @@ impl LocalTxnManager {
         self.procs.is_running(xid)
     }
 
+    /// Keeps `xmin` for the reader node on connection `id` in the vacuum
+    /// horizon (DESIGN: xmin feedback), or drops it with `None`.
+    pub fn set_remote_xmin(&self, id: u64, xmin: Option<Xid>) {
+        self.procs.set_remote_xmin(id, xmin);
+    }
+
     /// The transactions running now, for the running-transactions record.
     pub fn running_xacts(&self) -> RunningXacts {
         let snap = self.procs.snapshot();

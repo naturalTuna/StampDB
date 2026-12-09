@@ -543,10 +543,10 @@ fn serve(shared: &Arc<Shared>, id: u64, mut stream: TcpStream) -> Result<(), Sen
     );
 
     let reader = {
-        let (peer, wal, mut rs) = (peer.clone(), wal.clone(), stream.try_clone()?);
+        let (peer, engine, mut rs) = (peer.clone(), shared.engine.clone(), stream.try_clone()?);
         std::thread::Builder::new()
             .name(format!("walsender-{id}-feedback"))
-            .spawn(move || read_feedback(&mut rs, &peer, &wal, id))?
+            .spawn(move || read_feedback(&mut rs, &peer, &engine, id))?
     };
     let r = stream_wal(shared, id, &peer, &mut stream);
     peer.closed.store(true, Ordering::SeqCst);
@@ -613,15 +613,17 @@ fn serve_reader(
     );
 
     let feedback = {
-        let (peer, wal, mut rs) = (peer.clone(), wal.clone(), stream.try_clone()?);
+        let (peer, engine, mut rs) = (peer.clone(), shared.engine.clone(), stream.try_clone()?);
         std::thread::Builder::new()
             .name(format!("walsender-{id}-feedback"))
-            .spawn(move || read_feedback(&mut rs, &peer, &wal, id))?
+            .spawn(move || read_feedback(&mut rs, &peer, &engine, id))?
     };
     let r = notify_reader(shared, id, peer, &mut stream);
     peer.closed.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
     let _ = feedback.join();
+    // Nothing holds the horizon for a reader that is away (no slot).
+    shared.engine.txn().set_remote_xmin(id, None);
     r
 }
 
@@ -683,10 +685,16 @@ fn notify_reader(
 }
 
 /// Reads the standby's feedback until the connection closes.
-fn read_feedback(s: &mut TcpStream, peer: &Peer, wal: &crate::wal::Wal, id: u64) {
+fn read_feedback(s: &mut TcpStream, peer: &Peer, engine: &Engine, id: u64) {
+    let wal = engine.wal();
+    let mut announced = false;
     loop {
         match read_msg(s) {
-            Ok(Msg::Feedback { flushed, replayed }) => {
+            Ok(Msg::Feedback {
+                flushed,
+                replayed,
+                xmin,
+            }) => {
                 *peer.last_reply.lock() = Instant::now();
                 let prev = peer.flushed.fetch_max(flushed.0, Ordering::SeqCst);
                 peer.replayed.fetch_max(replayed.0, Ordering::SeqCst);
@@ -696,6 +704,13 @@ fn read_feedback(s: &mut TcpStream, peer: &Peer, wal: &crate::wal::Wal, id: u64)
                 if peer.reader.load(Ordering::SeqCst) {
                     // The flush constraint follows the reader's replay.
                     wal.readers().report(id, replayed, wal.flushed_lsn());
+                    engine
+                        .txn()
+                        .set_remote_xmin(id, xmin.is_valid().then_some(xmin));
+                    if !announced {
+                        announced = true;
+                        announce_running(engine, peer);
+                    }
                 } else {
                     sync_progress(wal.sync_rep(), id, peer, None);
                 }
@@ -724,6 +739,25 @@ fn read_feedback(s: &mut TcpStream, peer: &Peer, wal: &crate::wal::Wal, id: u64)
         }
     }
     peer.closed.store(true, Ordering::SeqCst);
+}
+
+/// Logs the running transactions for a reader that has just attached, so
+/// that it has snapshots without waiting for the periodic record. A
+/// reader reports only after it was told the flushed position that is
+/// its safe point, so this record lies behind that point: the reader
+/// meets it once its pages are consistent, as it must to start from it.
+fn announce_running(engine: &Engine, peer: &Peer) {
+    match engine.log_running_xacts() {
+        Ok(end) => engine.wal().flush_to(end),
+        Err(e) => log(
+            "WARNING",
+            None,
+            &format!(
+                "logging the running transactions for the reader at {} failed: {e}",
+                peer.peer
+            ),
+        ),
+    }
 }
 
 /// Sends WAL as it is flushed, keepalives when idle; at stop, the rest.
@@ -928,6 +962,7 @@ mod tests {
                 &Msg::Feedback {
                     flushed: f,
                     replayed: f,
+                    xmin: Xid::INVALID,
                 },
             )
             .unwrap();

@@ -21,6 +21,9 @@ struct State {
     /// xmin of the snapshot each transaction is using (PostgreSQL's
     /// MyProc->xmin): tuples deleted before it may still be visible to it.
     xmins: HashMap<TxnId, Xid>,
+    /// xmin reported by each attached reader node, by its connection
+    /// (PostgreSQL's hot_standby_feedback xmin of a walsender).
+    remote_xmins: HashMap<u64, Xid>,
 }
 
 /// The set of running transactions.
@@ -38,6 +41,7 @@ impl ProcArray {
                 next_xid,
                 running: BTreeSet::new(),
                 xmins: HashMap::new(),
+                remote_xmins: HashMap::new(),
             }),
             next_txn: AtomicU64::new(1),
         }
@@ -90,6 +94,17 @@ impl ProcArray {
         self.state.lock().xmins.remove(&txn);
     }
 
+    /// Records the xmin a reader node reported over connection `id`, or
+    /// forgets it (`None`: the reader has none, or is gone). Tuples the
+    /// horizon had already passed are not brought back.
+    pub fn set_remote_xmin(&self, id: u64, xmin: Option<Xid>) {
+        let mut s = self.state.lock();
+        match xmin {
+            Some(x) => s.remote_xmins.insert(id, x),
+            None => s.remote_xmins.remove(&id),
+        };
+    }
+
     /// The oldest xid any running transaction or registered snapshot may
     /// still consider in progress. A tuple deleted by a transaction that
     /// committed before it is dead to everyone (vacuum horizon).
@@ -100,6 +115,9 @@ impl ProcArray {
             oldest = oldest.min(x);
         }
         if let Some(&x) = s.xmins.values().min() {
+            oldest = oldest.min(x);
+        }
+        if let Some(&x) = s.remote_xmins.values().min() {
             oldest = oldest.min(x);
         }
         oldest
@@ -119,6 +137,25 @@ impl ProcArray {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn oldest_xmin_respects_what_readers_report() {
+        let pa = ProcArray::new(Xid(10));
+        for _ in 0..5 {
+            let x = pa.assign_xid();
+            pa.remove(x);
+        }
+        assert_eq!(pa.oldest_xmin(), Xid(15));
+        pa.set_remote_xmin(1, Some(Xid(12)));
+        pa.set_remote_xmin(2, Some(Xid(11)));
+        assert_eq!(pa.oldest_xmin(), Xid(11));
+        pa.set_remote_xmin(2, Some(Xid(14)));
+        assert_eq!(pa.oldest_xmin(), Xid(12), "the latest report replaces");
+        pa.set_remote_xmin(1, None);
+        assert_eq!(pa.oldest_xmin(), Xid(14));
+        pa.set_remote_xmin(2, None);
+        assert_eq!(pa.oldest_xmin(), Xid(15));
+    }
 
     #[test]
     fn assign_snapshot_remove() {
