@@ -1,12 +1,13 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (23번 NUMERIC 시작)
+마지막 갱신: 2026-12-09 (23번 NUMERIC 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
+| 로드맵 이후 항목(23번~) 중 완료 | 1개 (23번 NUMERIC) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -18,7 +19,7 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-0. **진행 중: 23번 NUMERIC** (로드맵 이후 첫 항목, 사용자가 선택). 세부 설계는 DESIGN r31. 단위: (1) `types::numeric` 값·연산 모듈 — 완료, (2) 저장 계층 연결(DataType/Value, heap, B+Tree 키, 카탈로그 typmod, 와이어 text/binary, 파라미터 OID 1700, GROUP BY 키) — 완료, (3) SQL 연결(리터럴, 승격, 캐스트, 연산자, sum/avg, FK의 정수↔numeric 호환, slt) — 다음. 단위 2까지는 SQL에서 numeric을 쓸 수 없다(바인더가 0A000). NumericError의 DETAIL은 SqlError에 DETAIL 필드가 없어 보내지 않는다.
+0. **23번 NUMERIC 완료** (로드맵 이후 첫 항목). 아래 "완료: 23번" 참고. 다음 항목은 사용자가 정한다(후보: 묵시적 트랜잭션, pg_catalog 뷰, 문장 취소 + statement_timeout, 아래 한계).
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 22번까지 끝났다).
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
@@ -77,7 +78,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 473개 통과 (단위·통합·sqllogictest 8개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 503개 통과 (단위·통합·sqllogictest 9개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 
@@ -122,7 +123,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 남은 단위: 없음. 구현 중 정한 세부는 DESIGN r26 [witness 프로토콜과 노드 동작]으로 옮겼다.
 
-1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소, NUMERIC.
+1단계 마무리 후보(필요할 때): pg_catalog 뷰(psql `\d`, JDBC 메타데이터), 묵시적 트랜잭션(여러 문장, extended의 Sync 단위), 문장 취소. (NUMERIC은 23번에서 완료)
 
 ## 완료: 3단계 19번 (reader 노드: WAL 인덱스 + 지연 재생)
 
@@ -160,6 +161,17 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - (이 문서와 같은 커밋) reader/access/buffer/sql: 재생과 질의의 충돌. 재생은 질의를 기다리지 않고, 질의가 40001 "canceling statement due to conflict with recovery"로 실패한다(열린 블록은 실패 상태). (1) vacuum 충돌: heap PRUNE 레코드의 main data에 "지운 버전을 죽게 만든 가장 새로운 xid"(`heap::prune_conflict_xid`; 아무도 볼 수 없던 버전뿐이면 0)를 싣는다(레코드 형식 변경, redo는 무시). reader의 follow 스레드는 레코드를 적용하기 전에 xmin이 그 xid 이하인 열린 스냅샷을 표시하고(`KnownXids::conflict`/`has_conflict`), 세션은 문장이 끝난 뒤 표시를 확인한다(`Session::checked_for_conflict`; 새 스냅샷은 표시가 없다). (2) DROP 충돌: `WalIndex`가 삭제된 relation을 기억하고(`is_dropped`), `PageSource::dropped`/`LazyReplay::load`와 읽기 전용 풀의 `nblocks`가 그 relation과 없는 파일을 `BufferError::Dropped`로 거절한다(→ 40001). 재생은 pin된 버퍼를 건너뛰고 버린다(`BufferPool::discard_relation_buffers`; 이전에는 재생이 FATAL로 멈췄다). reader는 재생한 DROP의 파일 핸들을 닫는다(`StorageBackend::forget`). 테스트: heap 1개 확장(PRUNE 레코드의 xid), known xids 1개, 풀 1개, 인덱스 1개 확장, sql 2개(vacuum이 지운 행이 필요한 스냅샷의 실패와 새 스냅샷, DROP된 테이블과 pin된 페이지), tests/standby.rs 1개(두 프로세스: reader 스냅샷이 writer의 vacuum을 붙잡았다가 풀림, DROP 충돌 뒤에도 재생 계속). 프로세스 테스트가 찾은 문제: DROP 뒤에도 reader가 열어 둔 파일에서 옛 페이지를 읽어 옛 스냅샷이 0행을 돌려주었다(삭제된 relation을 기억해 거절하도록 고침).
 
 남은 단위: 없음. 설계 세부는 DESIGN r29.
+
+## 완료: 23번 (NUMERIC)
+
+설계는 DESIGN r31 (decisions [데이터 타입], [B+Tree]). 사용자가 로드맵 이후 첫 항목으로 선택.
+
+- `2c7c06b` replication: sender가 WAL을 쓰기 전에 `sent`를 갱신 (간헐 실패하던 `streams_the_stored_wal_and_follows_it`의 원인, PROGRESS 재개 지점 5번).
+- `40c1748` types: `types::numeric` — PG NumericVar 표현, numeric_in/out, 사칙연산과 나머지(PG 18 스케일 규칙), round/trunc, typmod 적용, 정수·float8 변환, 디스크 long format. 기대값은 PG 18에서 확인.
+- `a6190b7` types: 저장 계층 — `DataType::Numeric(typmod)`/`Value::Numeric`, heap varlena, B+Tree 키(dscale 제외), atttypmod, 텍스트·binary 와이어, 파라미터 OID 1700, GROUP BY 키.
+- (이 문서와 같은 커밋) sql: 소수 리터럴과 bigint를 넘는 정수 리터럴은 numeric 상수(`Ty::Numeric` 제거), 승격 int4 < int8 < numeric < float8, NUMERIC/DECIMAL(p,s) 컬럼(범위 검사 22023), 저장·명시적 캐스트의 typmod 반올림, 연산 결과는 typmod 없음, 캐스트(정수·float8 ↔ numeric, NaN/Infinity → 정수는 0A000, float8 범위 초과는 22003), sum(int8|numeric)·avg(int4|int8|numeric)는 numeric(정확한 누적), abs/round/trunc, 정수↔numeric FK(키 비교는 typmod 없는 타입으로). r11의 "정수와 소수 리터럴은 float8로 비교" 한계 해소. tests/slt/numeric.slt(PG 18 기대값), sql 단위 테스트 갱신, 실제 psql로 typmod(RowDescription)와 binary bind 확인.
+
+남은 단위: 없음.
 
 ## 완료: 3단계 22번 (writer 장애 시 reader 승격)
 
@@ -204,7 +216,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 - autovacuum: 스레드 하나가 테이블을 순서대로 처리, 실행 중 충돌 lock 요청이 와도 스스로 취소하지 않음 (DDL이 기다림). 삽입 기반 autovacuum과 테이블별 설정 없음. 설정은 구조체로만 받음 (13단계에서 노출). 오류는 stderr.
 - 플래너 통계 없음: 규칙 기반 플래너 유지 (r14). 부모의 다른 컬럼만 바꾸는 UPDATE는 키 잠금을 잡지 않는다 (PG의 FOR NO KEY UPDATE와 같은 효과).
 - 커밋 `e05041c`(DESIGN r13 문서 커밋)에 키 잠금 코드가 함께 들어갔다 (다음 커밋 `a48db1b`가 그 설명).
-- NUMERIC 없음: 소수 리터럴은 float8로 흡수되는 곳에서만 허용, avg(정수)·sum(int8)은 0A000 (r11). 정수와 소수 리터럴 비교는 float8로 한다 (int8의 2^53 넘는 값에서 PG와 다를 수 있음).
+- NUMERIC(r31, 23번): DETAIL 줄 없음(SqlError에 DETAIL 필드가 없다). 입력의 `0x`/`0o`/`0b` 접두사 없음. 수만 자리끼리의 나눗셈은 느리다(digit마다 이진 탐색). 함수는 abs/round/trunc만 (sqrt, power, ln, exp, ceil, floor, div, mod() 함수형, to_char 없음). `round(x)`/`trunc(x)`의 정수·unknown 인자는 PG처럼 float8 버전.
 - 여러 문장을 한 번에 보내면 문장마다 따로 자동 커밋한다 (PG는 묵시적 트랜잭션 하나).
 - SI 트랜잭션의 첫 스냅샷은 테이블 lock 대기 전에 잡힌다 (PG는 lock 후).
 - 인덱스 스캔은 시작할 때 범위의 TID를 모두 모은다. hash join/집계/정렬/nested loop의 내부 입력은 전부 메모리 (r11).

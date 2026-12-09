@@ -8,7 +8,8 @@ use std::cmp::Ordering;
 
 use super::datum::{format_value, parse_value};
 use super::error::{Result, SqlError, code};
-use crate::types::{DataType, Value};
+use crate::types::numeric::ToIntError;
+use crate::types::{DataType, Numeric, Value};
 
 /// Binary operators. Operand types match (the binder inserts casts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,14 @@ pub enum CastMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Func {
     Abs,
+    /// round(float8): to the nearest integer, ties to even (rint).
+    RoundFloat,
+    /// trunc(float8)
+    TruncFloat,
+    /// round(numeric [, int])
+    Round,
+    /// trunc(numeric [, int])
+    Trunc,
     Length,
     Lower,
     Upper,
@@ -152,6 +161,7 @@ pub fn compare(a: &Value, b: &Value) -> Option<Ordering> {
         (Value::Int8(x), Value::Int8(y)) | (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Value::Numeric(x), Value::Numeric(y)) => x.cmp(y),
         (Value::Float8(x), Value::Float8(y)) => match (x.is_nan(), y.is_nan()) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
@@ -229,6 +239,14 @@ fn arith(op: BinOp, a: &Value, b: &Value) -> Result<Value> {
                 _ => return Err(SqlError::internal("bad float operator")),
             }
         }
+        (Value::Numeric(x), Value::Numeric(y)) => Value::Numeric(match op {
+            BinOp::Add => x.add(y)?,
+            BinOp::Sub => x.sub(y)?,
+            BinOp::Mul => x.mul(y)?,
+            BinOp::Div => x.div(y)?,
+            BinOp::Mod => x.rem(y)?,
+            _ => return Err(SqlError::internal("bad numeric operator")),
+        }),
         _ => return Err(SqlError::internal("arithmetic on mismatched types")),
     })
 }
@@ -306,6 +324,20 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
             }
             Value::Int8(r as i64)
         }
+        (Value::Int4(x), DataType::Numeric(typmod)) => {
+            with_typmod(Numeric::from_i64(i64::from(x)), typmod)?
+        }
+        (Value::Int8(x), DataType::Numeric(typmod)) => with_typmod(Numeric::from_i64(x), typmod)?,
+        (Value::Float8(x), DataType::Numeric(typmod)) => {
+            with_typmod(Numeric::from_f64(x)?, typmod)?
+        }
+        (Value::Numeric(n), DataType::Numeric(typmod)) => with_typmod(n, typmod)?,
+        (Value::Numeric(n), DataType::Int4) => {
+            let x = numeric_to_int(&n, "integer")?;
+            Value::Int4(i32::try_from(x).map_err(|_| overflow("integer"))?)
+        }
+        (Value::Numeric(n), DataType::Int8) => Value::Int8(numeric_to_int(&n, "bigint")?),
+        (Value::Numeric(n), DataType::Float8) => Value::Float8(numeric_to_float8(&n)?),
         (Value::Bool(b), DataType::Bool) => Value::Bool(b),
         (Value::Bool(b), DataType::Int4) => Value::Int4(i32::from(b)),
         (Value::Timestamp(t), DataType::Timestamp) => Value::Timestamp(t),
@@ -316,6 +348,43 @@ pub fn cast(v: Value, to: DataType, mode: CastMode) -> Result<Value> {
             ));
         }
     })
+}
+
+fn with_typmod(n: Numeric, typmod: Option<(i32, i32)>) -> Result<Value> {
+    Ok(Value::Numeric(match typmod {
+        Some((p, s)) => n.apply_typmod(p, s)?,
+        None => n,
+    }))
+}
+
+/// numeric → integer: rounds half away from zero (numeric_int4/int8).
+fn numeric_to_int(n: &Numeric, ty: &str) -> Result<i64> {
+    n.to_i64().map_err(|e| match e {
+        ToIntError::NaN => SqlError::new(
+            code::FEATURE_NOT_SUPPORTED,
+            format!("cannot convert NaN to {ty}"),
+        ),
+        ToIntError::Infinity => SqlError::new(
+            code::FEATURE_NOT_SUPPORTED,
+            format!("cannot convert infinity to {ty}"),
+        ),
+        ToIntError::OutOfRange => overflow(ty),
+    })
+}
+
+/// numeric → float8 through the text form, failing like float8in when the
+/// value overflows or underflows.
+fn numeric_to_float8(n: &Numeric) -> Result<f64> {
+    let f = n.to_f64();
+    let lost =
+        (f.is_infinite() && n.is_finite()) || (f == 0.0 && n.is_finite() && *n != Numeric::zero());
+    if lost {
+        return Err(SqlError::new(
+            code::NUMERIC_VALUE_OUT_OF_RANGE,
+            format!("\"{n}\" is out of range for type double precision"),
+        ));
+    }
+    Ok(f)
 }
 
 /// Truth value of a predicate result: only TRUE passes.
@@ -340,6 +409,7 @@ impl Expr {
                 Value::Int4(x) => Value::Int4(x.checked_neg().ok_or_else(|| overflow("integer"))?),
                 Value::Int8(x) => Value::Int8(x.checked_neg().ok_or_else(|| overflow("bigint"))?),
                 Value::Float8(x) => Value::Float8(-x),
+                Value::Numeric(n) => Value::Numeric(n.neg()),
                 _ => return Err(SqlError::internal("negation of a non-number")),
             },
             Expr::Binary { op, l, r } => {
@@ -467,6 +537,17 @@ impl Expr {
                         Value::Int8(x.checked_abs().ok_or_else(|| overflow("bigint"))?)
                     }
                     (Func::Abs, [Value::Float8(x)]) => Value::Float8(x.abs()),
+                    (Func::Abs, [Value::Numeric(n)]) => Value::Numeric(n.abs()),
+                    (Func::RoundFloat, [Value::Float8(x)]) => Value::Float8(x.round_ties_even()),
+                    (Func::TruncFloat, [Value::Float8(x)]) => Value::Float8(x.trunc()),
+                    (Func::Round, [Value::Numeric(n)]) => Value::Numeric(n.round(0)?),
+                    (Func::Round, [Value::Numeric(n), Value::Int4(s)]) => {
+                        Value::Numeric(n.round(*s)?)
+                    }
+                    (Func::Trunc, [Value::Numeric(n)]) => Value::Numeric(n.trunc(0)?),
+                    (Func::Trunc, [Value::Numeric(n), Value::Int4(s)]) => {
+                        Value::Numeric(n.trunc(*s)?)
+                    }
                     (Func::Length, [Value::Text(s)]) => Value::Int4(s.chars().count() as i32),
                     (Func::Lower, [Value::Text(s)]) => Value::Text(s.to_ascii_lowercase()),
                     (Func::Upper, [Value::Text(s)]) => Value::Text(s.to_ascii_uppercase()),

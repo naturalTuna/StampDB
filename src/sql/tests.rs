@@ -134,13 +134,22 @@ fn expression_errors_have_sqlstates() {
     let e = fails(&mut s, "SELECT 1 = true");
     assert_eq!(e.code, code::UNDEFINED_FUNCTION);
     assert_eq!(e.message, "operator does not exist: integer = boolean");
+    assert_eq!(fails(&mut s, "SELECT 1 / 0.0").code, code::DIVISION_BY_ZERO);
     assert_eq!(
-        fails(&mut s, "SELECT 1.5").code,
+        fails(&mut s, "SELECT 'NaN'::numeric::int4").code,
         code::FEATURE_NOT_SUPPORTED
     );
     assert_eq!(
-        fails(&mut s, "SELECT 1 + 1.5").code,
-        code::FEATURE_NOT_SUPPORTED
+        fails(&mut s, "SELECT 10::numeric(1, 0)").code,
+        code::NUMERIC_VALUE_OUT_OF_RANGE
+    );
+    assert_eq!(
+        fails(&mut s, "SELECT 'x'::numeric").code,
+        code::INVALID_TEXT_REPRESENTATION
+    );
+    assert_eq!(
+        fails(&mut s, "SELECT 1::numeric(1001, 0)").code,
+        code::INVALID_PARAMETER_VALUE
     );
     assert_eq!(fails(&mut s, "SELECT x").code, code::UNDEFINED_COLUMN);
     assert_eq!(
@@ -299,8 +308,8 @@ fn aggregates_and_grouping() {
         code::GROUPING_ERROR
     );
     assert_eq!(
-        fails(&mut s, "SELECT avg(n) FROM g").code,
-        code::FEATURE_NOT_SUPPORTED
+        fails(&mut s, "SELECT avg(k) FROM g").code,
+        code::UNDEFINED_FUNCTION
     );
     assert_eq!(
         fails(&mut s, "SELECT DISTINCT k FROM g ORDER BY n").code,
@@ -443,8 +452,8 @@ fn ddl_statements() {
         code::DUPLICATE_COLUMN
     );
     assert_eq!(
-        fails(&mut s, "CREATE TABLE d (a NUMERIC)").code,
-        code::FEATURE_NOT_SUPPORTED
+        fails(&mut s, "CREATE TABLE d (a NUMERIC(3, 1001))").code,
+        code::INVALID_PARAMETER_VALUE
     );
     assert_eq!(
         fails(&mut s, "CREATE TEMPORARY TABLE d (a INT)").code,

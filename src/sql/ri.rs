@@ -161,7 +161,12 @@ fn key_types(t: &RelationInfo, index: &IndexInfo) -> Vec<DataType> {
     index
         .columns
         .iter()
-        .map(|&a| t.columns[usize::from(a) - 1].ty)
+        .map(|&a| match t.columns[usize::from(a) - 1].ty {
+            // Compare exact values: a modifier would round the other
+            // side's values into false matches.
+            DataType::Numeric(_) => DataType::Numeric(None),
+            ty => ty,
+        })
         .collect()
 }
 

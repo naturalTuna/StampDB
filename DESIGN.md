@@ -7,6 +7,7 @@ decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 �
 - r31 (2026-12-09)
   - [추가] NUMERIC 세부(23단계): PG NumericVar 표현과 정규화, 디스크는 PG long format, PG 18 numeric.c의 연산 규칙, 입력 문법(`_` 허용, 진법 접두사 제외), float8 변환, NUMERIC(p,s) typmod, 인덱스 키 인코딩(dscale 제외). decisions [데이터 타입] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
   - [추가] tasks에 로드맵 이후 항목 23번(NUMERIC).
+  - [수정] [SQL 실행]의 r11 임시 규칙(NUMERIC 전 소수 리터럴은 float8 문맥만, numeric 결과는 0A000)을 끝내고 PG 타입 규칙(리터럴, 승격, sum/avg 결과 타입)으로 바꾼다.
 - r30 (2026-12-09)
   - [추가] reader 승격(22단계): witness 지시로 같은 프로세스에서 크래시 복구를 거쳐 writer로 기동, 새 timeline 없음, WAL의 EPOCH 레코드, witness의 reader heartbeat와 reader 우선 승격(대기 사본은 reader가 없을 때만), 승격 전 갱신으로 확인, primary_address 주소 목록과 Keepalive의 epoch로 새 writer 찾기. ha_and_backup_design [reader 승격] 참고. (구현 중 추천대로 정함, docs/notes.md에서 이동)
   - [수정] [전환과 fencing]의 "승격 시 timeline 증가"는 대기 사본 승격에 한정한다. r25의 "WAL의 epoch는 22번에서" 한계를 EPOCH 레코드로 해소.
@@ -374,7 +375,7 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - 플래너는 비용 기반 플래너(ANALYZE 포함, 단계 미정) 전까지 규칙 기반이다 (r14: 12단계에서 플래너 통계를 수집하지 않는다): WHERE에 인덱스 선두 컬럼의 등호·범위 조건이 있으면 index scan, 등호 조인은 hash join, 나머지는 nested loop. 인덱스 조건으로 고른 행도 WHERE 전체로 다시 검사한다.
 - hash join, 집계, 정렬, DISTINCT는 메모리 안에서만 처리한다 (work_mem 초과 시 디스크 spill 없음).
 - 타입 규칙은 PG를 따른다: 정수 리터럴은 int4(넘치면 int8), 문자열 리터럴은 문맥 타입으로 변환되는 unknown, 정수 나눗셈은 정수, 정수 overflow와 0 나누기는 오류, NULL은 3값 논리.
-  소수 리터럴은 PG처럼 numeric이다. NUMERIC 구현 전에는 float8로 암묵 변환되는 문맥에서만 허용하고, 결과가 numeric이 되는 식(소수 리터럴 단독, avg(정수), sum(int8))은 0A000 오류로 거부한다.
+  소수 리터럴과 bigint를 넘는 정수 리터럴은 PG처럼 numeric이고, 암묵 승격은 int4 < int8 < numeric < float8이다. sum(int8|numeric)과 avg(정수|numeric)는 numeric이다 (r31; 그 전의 float8 문맥 한정 허용과 0A000 거부는 23단계에서 끝났다).
   근거: 다른 타입으로 계산하면 출력이 PG와 달라 sqllogictest 비교가 깨진다.
 - 값의 텍스트 출력은 PG와 같다: float8은 최단 왕복 표현(지수 -4 미만 또는 15 이상이면 지수 표기, Infinity/NaN), timestamp는 `YYYY-MM-DD HH:MM:SS[.ffffff]`(뒤 0 제거), bool은 t/f.
 - 오류는 PG SQLSTATE 코드를 갖는다 (13단계 ErrorResponse에 그대로 싣는다).

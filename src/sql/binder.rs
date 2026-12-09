@@ -17,7 +17,7 @@ use crate::lock::LockMode;
 use crate::stats::StatsCollector;
 use crate::storage::backend::RelFileId;
 use crate::txn::{Isolation, Transaction};
-use crate::types::{DataType, Value};
+use crate::types::{DataType, Numeric, Value};
 use crate::wal::recovery::FIRST_OID as FIRST_USER_OID;
 
 /// Aggregate references are bound as `Column(AGG_MARK + i)` until the
@@ -159,8 +159,6 @@ enum Ty {
     Known(DataType),
     /// A string literal or NULL, typed by context (PostgreSQL's unknown).
     Unknown,
-    /// A decimal literal (numeric in PostgreSQL), with its text.
-    Numeric(String),
 }
 
 impl Ty {
@@ -168,7 +166,6 @@ impl Ty {
         match self {
             Ty::Known(t) => t.to_string(),
             Ty::Unknown => "unknown".to_owned(),
-            Ty::Numeric(_) => "numeric".to_owned(),
         }
     }
 }
@@ -204,11 +201,40 @@ fn err(code: &'static str, msg: impl Into<String>) -> SqlError {
     SqlError::new(code, msg)
 }
 
-fn numeric_unsupported() -> SqlError {
-    err(
-        code::FEATURE_NOT_SUPPORTED,
-        "type numeric is not supported yet",
-    )
+/// NUMERIC without its type modifier: the type of computed values.
+const NUMERIC: DataType = DataType::Numeric(None);
+
+/// Drops a NUMERIC type modifier (results of operators and functions
+/// carry none, as in PostgreSQL).
+fn plain(t: DataType) -> DataType {
+    match t {
+        DataType::Numeric(_) => NUMERIC,
+        t => t,
+    }
+}
+
+fn numeric_typmod(info: &ast::ExactNumberInfo) -> Result<Option<(i32, i32)>> {
+    use crate::types::numeric::{MAX_PRECISION, MAX_SCALE, MIN_SCALE};
+    let (p, s) = match *info {
+        ast::ExactNumberInfo::None => return Ok(None),
+        ast::ExactNumberInfo::Precision(p) => (p, 0),
+        ast::ExactNumberInfo::PrecisionAndScale(p, s) => (p, s),
+    };
+    let p = i32::try_from(p).unwrap_or(i32::MAX);
+    if !(1..=MAX_PRECISION).contains(&p) {
+        return Err(err(
+            code::INVALID_PARAMETER_VALUE,
+            format!("NUMERIC precision {p} must be between 1 and {MAX_PRECISION}"),
+        ));
+    }
+    let s = i32::try_from(s).unwrap_or(i32::MAX);
+    if !(MIN_SCALE..=MAX_SCALE).contains(&s) {
+        return Err(err(
+            code::INVALID_PARAMETER_VALUE,
+            format!("NUMERIC scale {s} must be between {MIN_SCALE} and {MAX_SCALE}"),
+        ));
+    }
+    Ok(Some((p, s)))
 }
 
 /// An identifier as PostgreSQL folds it: unquoted names are lowercased.
@@ -260,7 +286,9 @@ pub fn data_type(t: &ast::DataType) -> Result<DataType> {
         T::Timestamp(None, ast::TimezoneInfo::None | ast::TimezoneInfo::WithoutTimeZone) => {
             DataType::Timestamp
         }
-        T::Numeric(_) | T::Decimal(_) => return Err(numeric_unsupported()),
+        T::Numeric(info) | T::Decimal(info) | T::Dec(info) => {
+            DataType::Numeric(numeric_typmod(info)?)
+        }
         other => {
             return Err(err(
                 code::FEATURE_NOT_SUPPORTED,
@@ -895,7 +923,8 @@ fn numeric_rank(t: DataType) -> Option<u8> {
     match t {
         DataType::Int4 => Some(1),
         DataType::Int8 => Some(2),
-        DataType::Float8 => Some(3),
+        DataType::Numeric(_) => Some(3),
+        DataType::Float8 => Some(4),
         _ => None,
     }
 }
@@ -936,28 +965,24 @@ fn coerce(b: BExpr, to: DataType, mode: Coercion) -> Result<Expr> {
             }
             _ => Err(SqlError::internal("unknown-typed non-literal")),
         },
-        Ty::Numeric(text) => match to {
-            DataType::Float8 => Ok(b.expr),
-            DataType::Int4 | DataType::Int8 if mode != Coercion::Implicit => {
-                let Expr::Const(Value::Float8(f)) = b.expr else {
-                    return Err(SqlError::internal("numeric literal"));
-                };
-                // numeric to integer rounds half away from zero.
-                Ok(Expr::Const(cast(
-                    Value::Float8(f.round()),
-                    to,
-                    CastMode::Explicit,
-                )?))
-            }
-            t if is_text(t) && mode != Coercion::Implicit => {
-                Ok(Expr::Const(cast(Value::Text(text.clone()), to, cast_mode)?))
-            }
-            _ => Err(numeric_unsupported()),
-        },
         Ty::Known(from) => {
             let from = *from;
             if from == to {
                 return Ok(b.expr);
+            }
+            if let (DataType::Numeric(_), DataType::Numeric(typmod)) = (from, to) {
+                // Only storing (or an explicit cast) applies a modifier.
+                if typmod.is_none() || mode == Coercion::Implicit {
+                    return Ok(b.expr);
+                }
+                if let Expr::Const(v) = b.expr {
+                    return Ok(Expr::Const(cast(v, to, cast_mode)?));
+                }
+                return Ok(Expr::Cast {
+                    arg: Box::new(b.expr),
+                    to,
+                    mode: cast_mode,
+                });
             }
             let implicit = match (from, to) {
                 (f, t) if is_text(f) && is_text(t) => {
@@ -1014,15 +1039,14 @@ enum Coercion {
 /// select_common_type for UNION/CASE/IN/COALESCE).
 fn common_type(tys: &[&Ty], what: &str) -> Result<Ty> {
     let mut result: Option<DataType> = None;
-    let mut numeric = false;
     for t in tys {
         match t {
             Ty::Unknown => {}
-            Ty::Numeric(_) => numeric = true,
             Ty::Known(k) => {
                 result = Some(match result {
                     None => *k,
                     Some(r) if r == *k => r,
+                    Some(DataType::Numeric(_)) if matches!(k, DataType::Numeric(_)) => NUMERIC,
                     Some(r) if is_text(r) && is_text(*k) => DataType::Text,
                     Some(r) => match (numeric_rank(r), numeric_rank(*k)) {
                         (Some(a), Some(b)) => {
@@ -1043,26 +1067,13 @@ fn common_type(tys: &[&Ty], what: &str) -> Result<Ty> {
             }
         }
     }
-    Ok(match (result, numeric) {
-        (None, false) => Ty::Known(DataType::Text),
-        (None, true) => return Err(numeric_unsupported()),
-        (Some(DataType::Float8), true) => Ty::Known(DataType::Float8),
-        (Some(r), true) if numeric_rank(r).is_some() => return Err(numeric_unsupported()),
-        (Some(r), true) => {
-            return Err(err(
-                code::DATATYPE_MISMATCH,
-                format!("{what} types {r} and numeric cannot be matched"),
-            ));
-        }
-        (Some(r), false) => Ty::Known(r),
-    })
+    Ok(Ty::Known(result.unwrap_or(DataType::Text)))
 }
 
 fn known(t: &Ty) -> Result<DataType> {
     match t {
         Ty::Known(k) => Ok(*k),
         Ty::Unknown => Ok(DataType::Text),
-        Ty::Numeric(_) => Err(numeric_unsupported()),
     }
 }
 
@@ -2226,9 +2237,8 @@ impl<'a> Binder<'a> {
                     let b = self.bind_expr(expr, scope, clause)?;
                     match b.ty {
                         Ty::Known(t) if numeric_rank(t).is_some() => {
-                            BExpr::known(Expr::Neg(Box::new(b.expr)), t)
+                            BExpr::known(Expr::Neg(Box::new(b.expr)), plain(t))
                         }
-                        Ty::Numeric(_) => return Err(numeric_unsupported()),
                         t => {
                             return Err(err(
                                 code::UNDEFINED_FUNCTION,
@@ -2241,7 +2251,6 @@ impl<'a> Binder<'a> {
                     let b = self.bind_expr(expr, scope, clause)?;
                     match &b.ty {
                         Ty::Known(t) if numeric_rank(*t).is_some() => b,
-                        Ty::Numeric(_) => b,
                         t => {
                             return Err(err(
                                 code::UNDEFINED_FUNCTION,
@@ -2567,8 +2576,7 @@ impl<'a> Binder<'a> {
                     .next()
                     .ok_or_else(|| SqlError::internal("arg"))?;
                 let ty = match &a.ty {
-                    Ty::Known(t) if numeric_rank(*t).is_some() => *t,
-                    Ty::Numeric(_) => return Err(numeric_unsupported()),
+                    Ty::Known(t) if numeric_rank(*t).is_some() => plain(*t),
                     Ty::Unknown => DataType::Float8,
                     _ => return Err(no_func(&[a])),
                 };
@@ -2579,6 +2587,65 @@ impl<'a> Binder<'a> {
                         args: vec![a],
                     },
                     ty,
+                )
+            }
+            ("round" | "trunc", 1) => {
+                let a = args
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| SqlError::internal("arg"))?;
+                // round(numeric) for numeric input; integers and floats
+                // resolve to round(double precision), as in PostgreSQL.
+                let ty = match &a.ty {
+                    Ty::Known(DataType::Numeric(_)) => NUMERIC,
+                    Ty::Known(t) if numeric_rank(*t).is_some() => DataType::Float8,
+                    Ty::Unknown => DataType::Float8,
+                    _ => return Err(no_func(&[a])),
+                };
+                let func = match (name.as_str(), ty) {
+                    ("round", DataType::Float8) => Func::RoundFloat,
+                    ("round", _) => Func::Round,
+                    (_, DataType::Float8) => Func::TruncFloat,
+                    _ => Func::Trunc,
+                };
+                let a = coerce(a, ty, Coercion::Implicit)?;
+                BExpr::known(
+                    Expr::Func {
+                        func,
+                        args: vec![a],
+                    },
+                    ty,
+                )
+            }
+            ("round" | "trunc", 2) => {
+                // round(numeric, integer): the first argument must convert
+                // implicitly to numeric (not float8), the second is int4.
+                let first = match &args[0].ty {
+                    Ty::Unknown => true,
+                    Ty::Known(t) => matches!(numeric_rank(*t), Some(1..=3)),
+                };
+                let second = matches!(&args[1].ty, Ty::Unknown | Ty::Known(DataType::Int4));
+                if !(first && second) {
+                    return Err(no_func(&args));
+                }
+                let mut it = args.into_iter();
+                let (Some(a), Some(b)) = (it.next(), it.next()) else {
+                    return Err(SqlError::internal("args"));
+                };
+                let func = if name == "round" {
+                    Func::Round
+                } else {
+                    Func::Trunc
+                };
+                BExpr::known(
+                    Expr::Func {
+                        func,
+                        args: vec![
+                            coerce(a, NUMERIC, Coercion::Implicit)?,
+                            coerce(b, DataType::Int4, Coercion::Implicit)?,
+                        ],
+                    },
+                    NUMERIC,
                 )
             }
             ("coalesce", n) if n > 0 => {
@@ -2691,7 +2758,6 @@ impl<'a> Binder<'a> {
             let arg_ty = match &b.ty {
                 Ty::Unknown if name == "count" => DataType::Text,
                 Ty::Unknown => DataType::Text,
-                Ty::Numeric(_) if name == "count" => DataType::Float8,
                 t => known(t)?,
             };
             let no_func = || {
@@ -2705,12 +2771,14 @@ impl<'a> Binder<'a> {
                 "sum" => match arg_ty {
                     DataType::Int4 => (AggFunc::Sum, DataType::Int8),
                     DataType::Float8 => (AggFunc::Sum, DataType::Float8),
-                    DataType::Int8 => return Err(numeric_unsupported()),
+                    DataType::Int8 | DataType::Numeric(_) => (AggFunc::Sum, NUMERIC),
                     _ => return Err(no_func()),
                 },
                 "avg" => match arg_ty {
                     DataType::Float8 => (AggFunc::Avg, DataType::Float8),
-                    DataType::Int4 | DataType::Int8 => return Err(numeric_unsupported()),
+                    DataType::Int4 | DataType::Int8 | DataType::Numeric(_) => {
+                        (AggFunc::Avg, NUMERIC)
+                    }
                     _ => return Err(no_func()),
                 },
                 "min" | "max" => {
@@ -2725,7 +2793,7 @@ impl<'a> Binder<'a> {
                     let ty = if is_text(arg_ty) {
                         DataType::Text
                     } else {
-                        arg_ty
+                        plain(arg_ty)
                     };
                     (f, ty)
                 }
@@ -2839,19 +2907,11 @@ fn literal(v: &ast::Value, negate: bool) -> Result<BExpr> {
                     return Ok(BExpr::known(Expr::Const(Value::Int8(x)), DataType::Int8));
                 }
             }
-            let f: f64 = text
-                .parse()
+            // Other numeric literals (decimal, exponent, or too large for
+            // bigint) are numeric, as in PostgreSQL.
+            let n = Numeric::parse(&text)
                 .map_err(|_| err(code::SYNTAX_ERROR, format!("invalid number {text}")))?;
-            // numeric has no negative zero: -0.0 is 0 (and prints "0.0").
-            let (f, text) = if f == 0.0 {
-                (0.0, text.trim_start_matches('-').to_owned())
-            } else {
-                (f, text)
-            };
-            BExpr {
-                expr: Expr::Const(Value::Float8(f)),
-                ty: Ty::Numeric(text),
-            }
+            BExpr::known(Expr::Const(Value::Numeric(n)), NUMERIC)
         }
         ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => BExpr {
             expr: Expr::Const(Value::Text(s.clone())),
@@ -2894,9 +2954,8 @@ fn to_text(b: BExpr, what: &str) -> Result<Expr> {
 fn comparison_type(t: Ty) -> Result<DataType> {
     match t {
         Ty::Known(k) if is_text(k) => Ok(DataType::Text),
-        Ty::Known(k) => Ok(k),
+        Ty::Known(k) => Ok(plain(k)),
         Ty::Unknown => Ok(DataType::Text),
-        Ty::Numeric(_) => Ok(DataType::Float8),
     }
 }
 
@@ -2967,21 +3026,6 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
             }
         }
         (Ty::Unknown, t) | (t, Ty::Unknown) => t.clone(),
-        (Ty::Numeric(_), Ty::Numeric(_)) => {
-            if bop.is_comparison() {
-                Ty::Known(DataType::Float8)
-            } else {
-                return Err(numeric_unsupported());
-            }
-        }
-        (Ty::Numeric(_), Ty::Known(k)) | (Ty::Known(k), Ty::Numeric(_)) => match numeric_rank(*k) {
-            Some(3) => Ty::Known(DataType::Float8),
-            // integer vs numeric: compared as float8 (same answer for
-            // literals within float8 precision); arithmetic is numeric.
-            Some(_) if bop.is_comparison() => Ty::Known(DataType::Float8),
-            Some(_) => return Err(numeric_unsupported()),
-            None => return Err(no_op(&l.ty, &r.ty)),
-        },
         (Ty::Known(a), Ty::Known(b)) => {
             let (a, b) = (*a, *b);
             if is_text(a) && is_text(b) {
@@ -3000,7 +3044,7 @@ fn binary(op: &ast::BinaryOperator, l: BExpr, r: BExpr) -> Result<BExpr> {
         true
     } else {
         match ty {
-            DataType::Int4 | DataType::Int8 => true,
+            DataType::Int4 | DataType::Int8 | DataType::Numeric(_) => true,
             DataType::Float8 => bop != BinOp::Mod,
             _ => false,
         }

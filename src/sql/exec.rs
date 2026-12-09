@@ -16,7 +16,7 @@ use crate::access::visibility::Me;
 use crate::buffer::BufferPool;
 use crate::storage::page::BlockNumber;
 use crate::txn::{Snapshot, TransactionManager};
-use crate::types::Value;
+use crate::types::{DataType, Numeric, Value};
 
 pub type Row = Vec<Value>;
 
@@ -437,16 +437,35 @@ enum Acc {
     Count(i64),
     SumInt(Option<i64>),
     SumFloat(Option<f64>),
-    Avg { sum: f64, n: i64 },
+    Avg {
+        sum: f64,
+        n: i64,
+    },
+    /// sum(int8) and sum(numeric), accumulated exactly.
+    SumNumeric(Option<Numeric>),
+    /// avg of integers and numerics: exact sum over the count.
+    AvgNumeric {
+        sum: Numeric,
+        n: i64,
+    },
     MinMax(Option<Value>),
 }
 
 fn acc_init(call: &AggCall) -> Acc {
     match call.func {
         AggFunc::CountStar | AggFunc::Count => Acc::Count(0),
-        AggFunc::Sum if call.ty == crate::types::DataType::Float8 => Acc::SumFloat(None),
-        AggFunc::Sum => Acc::SumInt(None),
-        AggFunc::Avg => Acc::Avg { sum: 0.0, n: 0 },
+        AggFunc::Sum => match call.ty {
+            DataType::Float8 => Acc::SumFloat(None),
+            DataType::Numeric(_) => Acc::SumNumeric(None),
+            _ => Acc::SumInt(None),
+        },
+        AggFunc::Avg => match call.ty {
+            DataType::Numeric(_) => Acc::AvgNumeric {
+                sum: Numeric::zero(),
+                n: 0,
+            },
+            _ => Acc::Avg { sum: 0.0, n: 0 },
+        },
         AggFunc::Min | AggFunc::Max => Acc::MinMax(None),
     }
 }
@@ -460,6 +479,15 @@ fn float_add(a: f64, b: f64) -> Result<f64> {
     match sum.eval(&[])? {
         Value::Float8(x) => Ok(x),
         _ => Err(SqlError::internal("float addition")),
+    }
+}
+
+fn as_numeric(v: Value) -> Result<Numeric> {
+    match v {
+        Value::Int4(x) => Ok(Numeric::from_i64(i64::from(x))),
+        Value::Int8(x) => Ok(Numeric::from_i64(x)),
+        Value::Numeric(n) => Ok(n),
+        _ => Err(SqlError::internal("numeric aggregate of a non-number")),
     }
 }
 
@@ -496,6 +524,17 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
             *sum = float_add(*sum, x)?;
             *n += 1;
         }
+        Acc::SumNumeric(s) => {
+            let x = as_numeric(v)?;
+            *s = Some(match s.take() {
+                None => x,
+                Some(cur) => cur.add(&x)?,
+            });
+        }
+        Acc::AvgNumeric { sum, n } => {
+            *sum = sum.add(&as_numeric(v)?)?;
+            *n += 1;
+        }
         Acc::MinMax(cur) => {
             let replace = match cur {
                 None => true,
@@ -516,15 +555,18 @@ fn acc_add(acc: &mut Acc, func: AggFunc, v: Value) -> Result<()> {
     Ok(())
 }
 
-fn acc_result(acc: Acc) -> Value {
-    match acc {
+fn acc_result(acc: Acc) -> Result<Value> {
+    Ok(match acc {
         Acc::Count(n) => Value::Int8(n),
         Acc::SumInt(s) => s.map_or(Value::Null, Value::Int8),
         Acc::SumFloat(s) => s.map_or(Value::Null, Value::Float8),
         Acc::Avg { n: 0, .. } => Value::Null,
         Acc::Avg { sum, n } => Value::Float8(sum / n as f64),
+        Acc::SumNumeric(s) => s.map_or(Value::Null, Value::Numeric),
+        Acc::AvgNumeric { n: 0, .. } => Value::Null,
+        Acc::AvgNumeric { sum, n } => Value::Numeric(sum.div(&Numeric::from_i64(n))?),
         Acc::MinMax(v) => v.unwrap_or(Value::Null),
-    }
+    })
 }
 
 struct Group {
@@ -586,14 +628,16 @@ impl Aggregate {
                 acc_add(&mut g.accs[i], call.func, v)?;
             }
         }
-        Ok(groups
+        groups
             .into_iter()
             .map(|g| {
                 let mut r = g.keys;
-                r.extend(g.accs.into_iter().map(acc_result));
-                r
+                for acc in g.accs {
+                    r.push(acc_result(acc)?);
+                }
+                Ok(r)
             })
-            .collect())
+            .collect()
     }
 }
 
