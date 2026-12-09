@@ -75,6 +75,9 @@ pub enum TxnError {
 
     #[error("transaction {0:?} is not running")]
     NotRunning(Xid),
+
+    #[error("a reader node is read-only")]
+    ReadOnly,
 }
 
 /// Result alias for this module.

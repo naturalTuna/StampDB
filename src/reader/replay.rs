@@ -52,6 +52,9 @@ pub enum ReaderError {
 
     #[error(transparent)]
     Redo(#[from] RedoError),
+
+    #[error(transparent)]
+    Txn(#[from] crate::txn::TxnError),
 }
 
 /// The index of a reader and the means to build pages from it.

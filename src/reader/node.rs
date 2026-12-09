@@ -13,6 +13,10 @@
 //! checksum that continues the chain is taken even if the writer has not
 //! announced it.
 //!
+//! The thread also keeps the writer's running transactions as far as the
+//! WAL tells ([`super::xids::KnownXids`]); [`Reader::txn`] takes
+//! snapshots of them once [`Reader::has_snapshots`].
+//!
 //! Limits (step 19): the reader stays on the timeline it started on. If
 //! the writer removes a WAL segment the reader has not read yet, the
 //! reader does not notice and stops advancing; if it removes one whose
@@ -28,11 +32,13 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 
 use super::replay::{LazyReplay, NeverFlush, ReaderError};
+use super::xids::ReaderTxnManager;
 use crate::buffer::BufferPool;
 use crate::server::log::log;
 use crate::storage::backend::StorageBackend;
 use crate::storage::disk::DiskManager;
 use crate::storage::page::Lsn;
+use crate::txn::RunningXacts;
 use crate::wal::recovery::{checkpoint_redo, is_checkpoint};
 use crate::wal::{ControlFile, WalConfig, WalReader};
 
@@ -69,6 +75,7 @@ struct Shared {
 pub struct Reader {
     pool: Arc<BufferPool>,
     replay: Arc<LazyReplay>,
+    txn: Arc<ReaderTxnManager>,
     shared: Arc<Shared>,
     timeline: u32,
     handle: Option<JoinHandle<()>>,
@@ -78,6 +85,7 @@ pub struct Reader {
 struct Follower {
     pool: Arc<BufferPool>,
     replay: Arc<LazyReplay>,
+    txn: Arc<ReaderTxnManager>,
     rd: WalReader,
     segment_size: u64,
 }
@@ -87,7 +95,26 @@ impl Follower {
     fn take_available(&mut self, shared: &Shared) -> Result<usize, ReaderError> {
         let mut n = 0;
         while let Some((start, end, d)) = self.rd.next_record()? {
+            // Its transaction runs before its changes can be seen, and
+            // has ended only after the commit log says how.
+            let known = self.txn.known();
+            known.observe(d.record.xid);
             self.replay.record(&self.pool, start, end, &d.record)?;
+            if crate::txn::clog::is_outcome(&d.record) {
+                known.finished(d.record.xid);
+            } else if let Some(r) = RunningXacts::from_record(&d.record) {
+                // The commit log is as of this record only if no page on
+                // disk is newer than it.
+                let exact = {
+                    let p = shared.progress.lock();
+                    p.safe_point.is_some_and(|s| p.replayed >= s)
+                };
+                let was_ready = known.is_ready();
+                known.running_xacts(&r, exact, |x| self.txn.clog_status(x))?;
+                if !was_ready && known.is_ready() {
+                    log("LOG", None, &format!("reader has snapshots as of {start}"));
+                }
+            }
             if is_checkpoint(&d.record)
                 && let Some(redo) = checkpoint_redo(&d.record)
             {
@@ -165,11 +192,13 @@ impl Reader {
             )?
             .with_source(replay.clone()),
         );
+        let txn = Arc::new(ReaderTxnManager::new(pool.clone())?);
         let shared = Arc::new(Shared::default());
         shared.progress.lock().replayed = redo;
         let mut follower = Follower {
             pool: pool.clone(),
             replay: replay.clone(),
+            txn: txn.clone(),
             rd: WalReader::new(backend, cfg, redo, None)?.with_history(history),
             segment_size: cfg.segment_size,
         };
@@ -199,6 +228,7 @@ impl Reader {
         Ok(Self {
             pool,
             replay,
+            txn,
             shared,
             timeline: cfg.timeline,
             handle: Some(handle),
@@ -208,6 +238,18 @@ impl Reader {
     /// The read-only buffer pool: pages as of the replay position.
     pub fn pool(&self) -> &Arc<BufferPool> {
         &self.pool
+    }
+
+    /// The reader's transaction manager: snapshots of the writer's
+    /// transactions as of the replay position.
+    pub fn txn(&self) -> &Arc<ReaderTxnManager> {
+        &self.txn
+    }
+
+    /// Whether the reader can take snapshots: it has met a
+    /// running-transactions record while it was safe.
+    pub fn has_snapshots(&self) -> bool {
+        self.txn.known().is_ready()
     }
 
     /// The timeline the reader follows.
@@ -438,6 +480,137 @@ mod tests {
         r.stop();
         assert_eq!(mem.writes(), writes);
         assert_eq!(mem.fences().iter().filter(|f| **f != FENCE).count(), 0);
+    }
+
+    /// Waits until the reader has replayed the writer's WAL, flushed.
+    fn caught_up(e: &Engine, r: &Reader) {
+        e.wal().flush_all();
+        let end = e.wal().flushed_lsn();
+        r.notify_flushed(end);
+        assert_eq!(r.wait_replayed(end, WAIT), end);
+        assert_eq!(r.error(), None);
+    }
+
+    #[test]
+    fn snapshots_follow_the_writers_transactions() {
+        use crate::txn::{TransactionManager, TxnError, XidStatus};
+        let (mem, e) = writer();
+        let tm = e.txn();
+        let a = tm.assign_xid().unwrap();
+        let b = tm.assign_xid().unwrap();
+        tm.commit(b).unwrap();
+        e.checkpoint().unwrap();
+        // The checkpoint's list is read, but an unattached reader cannot
+        // trust the commit log on disk.
+        let r = Reader::start(mem.clone(), cfg(), 32).unwrap();
+        let rt = r.txn().clone();
+        assert!(!r.has_snapshots());
+        assert!(rt.snapshot().is_running(b), "nothing is visible yet");
+        assert_eq!(rt.status(b).unwrap(), XidStatus::InProgress);
+
+        r.attached(e.wal().flushed_lsn());
+        assert!(r.is_safe());
+        e.log_running_xacts().unwrap();
+        caught_up(&e, &r);
+        assert!(r.has_snapshots());
+        let s1 = rt.snapshot();
+        assert_eq!((s1.xmin, s1.xmax), (a, b.next()));
+        assert_eq!(s1.running, [a]);
+        assert_eq!(rt.status(a).unwrap(), XidStatus::InProgress);
+        assert_eq!(rt.status(b).unwrap(), XidStatus::Committed);
+        assert_eq!(rt.status(Xid::BOOTSTRAP).unwrap(), XidStatus::Committed);
+        assert_eq!(rt.status(Xid(999)).unwrap(), XidStatus::InProgress);
+
+        let c = tm.assign_xid().unwrap();
+        let d = tm.assign_xid().unwrap();
+        tm.abort(c).unwrap();
+        tm.commit(a).unwrap();
+        caught_up(&e, &r);
+        let s2 = rt.snapshot();
+        // d has written nothing, so the reader has not seen it: it is
+        // past the snapshot's xmax, which is running all the same.
+        assert!(!s2.is_running(a) && !s2.is_running(c));
+        assert!(s2.is_running(d));
+        assert!(s1.is_running(a), "the older snapshot is unchanged");
+        assert_eq!(rt.status(a).unwrap(), XidStatus::Committed);
+        assert_eq!(rt.status(c).unwrap(), XidStatus::Aborted);
+        assert_eq!(rt.status(d).unwrap(), XidStatus::InProgress);
+
+        // The feedback xmin: an open snapshot holds it back.
+        let txn = rt.begin();
+        let held = rt.snapshot_for(txn);
+        tm.commit(d).unwrap();
+        caught_up(&e, &r);
+        assert_eq!(rt.oldest_xmin(), held.xmin);
+        rt.release_snapshot(txn);
+        assert_eq!(rt.oldest_xmin(), d.next());
+
+        assert!(matches!(rt.assign_xid(), Err(TxnError::ReadOnly)));
+        assert!(matches!(rt.commit(a), Err(TxnError::ReadOnly)));
+    }
+
+    #[test]
+    fn a_listed_transaction_that_ended_before_the_list_is_not_running() {
+        use crate::txn::{TransactionManager, XidStatus};
+        let (mem, e) = writer();
+        let tm = e.txn();
+        e.wal().flush_all();
+        let r = Reader::start(mem.clone(), cfg(), 32).unwrap();
+        r.attached(e.wal().flushed_lsn());
+        // The list is taken, then a commits, then the list is logged.
+        let a = tm.assign_xid().unwrap();
+        let stays = tm.assign_xid().unwrap();
+        let list = tm.running_xacts();
+        assert_eq!(list.xids, [a, stays]);
+        // Assigned after the list, with a record before the list's.
+        let later = tm.assign_xid().unwrap();
+        tm.commit(a).unwrap();
+        tm.commit(later).unwrap();
+        e.wal().insert(&list.to_record()).unwrap();
+        caught_up(&e, &r);
+        assert!(r.has_snapshots());
+        let rt = r.txn();
+        assert_eq!(rt.snapshot().running, [stays]);
+        assert_eq!(rt.snapshot().xmax, later.next());
+        assert_eq!(rt.status(a).unwrap(), XidStatus::Committed);
+        assert_eq!(rt.status(later).unwrap(), XidStatus::Committed);
+    }
+
+    #[test]
+    fn transactions_lost_in_a_writer_crash_end_as_aborted() {
+        use crate::txn::{TransactionManager, XidStatus};
+        use crate::wal::record::{Record, RmgrId};
+        let (mem, e) = writer();
+        e.wal().flush_all();
+        let r = Reader::start(mem.clone(), cfg(), 32).unwrap();
+        r.attached(e.wal().flushed_lsn());
+        let done = e.txn().assign_xid().unwrap();
+        let lost = e.txn().assign_xid().unwrap();
+        let mut rec = Record::new(RmgrId::Smgr, crate::wal::recovery::smgr_info::CREATE);
+        rec.xid = lost;
+        rec.main = 50_000u32.to_le_bytes().to_vec();
+        e.wal().insert(&rec).unwrap();
+        e.txn().commit(done).unwrap();
+        e.log_running_xacts().unwrap();
+        caught_up(&e, &r);
+        let rt = r.txn().clone();
+        assert_eq!(rt.snapshot().running, [lost]);
+        assert_eq!(rt.status(lost).unwrap(), XidStatus::InProgress);
+
+        // The writer crashes and recovers: its checkpoint says that
+        // nothing runs.
+        drop(e);
+        let e = Engine::start(
+            mem.clone(),
+            Arc::new(SingleModeFlush::new(FENCE)),
+            cfg(),
+            512,
+        )
+        .unwrap();
+        caught_up(&e, &r);
+        assert!(rt.snapshot().running.is_empty());
+        assert_eq!(rt.status(lost).unwrap(), XidStatus::Aborted);
+        assert_eq!(rt.status(done).unwrap(), XidStatus::Committed);
     }
 
     #[test]

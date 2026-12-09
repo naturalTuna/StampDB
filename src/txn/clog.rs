@@ -136,8 +136,15 @@ impl Clog {
     /// Status bits of `xid` (in progress if its page does not exist yet).
     pub fn get(&self, xid: Xid) -> Result<XidStatus> {
         let blk = page_of(xid);
-        if blk.0 >= *self.nblocks.lock() {
-            return Ok(XidStatus::InProgress);
+        {
+            let mut n = self.nblocks.lock();
+            if blk.0 >= *n {
+                // On a reader the writer extends the commit log.
+                *n = (*n).max(self.pool.nblocks(CLOG_REL)?);
+            }
+            if blk.0 >= *n {
+                return Ok(XidStatus::InProgress);
+            }
         }
         let pin = self.pool.fetch(BufferTag { rel: CLOG_REL, blk })?;
         let page = pin.read();

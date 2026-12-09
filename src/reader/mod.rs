@@ -11,10 +11,12 @@
 pub mod index;
 pub mod node;
 pub mod replay;
+pub mod xids;
 
 pub use index::{Pending, WalIndex};
 pub use node::Reader;
 pub use replay::{LazyReplay, NeverFlush, ReaderError};
+pub use xids::{Known, KnownXids, ReaderTxnManager};
 
 use crate::access::{RedoError, redo_page};
 use crate::buffer::BufferTag;
