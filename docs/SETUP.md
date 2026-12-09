@@ -264,13 +264,39 @@ cluster_name = 'reader1'
 - xmin 피드백: reader의 열린 스냅샷은 writer의 vacuum을 붙잡는다(PG hot_standby_feedback과 같음). reader에서 `BEGIN ISOLATION LEVEL REPEATABLE READ`를 오래 열어 두면 writer의 죽은 행이 그동안 남는다.
 - 충돌: reader의 문장이 `ERROR 40001 canceling statement due to conflict with recovery`로 실패하면 다시 실행하면 된다(블록 안이었다면 ROLLBACK 후). writer가 DROP한 테이블을 그 전에 잡은 스냅샷으로 읽었거나, writer가 reader의 xmin을 알기 전에(부착 직후, 끊겨 있던 동안) vacuum이 지운 행이 필요한 스냅샷이다. 후자는 reader 로그에 `replay at X removes rows deleted up to transaction N: ... conflict with it`가 남는다. 재생은 질의를 기다리지 않는다.
 - 문장이 57P03으로 실패하면 reader가 그 순간 페이지를 보증하지 못한 것이다(끊김, 제외, 재부착 중): 잠시 뒤 다시 시도한다.
-- reader는 동기 복제 대상이 아니고 자동 승격 대상도 아니다. max_wal_senders 한 자리를 쓴다.
+- reader는 동기 복제 대상이 아니다. max_wal_senders 한 자리를 쓴다. witness가 있으면 writer 장애 때 승격 대상이다(아래 "writer 장애 시 reader 승격").
 - writer는 붙어 있는 reader가 필요하다고 보고한 지점부터 WAL 세그먼트를 지우지 않는다. writer가 재시작해도 reader는 그대로 두면 다시 붙는다.
 - flush 제약(20번): reader가 붙어 있는 동안 writer는 모든 reader가 재생한 위치보다 새로운 페이지를 디스크에 쓰지 않는다. 꼭 써야 하는 쓰기(버퍼 교체, 체크포인트)는 reader를 기다린다.
 - 지연 한도(writer 설정): `reader_flush_timeout = 5s`(쓰기가 이만큼 기다리면 아직 뒤처진 reader를 제외), `reader_max_lag = 0`(reader가 이만큼의 WAL보다 뒤처지면 제외; 0은 한도 없음, 단위 없으면 MB). 제외하면 writer 로그에 `reader "reader1" ... excluding it`이 남고 pg_stat_replication에서 사라진다.
 - 제외되거나 연결이 끊긴 reader는 프로세스를 유지한 채 알고 있는 WAL을 따라잡은 뒤 다시 붙는다(`wal_retrieve_retry_interval`마다 시도). 붙을 때 writer의 flush 위치까지 재생하면 `reader is consistent with the writer's disk at X`를 남긴다 — 그때부터 디스크의 페이지가 재생 위치보다 새롭지 않다(21번에서 질의를 받을 조건).
 - 필요한 WAL 세그먼트가 이미 지워졌으면 reader는 `FATAL the writer no longer has the WAL this reader needs`를 남기고 종료한다. 다시 띄우면 writer의 현재 체크포인트부터 시작한다.
-- 한계: reader는 시작한 timeline에 머문다(22번). 얼었다 깨어난 reader는 끊긴 것을 알아채기 전까지 재생 위치보다 새로운 페이지를 읽을 수 있고, 그런 페이지를 읽은 문장은 57P03으로 실패한다.
+- 한계: reader는 시작한 timeline에 머문다(공유 디렉터리에서 PITR이나 수동 승격으로 timeline이 바뀌면 reader를 다시 띄운다; reader 승격은 timeline을 바꾸지 않는다). 얼었다 깨어난 reader는 끊긴 것을 알아채기 전까지 재생 위치보다 새로운 페이지를 읽을 수 있고, 그런 페이지를 읽은 문장은 57P03으로 실패한다.
+
+## writer 장애 시 reader 승격 (공유 스토리지, 3단계 22번)
+
+witness가 있는 공유 스토리지 구성에서는 writer가 죽거나 멈추면 reader 하나가 같은 프로세스에서 writer가 된다. 설계는 `docs/notes.md` "Reader promotion (step 22)".
+
+```sh
+# 모든 노드의 설정 파일 (writer의 tidemark.conf, reader의 ~/readerN.conf): 누구나 writer가 될 수 있으므로
+# writer의 설정과 reader의 설정을 모두 둔다.
+witness_address = 'witness-host:5434'
+cluster_name = 'node1'                     # 노드마다 다른 이름
+replication_secret_file = '/path/repl.secret'
+max_wal_senders = 4
+replication_port = 5433                    # 노드마다 자기 포트
+primary_address = 'node2:5433,node3:5433'  # 다른 노드들의 복제 포트 목록 (쉼표)
+
+# 기동은 그대로: writer는 `tidemark server -D ~/data`, reader는 `--role reader --config ~/readerN.conf`
+```
+
+- 승격: writer의 lease_time + lease_margin이 지나면 witness가 그 뒤 처음 heartbeat한 reader에게 지시한다 (`the witness orders this reader to lead epoch N` → `starting as the writer` → `ready to accept connections`). reader는 갱신으로 lease를 확인한 뒤 세션과 리스너를 닫고, 공유 디렉터리의 크래시 복구로 writer 기동을 한다. **reader에 붙어 있던 세션은 끊긴다**(같은 포트로 다시 접속). 걸리는 시간은 lease 만료 대기 + 크래시 복구 시간이다.
+- timeline은 바뀌지 않는다(공유 WAL은 한 갈래다). control 파일의 epoch가 오르고 WAL에 EPOCH 레코드가 남는다.
+- 다른 reader는 WAL에서 새 epoch를 보면 옛 writer와의 연결을 끊고(`... is of epoch 1, but the WAL is written by the writer of epoch 2`) primary_address 목록에서 새 writer를 찾아 붙는다 (`reader attached to the writer at <주소>`).
+- 대기 사본(자기 저장소)도 primary_address에 목록을 주면 새 writer에 이어 붙는다. timeline 전환도 새 베이스 백업도 없다 (`WAL receiver streaming from <새 writer 주소> ... on timeline 1`).
+- 승격 순서: heartbeat하는 reader가 있으면 동기 대기 사본보다 reader가 먼저다. lease_time 동안 heartbeat한 reader가 없을 때만 대기 사본이 승격한다(이때는 2단계처럼 새 timeline).
+- 옛 writer: 죽었다가 writer로 다시 띄우면 `the witness says "X" leads epoch N`으로 거절된다. `--role reader`로 띄우면 새 writer의 reader가 된다(공유 디렉터리라 베이스 백업이 필요 없다). 얼어 있다 깨어난 옛 writer는 다음 쓰기에서 abort한다.
+- writer를 정상 종료하면 lease 만료를 기다리지 않고 reader가 넘겨받는다. **witness가 있는 구성에서 writer를 재시작하면 reader로의 전환이 일어난다.**
+- 한계: lease는 "검사 → 정지 → 쓰기" 사이의 창을 막지 못하고, 공유 스토리지에서는 그 쓰기가 새 writer의 데이터를 덮을 수 있다(스토리지 레벨 fencing 없음). 새 EPOCH 레코드를 아직 읽지 못한 reader는 깨어난 옛 writer에 잠깐 붙을 수 있다(그 reader의 첫 보고가 옛 writer의 쓰기를 일으켜 abort시킨다). 대기 사본은 epoch를 보지 않아, 얼어 있는 옛 writer와의 연결은 수신 timeout으로 끊긴 뒤에야 다음 주소로 간다(시험하지 않음). 새 writer 주소를 알려 주는 등록소는 없다: 목록에 없는 노드는 찾지 못한다.
 
 ## Claude Code로 이어서 작업하기
 

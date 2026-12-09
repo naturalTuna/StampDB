@@ -238,7 +238,7 @@ pub(super) fn connect(
 
 /// One connection: streams until it breaks.
 fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvError> {
-    let (mut s, _) = connect(cfg, &shared.turn)?;
+    let (mut s, primary) = connect(cfg, &shared.turn)?;
     s.set_nodelay(true)?;
     *shared.stream.lock() = Some(s.try_clone()?);
     if shared.stop.load(Ordering::SeqCst) {
@@ -268,8 +268,7 @@ fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvEr
                         "LOG",
                         None,
                         &format!(
-                            "WAL receiver streaming from {} at {start} on timeline {timeline}",
-                            cfg.primary
+                            "WAL receiver streaming from {primary} at {start} on timeline {timeline}"
                         ),
                     );
                 }
@@ -292,8 +291,7 @@ fn stream(wal: &Wal, cfg: &ReceiverConfig, shared: &Shared) -> Result<(), RecvEr
                     "LOG",
                     None,
                     &format!(
-                        "the primary at {} is on timeline {new}; switching from timeline {timeline}",
-                        cfg.primary
+                        "the primary at {primary} is on timeline {new}; switching from timeline {timeline}"
                     ),
                 );
                 *shared.switch.lock() = Some((new, content));

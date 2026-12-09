@@ -1,26 +1,26 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (3단계 22번 단위 4)
+마지막 갱신: 2026-12-09 (3단계 22번 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
-| 전체 로드맵 22개 항목 중 완료 | 21개 (약 95%) |
-| 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 3개 (75%) |
+| 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
+| 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
-| 작업량 가중 추정 (전체) | 약 92% |
+| 작업량 가중 추정 (전체) | 100% (로드맵 기준; 아래 한계와 DESIGN 반영 대기는 남아 있다) |
 
-남은 큰 덩어리: 3단계의 22번(writer 장애 시 reader 승격).
+로드맵의 22개 항목을 모두 구현했다. 남은 것은 DESIGN 반영 대기(r26~r30)와 아래 한계들이다.
 
 ## 다음에 이어서 할 일 (재개 지점)
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-1. **3단계 22번(writer 장애 시 reader 승격, fencing 적용) 진행 중: 단위 4/5 완료, 다음은 단위 5(승격된 reader를 대기 사본이 따라가는 프로세스 테스트, SETUP과 한계 문서, 진행률 100% 갱신).** 설계와 단위 나눔은 `docs/notes.md` "Reader promotion (step 22)"(추천대로 정함, DESIGN 반영 대기 r30), 단위별 상태는 아래 "진행 중: 3단계 22번".
-2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄을 22번으로 갱신 (아직 16번으로 적혀 있다).
-3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에, 20번의 것이 "Flush constraint and reader lag limit (step 20)"에, 21번의 것이 "Reader snapshots and xmin feedback (step 21)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번), r28(20번), r29(21번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
+1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: DESIGN 반영 r26~r30, 아래 한계 중 고를 것, open_questions).
+2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 22번까지 끝났다).
+3. DESIGN 반영 대기: 18번에서 추천대로 정한 세부가 `docs/notes.md`의 "Witness protocol details", "Writer node details", "Failover details" 세 절에, 19번의 것이 "Reader node design (step 19)"에, 20번의 것이 "Flush constraint and reader lag limit (step 20)"에, 21번의 것이 "Reader snapshots and xmin feedback (step 21)"에, 22번의 것이 "Reader promotion (step 22)"에 있다. 사용자가 지시하면 DESIGN.md r26(18번), r27(19번), r28(20번), r29(21번), r30(22번)로 옮긴다 (decisions는 지시 없이 고치지 않는다).
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. 확인할 것: 2026-12-07에 `cargo test` 전체 실행 중 단위 테스트 1개가 한 번 실패했으나 이름을 남기지 못했고, 이후 단위 12회·전체 2회는 통과했다. `cluster::node`의 keeper 테스트 lease를 300ms에서 1s로 늘렸지만 원인이었는지는 모른다. 다시 실패하면 출력을 파일로 남겨 테스트를 특정한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
@@ -33,6 +33,7 @@
 | 1-2 | 버퍼 풀: 파티션 매핑, PinGuard/PageRef/PageMut, clock-sweep(PG give-up 규칙), 복사 후 체크섬 flush, FlushControl, extend/flush/drop | `e561e5a`..`ad98a09` |
 | 1-3 | Heap + 튜플: 데이터 타입과 varlena, 35B 튜플 헤더(64비트 xid, cmin/cmax 분리), null bitmap, heap insert/fetch/delete/update/scan, 기회적 hint bit | `b65d811`..`48e6358` |
 | 1-4 | B+Tree: memcomparable 키 + TID 접미사, Lehman-Yao(right-link, high key), split/루트 split, 90:10, 범위 스캔, 삭제, 동시성 테스트 | `6fb5b00`..`9a805ec` |
+| 3-22 | writer 장애 시 reader 승격: WAL의 EPOCH 레코드, witness의 reader heartbeat와 reader 우선 승격, 같은 프로세스에서 크래시 복구로 writer 기동(새 timeline 없음), primary_address 목록과 keepalive의 epoch로 새 writer 찾기, 프로세스 통합 테스트(kill -9, kill -STOP/-CONT, 대기 사본 동반) | `22cb52d`..(이 커밋) |
 | 2-18 | fencing + 자동 전환: writer lease와 쓰기 직전 검사(FencedBackend, abort), 자체 failpoint, witness 프로세스(lease 승인, 상태 파일, 승격 판단), 운영 노드의 lease 획득·갱신과 control 파일 epoch, 대기 사본 heartbeat와 자동 승격, 정상 종료 시 resign(계획 전환), witness 확인 뒤 sync 강등, 프로세스 통합 테스트(kill -9, kill -STOP/-CONT, TOCTOU 재현) | `94f18f8`..`66f36d5` |
 | 2-17 | sync / sync_strict 복제 모드: 커밋의 대기 사본 flush 대기, sync의 강등과 복귀, sync_strict의 차단, pg_stat_replication.sync_state | `7ef33b5` |
 | 2-16 | 수동 전환 + timeline: history 파일, history를 따르는 WAL 읽기·쓰기, `tidemark promote`, 새 timeline을 따라가는 대기 사본, `make-standby` | `8b12619`..`421fe15` |
@@ -159,7 +160,7 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 남은 단위: 없음. 설계 세부는 `docs/notes.md` "Reader snapshots and xmin feedback (step 21)"에 있고 DESIGN 반영 대기 중이다(r29).
 
-## 진행 중: 3단계 22번 (writer 장애 시 reader 승격)
+## 완료: 3단계 22번 (writer 장애 시 reader 승격)
 
 설계는 `docs/notes.md` "Reader promotion (step 22)": witness가 지시하면 reader가 같은 프로세스에서 일반 기동(크래시 복구)으로 writer가 된다, 새 timeline 없음, WAL의 EPOCH 레코드, witness는 reader를 대기 사본보다 먼저 승격, primary_address 목록.
 
@@ -169,13 +170,15 @@ docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미
 
 - 단위 3 `44bce8d` main: witness_address가 있는 reader 프로세스는 기동 때부터 `Heartbeats::start_reader`로 heartbeat한다. 승격 지시를 받으면(재생·link 실패보다 먼저 확인) 첫 갱신을 보내 확인받고(실패하면 승격 실패로 종료), lease 갱신 스레드를 시작한 뒤 link·세션·listener·reader를 내리고 같은 프로세스에서 `primary()`로 기동한다(공유 디렉터리의 크래시 복구, 같은 timeline, reader의 설정 파일 그대로; control 파일 epoch와 EPOCH 레코드 기록). reader의 세션은 끊긴다. 테스트: tests/fencing.rs 1개(witness + writer + reader 세 프로세스: 미커밋 트랜잭션을 남긴 writer를 kill -9 → lease와 margin 뒤 reader가 epoch 2의 writer가 됨, 커밋된 행만 보이고 쓰기 가능, 새 timeline 없음, 옛 writer의 writer 기동은 거절, 옛 writer가 reader로 다시 붙어 새 writer를 따라감).
 
-- 단위 4 (이 문서와 같은 커밋) replication/server: `primary_address`는 쉼표로 구분한 목록을 받는다(reader와 대기 사본 공통). 연결은 지난번 주소의 다음 주소부터 차례로 시도한다(`receiver::connect`의 `turn`; 연결은 되지만 writer가 아닌 노드가 다른 주소를 가리지 않게 세션이 끝날 때마다 넘긴다). `Msg::Keepalive`에 writer의 `epoch`(control 파일 값, fencing 없으면 0). reader link는 keepalive마다, 그리고 붙어 있는 동안 10ms마다 그 epoch가 `Reader::writer_epoch()`보다 낮으면 연결을 끊고(안전 지점 해제) 다음 주소로 간다. 대기 사본은 epoch를 보지 않는다. 테스트: 설정 1개 확장, 프로토콜 roundtrip, link 1개(없는 주소·옛 epoch의 writer·새 writer 목록에서 새 writer에 붙어 머무름), tests/fencing.rs 1개(witness + writer + reader 둘: writer를 kill -STOP → reader 하나만 승격, 다른 reader는 WAL의 epoch 2를 보고 얼어 있는 writer를 떠나 새 writer에 붙어 따라감, kill -CONT 한 옛 writer는 SIGABRT, 그 INSERT는 없음). tests/fencing.rs의 공유 디렉터리 준비를 `SharedCluster`로 묶었다.
+- 단위 4 `731dc8d` replication/server: `primary_address`는 쉼표로 구분한 목록을 받는다(reader와 대기 사본 공통). 연결은 지난번 주소의 다음 주소부터 차례로 시도한다(`receiver::connect`의 `turn`; 연결은 되지만 writer가 아닌 노드가 다른 주소를 가리지 않게 세션이 끝날 때마다 넘긴다). `Msg::Keepalive`에 writer의 `epoch`(control 파일 값, fencing 없으면 0). reader link는 keepalive마다, 그리고 붙어 있는 동안 10ms마다 그 epoch가 `Reader::writer_epoch()`보다 낮으면 연결을 끊고(안전 지점 해제) 다음 주소로 간다. 대기 사본은 epoch를 보지 않는다. 테스트: 설정 1개 확장, 프로토콜 roundtrip, link 1개(없는 주소·옛 epoch의 writer·새 writer 목록에서 새 writer에 붙어 머무름), tests/fencing.rs 1개(witness + writer + reader 둘: writer를 kill -STOP → reader 하나만 승격, 다른 reader는 WAL의 epoch 2를 보고 얼어 있는 writer를 떠나 새 writer에 붙어 따라감, kill -CONT 한 옛 writer는 SIGABRT, 그 INSERT는 없음). tests/fencing.rs의 공유 디렉터리 준비를 `SharedCluster`로 묶었다.
 
-남은 단위: (5) 승격된 reader를 대기 사본이 timeline 전환 없이 따라가는 프로세스 테스트(아직 확인하지 않음: 주소 목록 코드는 reader와 같지만 대기 사본 경로는 시험하지 않았다), 문서(SETUP, 한계).
+- 단위 5 (이 문서와 같은 커밋) 테스트/문서: tests/fencing.rs 1개(witness + 공유 디렉터리의 writer와 reader + 자기 저장소의 동기 대기 사본: writer를 kill -9 → 동기 대기 사본이 아니라 reader가 승격, 대기 사본은 주소 목록에서 새 writer를 찾아 timeline 1 그대로 이어 받음, 새 writer도 kill -9 → reader가 없으므로 대기 사본이 epoch 3으로 승격하고 두 writer의 커밋이 모두 있음, 미커밋 행은 없음). WAL 수신기 로그가 주소 목록 전체가 아니라 실제로 붙은 주소를 찍도록 고쳤다. docs/SETUP.md에 "writer 장애 시 reader 승격" 절.
+
+22번의 한계: 승격하는 reader의 세션은 끊긴다(PolarDB는 유지). 전환 시간은 lease 만료 대기에 크래시 복구 시간을 더한 것이다(버퍼 풀을 이어 쓰지 않는다). 스토리지 레벨 fencing이 없어, fence 검사를 지난 뒤 멈췄던 옛 writer의 쓰기 하나는 공유 스토리지에 떨어질 수 있다(18번의 TOCTOU 창; 공유 스토리지에서는 새 writer의 데이터를 덮을 수 있다). 새 EPOCH 레코드를 읽기 전의 reader는 깨어난 옛 writer에 잠깐 붙을 수 있다. 대기 사본은 writer의 epoch를 보지 않는다: 얼어 있는 옛 writer와의 연결이 수신 timeout으로 끊긴 뒤 다음 주소로 가는 경로는 시험하지 않았다. 새 writer의 주소 등록소가 없어 primary_address 목록에 없는 노드는 찾지 못한다. 공유 스토리지 자체가 고장이면 reader가 먼저 승격해 실패하고, 대기 사본은 그 reader의 lease까지 지난 뒤 승격한다(witness 단위 테스트만 있고 프로세스 테스트는 없다). reader가 둘 이상일 때 대기 사본까지 있는 구성, 승격한 대기 사본 쪽으로 공유 스토리지 노드들을 되돌리는 절차는 시험하지 않았다.
 
 ## 이전 단계에서 넘어온 한계와 미결 사항
 
-- reader(19~21번): 읽기 전용 질의만 받는다. 붙어 있지 않거나 안전 지점 전인 reader, 그리고 얼었다 깨어나 끊긴 것을 아직 모르는 reader는 재생 위치보다 새로운 페이지를 디스크에서 읽을 수 있다: 그런 질의는 57P03으로 실패한다(검사는 문장 단위이고 미래 페이지 수는 reader 전체의 것이라, 다른 세션이 읽은 미래 페이지로도 실패한다; primary_address 없는 reader는 접속을 받지 못한다). 붙은 뒤 안전 지점까지 재생하고 writer가 부착 때 기록한 running-xacts를 읽을 때까지 접속을 거절한다. writer의 vacuum은 reader가 보고한 xmin을 지키지만, 보고가 닿기 전(부착 직후, 끊겨 있던 동안)에 horizon이 이미 지나간 튜플은 지워질 수 있다: 그 튜플이 필요한 스냅샷의 문장은 40001(recovery conflict)로 실패한다. 충돌 검사는 문장이 끝난 뒤 한 번이라 긴 문장은 끝까지 돈 뒤 실패한다(PG는 도중에 취소). 재생은 질의를 기다리지 않는다(max_standby_streaming_delay 같은 유예 없음). writer가 DROP한 테이블을 옛 스냅샷으로 읽는 문장도 40001이고, writer가 파일을 지운 뒤 reader가 그 커밋을 재생하기 전의 짧은 순간에는 아직 DROP을 모르는 새 스냅샷의 문장도 같은 오류를 받을 수 있다(다시 시도하면 된다). reader는 삭제된 relation의 id를 재시작 전까지 기억한다(DROP 하나에 4바이트). writer의 CREATE INDEX는 이미 죽은 버전을 색인하지 않으므로, 그 버전이 보이는 reader 스냅샷이 새 인덱스로 찾으면 빠질 수 있다(PG의 indcheckxmin에 해당하는 처리 없음; 확인하지 않음). 떠나 있는 reader의 xmin은 잡아 두지 않는다(슬롯 없음). 오래 열린 reader 스냅샷은 writer의 vacuum을 그만큼 막는다(PG hot_standby_feedback과 같음; 한도 없음). writer 종료 중에 붙은 reader 때문에 종료 체크포인트 뒤에 running-xacts 레코드가 쓰일 수 있다(다음 기동이 그 위치부터 다시 쓴다; 확인하지 않음). Describe(extended 프로토콜)는 안전 검사 없이 카탈로그를 읽는다. reader의 pg_stat_activity·pg_locks는 그 reader의 세션만 보이고, 테이블 통계(pg_stat_user_tables)는 writer의 메모리에 있어 reader에서는 writer의 값을 보여 주지 않는다. 제외 통지는 유실될 수 있다(끊김으로 처리). 제외 판단은 재생 위치만 본다(reader의 질의 부하는 모름). 시작한 timeline에 머문다(22번). writer에 붙지 않은(primary_address 없음, 또는 끊긴) reader가 필요한 WAL 세그먼트는 보존되지 않는다: 인덱스가 가리키는 레코드가 지워졌으면 그 페이지 load가 오류이고, 아직 읽지 않은 세그먼트가 지워졌으면 알아채지 못하고 멈춘다(primary_address가 있으면 다시 붙을 때 거절되어 FATAL로 끝나고, 재시작하면 새 redo부터 다시 시작). reader도 max_wal_senders 한 자리를 쓴다. pg_stat_replication에서 대기 사본과 구분되는 컬럼이 없다(application_name으로 구분). `--role`은 writer와 reader만 받는다(대기 사본은 control 파일이 정한다).
+- reader(19~21번): 읽기 전용 질의만 받는다. 붙어 있지 않거나 안전 지점 전인 reader, 그리고 얼었다 깨어나 끊긴 것을 아직 모르는 reader는 재생 위치보다 새로운 페이지를 디스크에서 읽을 수 있다: 그런 질의는 57P03으로 실패한다(검사는 문장 단위이고 미래 페이지 수는 reader 전체의 것이라, 다른 세션이 읽은 미래 페이지로도 실패한다; primary_address 없는 reader는 접속을 받지 못한다). 붙은 뒤 안전 지점까지 재생하고 writer가 부착 때 기록한 running-xacts를 읽을 때까지 접속을 거절한다. writer의 vacuum은 reader가 보고한 xmin을 지키지만, 보고가 닿기 전(부착 직후, 끊겨 있던 동안)에 horizon이 이미 지나간 튜플은 지워질 수 있다: 그 튜플이 필요한 스냅샷의 문장은 40001(recovery conflict)로 실패한다. 충돌 검사는 문장이 끝난 뒤 한 번이라 긴 문장은 끝까지 돈 뒤 실패한다(PG는 도중에 취소). 재생은 질의를 기다리지 않는다(max_standby_streaming_delay 같은 유예 없음). writer가 DROP한 테이블을 옛 스냅샷으로 읽는 문장도 40001이고, writer가 파일을 지운 뒤 reader가 그 커밋을 재생하기 전의 짧은 순간에는 아직 DROP을 모르는 새 스냅샷의 문장도 같은 오류를 받을 수 있다(다시 시도하면 된다). reader는 삭제된 relation의 id를 재시작 전까지 기억한다(DROP 하나에 4바이트). writer의 CREATE INDEX는 이미 죽은 버전을 색인하지 않으므로, 그 버전이 보이는 reader 스냅샷이 새 인덱스로 찾으면 빠질 수 있다(PG의 indcheckxmin에 해당하는 처리 없음; 확인하지 않음). 떠나 있는 reader의 xmin은 잡아 두지 않는다(슬롯 없음). 오래 열린 reader 스냅샷은 writer의 vacuum을 그만큼 막는다(PG hot_standby_feedback과 같음; 한도 없음). writer 종료 중에 붙은 reader 때문에 종료 체크포인트 뒤에 running-xacts 레코드가 쓰일 수 있다(다음 기동이 그 위치부터 다시 쓴다; 확인하지 않음). Describe(extended 프로토콜)는 안전 검사 없이 카탈로그를 읽는다. reader의 pg_stat_activity·pg_locks는 그 reader의 세션만 보이고, 테이블 통계(pg_stat_user_tables)는 writer의 메모리에 있어 reader에서는 writer의 값을 보여 주지 않는다. 제외 통지는 유실될 수 있다(끊김으로 처리). 제외 판단은 재생 위치만 본다(reader의 질의 부하는 모름). 시작한 timeline에 머문다(reader 승격은 timeline을 바꾸지 않는다; 공유 디렉터리의 timeline이 바뀌면 reader를 다시 띄운다). writer에 붙지 않은(primary_address 없음, 또는 끊긴) reader가 필요한 WAL 세그먼트는 보존되지 않는다: 인덱스가 가리키는 레코드가 지워졌으면 그 페이지 load가 오류이고, 아직 읽지 않은 세그먼트가 지워졌으면 알아채지 못하고 멈춘다(primary_address가 있으면 다시 붙을 때 거절되어 FATAL로 끝나고, 재시작하면 새 redo부터 다시 시작). reader도 max_wal_senders 한 자리를 쓴다. pg_stat_replication에서 대기 사본과 구분되는 컬럼이 없다(application_name으로 구분). `--role`은 writer와 reader만 받는다(대기 사본은 control 파일이 정한다).
 
 - (6단계에서 해소) 미커밋 행 비가시, 커밋 flush 후 hint, 동시 delete/update 보호.
 - B+Tree 엔트리에는 가시성 정보가 없다: 인덱스 스캔은 heap에서 다시 확인해야 한다 (`fetch_visible`). unique 검사는 10단계.

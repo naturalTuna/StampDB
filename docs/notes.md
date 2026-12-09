@@ -86,7 +86,8 @@ surviving instance).
   reader heartbeats and preference; (3) reader process: heartbeats,
   promotion in the same process, process test with kill -9; (4) other
   readers and the standby follow the new writer (address list, epoch
-  check), frozen-writer test; (5) docs.
+  check), frozen-writer test; (5) process test of a standby following
+  the promoted reader on the same timeline, docs. All done.
 
 ### Reader snapshots and xmin feedback (step 21) — proposals for DESIGN
 

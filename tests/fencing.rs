@@ -8,6 +8,8 @@
 //! was frozen (kill -STOP) while the standby took over aborts when it
 //! wakes up; a write that had already passed its fence check still lands
 //! (the window a lease cannot close, reproduced with failpoints).
+//! On shared storage (step 22) a reader takes the writer's place instead,
+//! other readers and a standby follow it, and a frozen writer aborts.
 //!
 //! Uses Cargo's target tmpdir rather than /tmp, which may be tmpfs.
 
@@ -1072,5 +1074,110 @@ fn a_frozen_writer_on_shared_storage_is_left_by_its_readers_and_aborts() {
     drop((co, cw));
     o.stop();
     w.stop();
+    cl.witness.stop();
+}
+
+/// Step 22 with a standby on its own storage next to the shared one: the
+/// witness promotes the reader, not the synchronous standby, and the
+/// standby finds the promoted reader in its address list and goes on
+/// streaming on the same timeline (the shared WAL has one history).
+/// When that writer dies too and no reader is left, the standby is
+/// promoted with every commit of both writers.
+#[test]
+fn a_standby_follows_the_promoted_reader_without_a_timeline_switch() {
+    let cl = SharedCluster::new();
+    let (ap, rp) = (SharedCluster::ports(), SharedCluster::ports());
+    let (sport, srepl) = SharedCluster::ports();
+    let (na, nr) = (cl.node("a", ap, &[rp.1]), cl.node("r", rp, &[ap.1]));
+    let (sdir, bk) = (cl.t.path().join("s"), cl.t.path().join("bk"));
+    let conf = std::fs::read_to_string(&na.conf).unwrap();
+    std::fs::write(&na.conf, format!("{conf}backup_directory = '{}'\n", p(&bk))).unwrap();
+    let insert = |c: &mut Client, ids: std::ops::Range<i32>| {
+        for i in ids {
+            c.try_query(&format!("INSERT INTO t VALUES ({i})")).unwrap();
+        }
+    };
+
+    let a = cl.writer(&na);
+    let mut ca = Client::connect(na.port);
+    ca.try_query("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    insert(&mut ca, 0..10);
+    ca.try_query("SELECT label FROM tidemark_base_backup('b1')")
+        .unwrap();
+    let (ok, out) = tidemark(&[
+        "restore",
+        "-B",
+        p(&bk.join("b1")),
+        "-D",
+        p(&sdir),
+        "--standby",
+    ]);
+    assert!(ok, "{out}");
+    let sopts = vec![
+        format!("witness_address=127.0.0.1:{}", cl.wport),
+        "cluster_name=s".to_owned(),
+        format!(
+            "replication_secret_file={}",
+            p(&cl.t.path().join("witness").join("secret"))
+        ),
+        "max_wal_senders=2".to_owned(),
+        format!("replication_port={srepl}"),
+        format!(
+            "primary_address=127.0.0.1:{},127.0.0.1:{}",
+            na.repl, nr.repl
+        ),
+        "wal_retrieve_retry_interval=100ms".to_owned(),
+    ];
+    let mut s = Proc::spawn("server", &sdir, sport, &sopts);
+    s.wait_log("consistent recovery state reached", 1);
+    let mut a = a;
+    a.wait_log("standby \"s\" has caught up", 1);
+    let mut r = cl.reader(&nr);
+    r.wait_log("reader attached to the writer", 1);
+    drop(Client::connect_when_ready(nr.port));
+
+    // The writer is killed with a transaction open. The standby is
+    // synchronous and has every commit, but the reader is preferred.
+    insert(&mut ca, 10..40);
+    std::thread::sleep(Duration::from_millis(300));
+    ca.try_query("BEGIN").unwrap();
+    insert(&mut ca, 100..150);
+    drop(ca);
+    a.kill();
+    r.wait_log("the witness orders this reader to lead epoch 2", 1);
+    r.wait_log(READY, 1);
+    assert_eq!(epoch(&cl.shared), 2);
+    let mut cw = Client::connect_when_ready(nr.port);
+    assert_eq!(cw.one("SELECT count(*) FROM t"), "40");
+
+    // The standby goes on with the new writer where it stopped.
+    r.wait_log("standby \"s\" has caught up", 1);
+    s.wait_log(
+        &format!("WAL receiver streaming from 127.0.0.1:{}", nr.repl),
+        1,
+    );
+    insert(&mut cw, 40..70);
+    std::thread::sleep(Duration::from_millis(300));
+    let log = s.log_text();
+    assert!(
+        !log.contains("switching from timeline")
+            && !log.contains("the witness orders this standby"),
+        "{log}"
+    );
+
+    // The promoted reader dies as well; no reader is left, so the
+    // standby leads epoch 3, with the commits of both writers.
+    drop(cw);
+    r.kill();
+    s.wait_log("the witness orders this standby to lead epoch 3", 1);
+    s.wait_log(READY, 1);
+    assert_eq!(epoch(&sdir), 3);
+    let mut cs = Client::connect_when_ready(sport);
+    assert_eq!(cs.one("SELECT count(*) FROM t"), "70");
+    assert_eq!(cs.one("SELECT count(*) FROM t WHERE id >= 100"), "0");
+    insert(&mut cs, 70..80);
+    assert_eq!(cs.one("SELECT count(*) FROM t"), "80");
+    drop(cs);
+    s.stop();
     cl.witness.stop();
 }
