@@ -225,7 +225,11 @@ fn backup_archive_and_point_in_time_recovery() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = |n: &str| t.path().join(n);
     let (data, arch, bk) = (dir("data"), dir("arch"), dir("bk"));
-    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&data)])
+            .status
+            .success()
+    );
 
     // History: rows 0..100, base backup, 100..200 and an update, the
     // target LSN, then 200..300 and a DROP.

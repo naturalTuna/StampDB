@@ -36,7 +36,7 @@ fn free_port() -> u16 {
 
 fn initdb(data: &Path) {
     let out = Command::new(BIN)
-        .args(["initdb", "-D", p(data)])
+        .args(["initdb", "-U", "tester", "-D", p(data)])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");

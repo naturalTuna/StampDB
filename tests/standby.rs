@@ -332,7 +332,11 @@ fn a_standby_replays_the_primary_across_restarts() {
     let secret = dir("repl.secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&data)])
+            .status
+            .success()
+    );
 
     let (pport, rport, sport) = (free_port(), free_port(), free_port());
     let primary_opts = vec![
@@ -483,7 +487,11 @@ fn promote_makes_the_standby_a_primary() {
     let secret = dir("repl.secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&data)])
+            .status
+            .success()
+    );
 
     let (pport, rport, sport) = (free_port(), free_port(), free_port());
     let primary_opts = vec![
@@ -579,7 +587,11 @@ fn a_standby_follows_the_promoted_standby() {
     let secret = dir("repl.secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&data)])
+            .status
+            .success()
+    );
 
     let (pport, rport) = (free_port(), free_port());
     let (port1, rport1, port2) = (free_port(), free_port(), free_port());
@@ -683,7 +695,11 @@ fn a_planned_switchover_makes_the_old_primary_a_standby() {
     let secret = dir("repl.secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&a)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&a)])
+            .status
+            .success()
+    );
 
     // Both nodes carry the settings of both roles: a standby ignores the
     // sender settings, a primary ignores primary_address.
@@ -810,7 +826,11 @@ fn a_standby_is_promoted_after_the_primary_is_killed() {
     let secret = dir("repl.secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&a)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&a)])
+            .status
+            .success()
+    );
 
     let (aport, arepl, bport, brepl) = (free_port(), free_port(), free_port(), free_port());
     let opts = |repl: u16, peer: u16| {
@@ -911,7 +931,11 @@ fn recovery_from_the_archive_crosses_a_promotion() {
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::create_dir(&arch).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&a)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&a)])
+            .status
+            .success()
+    );
 
     let (aport, arepl, bport) = (free_port(), free_port(), free_port());
     let common = vec![
@@ -1030,7 +1054,11 @@ fn commits_wait_for_the_standby_as_the_replication_mode_asks() {
     let secret = dir("repl.secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&data)])
+            .status
+            .success()
+    );
 
     let (pport, rport, sport) = (free_port(), free_port(), free_port());
     let mut primary_opts = vec![
@@ -1189,7 +1217,11 @@ fn a_reader_node_follows_the_writer_on_its_directory() {
     let secret = t.path().join("repl.secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&data)])
+            .status
+            .success()
+    );
 
     let (wport, rport, qport) = (free_port(), free_port(), free_port());
     let writer_opts = vec![
@@ -1302,7 +1334,11 @@ fn a_reader_snapshot_holds_vacuum_back_and_conflicts_with_a_drop() {
     let secret = t.path().join("repl.secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&data)])
+            .status
+            .success()
+    );
 
     let (wport, rport, qport) = (free_port(), free_port(), free_port());
     let writer_opts = vec![
@@ -1395,7 +1431,11 @@ fn a_frozen_reader_is_excluded_and_attaches_again() {
     let secret = t.path().join("repl.secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&data)]).status.success());
+    assert!(
+        tidemark(&["initdb", "-U", "tester", "-D", p(&data)])
+            .status
+            .success()
+    );
 
     let (wport, rport, qport) = (free_port(), free_port(), free_port());
     let writer_opts = vec![

@@ -30,6 +30,7 @@ pub mod code {
     pub const DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
     pub const DUPLICATE_OBJECT: &str = "42710";
     pub const OBJECT_IN_USE: &str = "55006";
+    pub const INSUFFICIENT_PRIVILEGE: &str = "42501";
     pub const INVALID_TABLE_DEFINITION: &str = "42P16";
     pub const INVALID_OBJECT_DEFINITION: &str = "42P17";
     pub const ACTIVE_SQL_TRANSACTION: &str = "25001";

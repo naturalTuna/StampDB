@@ -1831,6 +1831,9 @@ fn a_reader_refuses_to_change_anything() {
         ("VACUUM t", "VACUUM"),
         ("SELECT pg_switch_wal()", "pg_switch_wal()"),
         ("SELECT tidemark_base_backup('b')", "tidemark_base_backup()"),
+        ("CREATE USER u", "CREATE ROLE"),
+        ("ALTER ROLE tidemark PASSWORD 'p'", "ALTER ROLE"),
+        ("DROP ROLE IF EXISTS u", "DROP ROLE"),
     ] {
         let e = fails(&mut rs, sql);
         assert_eq!(e.code, code::READ_ONLY_SQL_TRANSACTION, "{sql}: {e}");
@@ -2015,4 +2018,208 @@ fn a_reader_statement_on_a_dropped_table_fails_with_a_conflict() {
         code::UNDEFINED_TABLE
     );
     assert_eq!(q(&mut rs, "SELECT count(*) FROM keep"), rows(&[&["1"]]));
+}
+
+/// sys_user rows as (name, superuser, login, has password).
+fn user_rows(s: &mut Session) -> Vec<Vec<String>> {
+    q(
+        s,
+        "SELECT usename, usesuper, usecanlogin, passwd IS NOT NULL FROM sys_user ORDER BY oid",
+    )
+}
+
+#[test]
+fn create_alter_drop_role() {
+    use crate::auth::scram::Verifier;
+    let db = db();
+    let mut s = db.session();
+    assert_eq!(ok(&mut s, "CREATE USER alice PASSWORD 'pw'"), "CREATE ROLE");
+    assert_eq!(ok(&mut s, "CREATE ROLE readers"), "CREATE ROLE");
+    assert_eq!(
+        ok(
+            &mut s,
+            "CREATE ROLE ops WITH LOGIN SUPERUSER INHERIT NOCREATEDB"
+        ),
+        "CREATE ROLE"
+    );
+    assert_eq!(
+        user_rows(&mut s),
+        rows(&[
+            &["tidemark", "t", "t", "f"],
+            &["alice", "f", "t", "t"],
+            &["readers", "f", "f", "f"],
+            &["ops", "t", "t", "f"],
+        ])
+    );
+    // The password is stored as a SCRAM verifier of it.
+    let v = q(
+        &mut s,
+        "SELECT passwd FROM sys_user WHERE usename = 'alice'",
+    );
+    let v = Verifier::parse(&v[0][0]).unwrap();
+    assert_eq!(
+        v,
+        Verifier::with_salt(b"pw", &v.salt, v.iterations).unwrap()
+    );
+    // A verifier is stored as is.
+    let given = Verifier::with_salt(b"other", b"0123456789abcdef", 4096)
+        .unwrap()
+        .to_string();
+    ok(
+        &mut s,
+        &format!("ALTER USER readers PASSWORD '{given}' LOGIN"),
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT passwd, usecanlogin FROM sys_user WHERE usename = 'readers'"
+        ),
+        rows(&[&[&given, "t"]])
+    );
+    // An empty password clears it, with PostgreSQL's notice.
+    let r = s.execute("ALTER ROLE alice PASSWORD ''").unwrap();
+    assert_eq!(
+        r[0].notices,
+        ["NOTICE: empty string is not a valid password, clearing password"]
+    );
+    ok(&mut s, "ALTER ROLE readers PASSWORD NULL NOLOGIN");
+    ok(&mut s, "ALTER ROLE ops NOSUPERUSER");
+    assert_eq!(
+        user_rows(&mut s)[1..],
+        rows(&[
+            &["alice", "f", "t", "f"],
+            &["readers", "f", "f", "f"],
+            &["ops", "f", "t", "f"],
+        ])
+    );
+
+    // Errors, with PostgreSQL's codes.
+    assert_eq!(
+        fails(&mut s, "CREATE ROLE alice").code,
+        code::DUPLICATE_OBJECT
+    );
+    assert_eq!(
+        fails(&mut s, "ALTER ROLE nobody LOGIN").code,
+        code::UNDEFINED_OBJECT
+    );
+    assert_eq!(
+        fails(&mut s, "DROP ROLE nobody").code,
+        code::UNDEFINED_OBJECT
+    );
+    let e = fails(&mut s, "DROP ROLE tidemark");
+    assert_eq!(
+        (e.code, e.message.as_str()),
+        (code::OBJECT_IN_USE, "current user cannot be dropped")
+    );
+    assert_eq!(
+        fails(&mut s, "ALTER ROLE tidemark NOSUPERUSER").code,
+        code::INSUFFICIENT_PRIVILEGE
+    );
+    for unsupported in [
+        "CREATE ROLE x CREATEDB",
+        "CREATE ROLE x REPLICATION",
+        "CREATE ROLE x VALID UNTIL '2030-01-01'",
+        "CREATE ROLE x IN ROLE readers",
+        "ALTER ROLE alice CREATEROLE",
+        "ALTER ROLE alice RENAME TO bob",
+        "ALTER ROLE alice SET work_mem = 1",
+    ] {
+        assert_eq!(
+            fails(&mut s, unsupported).code,
+            code::FEATURE_NOT_SUPPORTED,
+            "{unsupported}"
+        );
+    }
+
+    // DROP, IF EXISTS, and several names.
+    let r = s.execute("DROP ROLE IF EXISTS nobody, readers").unwrap();
+    assert_eq!(
+        r[0].notices,
+        ["NOTICE: role \"nobody\" does not exist, skipping"]
+    );
+    assert_eq!(r[0].tag, "DROP ROLE");
+    ok(&mut s, "DROP USER alice, ops");
+    assert_eq!(user_rows(&mut s), rows(&[&["tidemark", "t", "t", "f"]]));
+}
+
+#[test]
+fn roles_are_transactional() {
+    let db = db();
+    let mut s = db.session();
+    ok(&mut s, "BEGIN");
+    ok(&mut s, "CREATE USER tmp");
+    assert_eq!(user_rows(&mut s).len(), 2);
+    ok(&mut s, "ROLLBACK");
+    assert_eq!(user_rows(&mut s).len(), 1);
+    // A failed statement in a message rolls back the role made before it.
+    fails(&mut s, "CREATE USER tmp; SELECT 1/0");
+    assert_eq!(user_rows(&mut s).len(), 1);
+    ok(&mut s, "CREATE USER tmp; ALTER USER tmp SUPERUSER");
+    assert_eq!(user_rows(&mut s)[1], ["tmp", "t", "t", "f"]);
+}
+
+#[test]
+fn only_superusers_manage_roles() {
+    let db = db();
+    let mut admin = db.session();
+    ok(
+        &mut admin,
+        "CREATE USER alice PASSWORD 'a'; CREATE USER bob",
+    );
+    let mut s = db.session();
+    s.set_identity("alice", "tidemark");
+    let denied = |s: &mut Session, sql: &str| {
+        let e = fails(s, sql);
+        assert_eq!(e.code, code::INSUFFICIENT_PRIVILEGE, "{sql}: {e}");
+        e.message
+    };
+    assert_eq!(
+        denied(&mut s, "CREATE ROLE carol"),
+        "permission denied to create role"
+    );
+    denied(&mut s, "ALTER ROLE alice SUPERUSER");
+    denied(&mut s, "ALTER ROLE alice PASSWORD 'b' NOLOGIN");
+    denied(&mut s, "ALTER ROLE bob PASSWORD 'b'");
+    denied(&mut s, "DROP ROLE bob");
+    assert_eq!(
+        denied(&mut s, "SELECT count(*) FROM sys_user"),
+        "permission denied for table sys_user"
+    );
+    assert_eq!(
+        denied(&mut s, "SELECT pg_switch_wal()"),
+        "permission denied for function pg_switch_wal"
+    );
+    denied(&mut s, "SELECT tidemark_base_backup('b')");
+    // The refusal fails an open block, as any error does.
+    ok(&mut s, "BEGIN");
+    denied(&mut s, "SELECT pg_switch_wal()");
+    assert_eq!(s.status(), 'E');
+    ok(&mut s, "ROLLBACK");
+    // Their own password is all a user may change.
+    ok(&mut s, "ALTER USER alice PASSWORD 'new'");
+    assert_eq!(
+        q(
+            &mut admin,
+            "SELECT passwd IS NOT NULL FROM sys_user WHERE usename = 'alice'"
+        ),
+        rows(&[&["t"]])
+    );
+    // A user unknown to sys_user is no superuser; one made superuser is,
+    // from their next statement.
+    let mut ghost = db.session();
+    ghost.set_identity("ghost", "tidemark");
+    denied(&mut ghost, "CREATE ROLE x");
+    ok(&mut admin, "ALTER ROLE alice SUPERUSER");
+    ok(&mut s, "CREATE ROLE carol");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM sys_user"), rows(&[&["4"]]));
+}
+
+#[test]
+fn create_user_parses_as_create_role_login() {
+    let stmt = &super::session::parse("CREATE USER x PASSWORD 'p'").unwrap()[0];
+    // CREATE USER is read as CREATE ROLE ... LOGIN.
+    assert_eq!(stmt.to_string(), "CREATE ROLE x LOGIN PASSWORD 'p'");
+    let stmts = super::session::parse("CREATE USER MAPPING FOR u SERVER s; SELECT 1").unwrap();
+    assert_eq!(stmts.len(), 2);
+    assert!(super::session::parse("SELECT 1 SELECT 2").is_err());
 }

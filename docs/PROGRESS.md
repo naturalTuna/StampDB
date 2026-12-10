@@ -1,13 +1,13 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (25번 진행 중: 2/5 단위)
+마지막 갱신: 2026-12-09 (25번 진행 중: 3/5 단위)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
-| 로드맵 이후 항목(23~29번) 7개 중 완료 | 2개 (23번 NUMERIC, 24번 묵시적 트랜잭션); 25번 2/5 단위 |
+| 로드맵 이후 항목(23~29번) 7개 중 완료 | 2개 (23번 NUMERIC, 24번 묵시적 트랜잭션); 25번 3/5 단위 |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -25,6 +25,7 @@
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
+   2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
 
 ## 진행 중: 25번 (SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙)
@@ -36,8 +37,9 @@
 
 - catalog: 시스템 테이블 `sys_user`(rel 1260: oid, usename, usesuper, usecanlogin, passwd; usename unique 인덱스 2676), initdb가 부트스트랩 superuser(oid 10)를 만듦(`catalog::initdb_with` + `BootstrapUser`; `catalog::initdb`는 비밀번호 없는 `tidemark`), `lookup_user`/`users`/`create_user`/`alter_user`(행 삭제 후 다시 삽입)/`drop_user`(부트스트랩 사용자는 55006 거절), 새 오류 DuplicateUser(42710)·UndefinedUser(42704)·ConcurrentUpdate("tuple concurrently updated", 카탈로그 행 동시 변경 전체에 적용). `tidemark initdb -U <user> --pwfile <file>`(기본 사용자는 $USER, 비밀번호 파일의 첫 줄을 SCRAM verifier로 저장). 테스트: 부트스트랩 사용자, 트랜잭션 안의 생성·변경·삭제와 재시작, 동시 생성 대기, 동시 변경 실패.
 
+- sql: CREATE ROLE/USER(USER는 LOGIN 포함; sqlparser가 PG 방언에서도 CREATE USER를 Snowflake 문법으로 읽어서 `session::parse`가 `CREATE USER`를 `parse_create_role` + LOGIN으로 읽는다), ALTER ROLE/USER(SUPERUSER, LOGIN, PASSWORD, PASSWORD NULL), DROP ROLE/USER [IF EXISTS] 여러 이름. 옵션: 모든 역할이 이미 그런 값(INHERIT, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS; pg_dumpall이 쓰는 형태)은 받고, 나머지(CREATEDB, REPLICATION, VALID UNTIL, CONNECTION LIMIT, IN ROLE, RENAME, SET 등)는 0A000. PASSWORD는 SCRAM verifier 형식이면 그대로, 아니면 새 verifier로 저장, 빈 문자열은 비밀번호 제거 + PG NOTICE. 권한(42501, PG 문구): 역할 관리는 superuser만, 일반 사용자는 자기 비밀번호만 변경, 부트스트랩 사용자의 NOSUPERUSER 거절, pg_switch_wal()·tidemark_base_backup()은 superuser만("permission denied for function ..."), sys_user 읽기는 superuser만("permission denied for table sys_user"; 바인더가 sys_user를 만날 때만 조회해서 다른 질의에는 비용 없음). 현재 사용자 DROP은 55006. superuser 여부는 캐시 없이 문장의 트랜잭션에서 sys_user를 조회(같은 트랜잭션의 변경이 바로 반영). reader에서는 세 명령 모두 25006. 바이너리로 initdb하는 통합 테스트(pitr, standby, fencing, replication)는 접속 사용자와 같게 `-U tester`. 테스트: sql 단위 4개(생성·변경·삭제와 오류 코드, 트랜잭션 롤백, 권한, CREATE USER 파싱), reader 거절 목록에 3개 추가.
+
 남은 단위:
-3. sql: CREATE/ALTER/DROP ROLE|USER, superuser 검사(42501), 자기 비밀번호 변경, 베이스 백업·pg_switch_wal의 superuser 요구, sys_user 읽기는 superuser만(지금은 누구나 passwd를 읽을 수 있다; PG의 pg_authid와 같게).
 4. server: access.conf(첫 일치, mtime이 바뀌면 다시 읽음)로 allowed_clients 대체, startup의 trust/scram/reject, 28000/28P01, is_superuser 보고, initdb `--auth`, 통합 테스트(자체 SCRAM 클라이언트).
 5. 실제 psql 확인, docs/SETUP.md, DESIGN 반영 제안.
 
@@ -92,7 +94,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 503개 통과 (단위·통합·sqllogictest 9개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 522개 통과 (단위·통합·sqllogictest 9개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 

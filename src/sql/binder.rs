@@ -12,6 +12,7 @@ use super::error::{Result, SqlError, code};
 use super::expr::{BinOp, CastMode, Expr, Func, cast};
 use super::plan::{AggCall, AggFunc, JoinKind, OutCol, Plan, SortKey};
 use super::sysviews;
+use crate::catalog::schema::SYS_USER;
 use crate::catalog::{Catalog, Column, FkAction, RelKind, RelationInfo};
 use crate::lock::LockMode;
 use crate::stats::StatsCollector;
@@ -105,6 +106,26 @@ pub enum Utility {
     BaseBackup {
         label: String,
         columns: Vec<(usize, String)>,
+    },
+    /// CREATE ROLE / CREATE USER (USER implies LOGIN). `password` is the
+    /// text given (a password, or a SCRAM verifier stored as is).
+    CreateRole {
+        name: String,
+        superuser: bool,
+        login: bool,
+        password: Option<String>,
+    },
+    /// ALTER ROLE / ALTER USER; `None` keeps the current value, and
+    /// `Some(None)` (PASSWORD NULL) removes the password.
+    AlterRole {
+        name: String,
+        superuser: Option<bool>,
+        login: Option<bool>,
+        password: Option<Option<String>>,
+    },
+    DropRole {
+        names: Vec<String>,
+        if_exists: bool,
     },
 }
 
@@ -607,6 +628,9 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
             match object_type {
                 ast::ObjectType::Table => Utility::DropTable { names, if_exists },
                 ast::ObjectType::Index => Utility::DropIndex { names, if_exists },
+                ast::ObjectType::Role | ast::ObjectType::User => {
+                    Utility::DropRole { names, if_exists }
+                }
                 _ => return Err(SqlError::unsupported(format!("statement {stmt}"))),
             }
         }
@@ -694,8 +718,113 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
                 table: v.table_name.as_ref().map(object_name).transpose()?,
             }
         }
+        S::CreateRole(r) => create_role(r)?,
+        S::AlterRole {
+            name,
+            operation: ast::AlterRoleOperation::WithOptions { options },
+        } => alter_role(ident(name), options)?,
         _ => return Err(SqlError::unsupported(format!("statement {stmt}"))),
     }))
+}
+
+/// CREATE ROLE with the options Tidemark has: SUPERUSER, LOGIN, PASSWORD.
+/// Options that only restate what every role is (INHERIT, NOCREATEDB,
+/// NOCREATEROLE, NOREPLICATION, NOBYPASSRLS, as pg_dumpall writes them)
+/// are accepted; the others are refused.
+fn create_role(r: &ast::CreateRole) -> Result<Utility> {
+    let unsupported = |what: &str| Err(SqlError::unsupported(format!("role option {what}")));
+    let [name] = r.names.as_slice() else {
+        return Err(SqlError::unsupported("CREATE ROLE with several names"));
+    };
+    if r.if_not_exists {
+        return unsupported("IF NOT EXISTS");
+    }
+    for (set, what) in [
+        (r.create_db, "CREATEDB"),
+        (r.create_role, "CREATEROLE"),
+        (r.replication, "REPLICATION"),
+        (r.bypassrls, "BYPASSRLS"),
+    ] {
+        if set == Some(true) {
+            return unsupported(what);
+        }
+    }
+    if r.inherit == Some(false) {
+        return unsupported("NOINHERIT");
+    }
+    if r.connection_limit.is_some() {
+        return unsupported("CONNECTION LIMIT");
+    }
+    if r.valid_until.is_some() {
+        return unsupported("VALID UNTIL");
+    }
+    if !(r.in_role.is_empty()
+        && r.in_group.is_empty()
+        && r.role.is_empty()
+        && r.user.is_empty()
+        && r.admin.is_empty()
+        && r.authorization_owner.is_none())
+    {
+        return Err(SqlError::unsupported("role membership"));
+    }
+    Ok(Utility::CreateRole {
+        name: object_name(name)?,
+        superuser: r.superuser.unwrap_or(false),
+        login: r.login.unwrap_or(false),
+        password: r
+            .password
+            .as_ref()
+            .map(role_password)
+            .transpose()?
+            .flatten(),
+    })
+}
+
+/// ALTER ROLE name [WITH] option...: SUPERUSER, LOGIN, PASSWORD (and
+/// the options [`create_role`] accepts as no-ops).
+fn alter_role(name: String, options: &[ast::RoleOption]) -> Result<Utility> {
+    use ast::RoleOption as O;
+    let (mut superuser, mut login, mut password) = (None, None, None);
+    for o in options {
+        match o {
+            O::SuperUser(b) => superuser = Some(*b),
+            O::Login(b) => login = Some(*b),
+            O::Password(p) => password = Some(role_password(p)?),
+            O::Inherit(true)
+            | O::CreateDB(false)
+            | O::CreateRole(false)
+            | O::Replication(false)
+            | O::BypassRLS(false) => {}
+            other => return Err(SqlError::unsupported(format!("role option {other}"))),
+        }
+    }
+    Ok(Utility::AlterRole {
+        name,
+        superuser,
+        login,
+        password,
+    })
+}
+
+/// PASSWORD 'text' or PASSWORD NULL (`None`).
+fn role_password(p: &ast::Password) -> Result<Option<String>> {
+    match p {
+        ast::Password::NullPassword => Ok(None),
+        ast::Password::Password(ast::Expr::Value(v)) => match &v.value {
+            ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => {
+                Ok(Some(s.clone()))
+            }
+            ast::Value::Null => Ok(None),
+            other => Err(err(
+                code::SYNTAX_ERROR,
+                format!("syntax error: expected a string as the password, found {other}"),
+            )),
+        },
+        ast::Password::Password(e) => Err(err(
+            code::SYNTAX_ERROR,
+            format!("syntax error: expected a string as the password, found {e}"),
+        )),
+    }
 }
 
 /// Functions with side effects outside the transaction, which run as
@@ -1173,6 +1302,25 @@ impl<'a> Binder<'a> {
         }
     }
 
+    /// sys_user holds password verifiers: only superusers read it (as
+    /// PostgreSQL's pg_authid). Binding without a session (CHECK and
+    /// DEFAULT expressions) reads no tables.
+    fn check_readable(&mut self, t: &RelationInfo, name: &str) -> Result<()> {
+        if t.oid != SYS_USER.0 {
+            return Ok(());
+        }
+        let Some(env) = self.env else {
+            return Ok(());
+        };
+        match self.cat.lookup_user(self.txn, env.user)? {
+            Some(u) if u.superuser => Ok(()),
+            _ => Err(err(
+                code::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied for table {name}"),
+            )),
+        }
+    }
+
     /// Looks up, locks, and re-checks table `name`.
     fn open_table(&mut self, name: &str, mode: LockMode) -> Result<RelationInfo> {
         for _ in 0..16 {
@@ -1203,7 +1351,10 @@ impl<'a> Binder<'a> {
         let name = object_name(name)?;
         let t = self.open_table(&name, LockMode::RowExclusive)?;
         if t.oid < FIRST_USER_OID {
-            return Err(err("42501", format!("permission denied for table {name}")));
+            return Err(err(
+                code::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied for table {name}"),
+            ));
         }
         Ok(t)
     }
@@ -1291,6 +1442,7 @@ impl<'a> Binder<'a> {
                     return view_factor(&tname, alias.as_ref(), v);
                 }
                 let table = self.open_table(&tname, LockMode::AccessShare)?;
+                self.check_readable(&table, &tname)?;
                 let mut label = tname;
                 let mut names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
                 if let Some(a) = alias {

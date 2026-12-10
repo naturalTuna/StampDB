@@ -315,7 +315,7 @@ fn a_primary_writes_only_under_the_witness_lease() {
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
     for d in [&a, &b] {
         let out = Command::new(BIN)
-            .args(["initdb", "-D", p(d)])
+            .args(["initdb", "-U", "tester", "-D", p(d)])
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -436,7 +436,7 @@ fn the_witness_promotes_the_synchronous_standby() {
     let secret = wdir.join("secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&a)]).0);
+    assert!(tidemark(&["initdb", "-U", "tester", "-D", p(&a)]).0);
 
     let wport = free_port();
     let (aport, arepl, bport, brepl) = (free_port(), free_port(), free_port(), free_port());
@@ -615,7 +615,7 @@ fn pair(a_failpoints: Option<&str>) -> Pair {
     let secret = wdir.join("secret");
     std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(tidemark(&["initdb", "-D", p(&a)]).0);
+    assert!(tidemark(&["initdb", "-U", "tester", "-D", p(&a)]).0);
     let wport = free_port();
     let (aport, arepl, bport, brepl) = (free_port(), free_port(), free_port(), free_port());
     let opts = |name: &str, repl: u16, peer: u16| {
@@ -809,7 +809,7 @@ impl SharedCluster {
         let secret = wdir.join("secret");
         std::fs::write(&secret, "a-shared-secret-of-some-length\n").unwrap();
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(tidemark(&["initdb", "-D", p(&shared)]).0);
+        assert!(tidemark(&["initdb", "-U", "tester", "-D", p(&shared)]).0);
         let wport = free_port();
         let witness = Proc::spawn(
             "witness",

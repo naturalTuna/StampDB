@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use sqlparser::ast;
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::Token;
 
 use super::activity::{Activity, BackendState};
 use super::binder::{
@@ -30,8 +32,13 @@ use crate::access::btree::BTree;
 use crate::access::heap::{HeapFile, TmResult};
 use crate::access::tuple::deform_tuple;
 use crate::access::visibility::Me;
+use crate::auth::scram::Verifier;
 use crate::backup::{BackupError, BaseBackups};
-use crate::catalog::{Catalog, Column, ConstraintKind, NewConstraint, RelKind, RelationInfo};
+use crate::catalog::schema::BOOTSTRAP_USER_OID;
+use crate::catalog::{
+    Catalog, CatalogError, Column, ConstraintKind, NewConstraint, RelKind, RelationInfo,
+    UserChange, UserInfo,
+};
 use crate::lock::LockMode;
 use crate::lock::{LockManager, WaitPolicy};
 use crate::reader::{NotServing, Reader};
@@ -97,6 +104,9 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::Vacuum { .. } => "VACUUM",
             Utility::SwitchWal { .. } => "pg_switch_wal()",
             Utility::BaseBackup { .. } => "tidemark_base_backup()",
+            Utility::CreateRole { .. } => "CREATE ROLE",
+            Utility::AlterRole { .. } => "ALTER ROLE",
+            Utility::DropRole { .. } => "DROP ROLE",
         },
     })
 }
@@ -371,8 +381,42 @@ impl Drop for Session {
 }
 
 /// Parses SQL text (PostgreSQL dialect).
+///
+/// As `Parser::parse_statements`, except that `CREATE USER` is read as
+/// PostgreSQL does (`CREATE ROLE ... LOGIN`): sqlparser reads it in
+/// Snowflake's syntax under every dialect.
 pub fn parse(sql: &str) -> Result<Vec<ast::Statement>> {
-    Ok(Parser::parse_sql(&PostgreSqlDialect {}, sql)?)
+    let dialect = PostgreSqlDialect {};
+    let mut p = Parser::new(&dialect).try_with_sql(sql)?;
+    let mut stmts = Vec::new();
+    let mut expecting_delimiter = false;
+    loop {
+        while p.consume_token(&Token::SemiColon) {
+            expecting_delimiter = false;
+        }
+        match &p.peek_token_ref().token {
+            Token::EOF => break,
+            Token::Word(w) if expecting_delimiter && w.keyword == Keyword::END => break,
+            _ => {}
+        }
+        if expecting_delimiter {
+            p.expected_ref::<()>("end of statement", p.peek_token_ref())?;
+        }
+        let is_kw = |n: usize, k: Keyword| matches!(&p.peek_nth_token_ref(n).token, Token::Word(w) if w.keyword == k);
+        let create_user =
+            is_kw(0, Keyword::CREATE) && is_kw(1, Keyword::USER) && !is_kw(2, Keyword::MAPPING);
+        let stmt = if create_user {
+            let _ = p.parse_keywords(&[Keyword::CREATE, Keyword::USER]);
+            let mut role = p.parse_create_role(ast::RoleKeyword::Role)?;
+            role.login.get_or_insert(true);
+            ast::Statement::CreateRole(role)
+        } else {
+            p.parse_statement()?
+        };
+        stmts.push(stmt);
+        expecting_delimiter = true;
+    }
+    Ok(stmts)
 }
 
 impl Session {
@@ -1024,6 +1068,7 @@ impl Session {
     /// archived. Returns the end of the switch record, or the current
     /// position if the segment was empty.
     fn switch_wal(&self, columns: Vec<String>) -> Result<QueryResult> {
+        self.require_superuser_for("pg_switch_wal")?;
         let wal = self.db.engine()?.wal();
         let lsn = match wal.switch_segment() {
             Ok(Some(end)) => end,
@@ -1040,6 +1085,7 @@ impl Session {
 
     /// tidemark_base_backup(label) (DESIGN r16).
     fn base_backup(&self, label: &str, columns: Vec<(usize, String)>) -> Result<QueryResult> {
+        self.require_superuser_for("tidemark_base_backup")?;
         let Some(root) = &self.db.backup_directory else {
             return Err(SqlError::new(
                 code::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -1070,6 +1116,33 @@ impl Session {
             rows: vec![row],
             ..QueryResult::tag("SELECT 1")
         })
+    }
+
+    /// Whether the session's user is a superuser, as `txn` sees sys_user
+    /// (a user missing from it is not).
+    fn is_superuser(&self, txn: &mut Transaction) -> Result<bool> {
+        Ok(self
+            .db
+            .catalog
+            .lookup_user(txn, &self.user)?
+            .is_some_and(|u| u.superuser))
+    }
+
+    /// 42501 unless the session's user is a superuser now: for functions
+    /// that run outside the statement's transaction.
+    fn require_superuser_for(&self, function: &str) -> Result<()> {
+        let mut t = self.begin(None);
+        t.statement_snapshot();
+        let r = self.is_superuser(&mut t);
+        t.abort()?;
+        if r? {
+            Ok(())
+        } else {
+            Err(SqlError::new(
+                code::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied for function {function}"),
+            ))
+        }
     }
 
     /// Aborts an open block's transaction, leaving the block failed, or
@@ -1207,6 +1280,112 @@ impl Session {
                             ));
                         }
                     }
+                }
+                Ok(r)
+            }
+            Utility::CreateRole {
+                name,
+                superuser,
+                login,
+                password,
+            } => {
+                if !self.is_superuser(txn)? {
+                    return Err(SqlError::new(
+                        code::INSUFFICIENT_PRIVILEGE,
+                        "permission denied to create role",
+                    ));
+                }
+                let (password, notice) = stored_password(password.as_deref())?;
+                cat.create_user(
+                    txn,
+                    &UserInfo {
+                        oid: 0,
+                        name: name.clone(),
+                        superuser: *superuser,
+                        can_login: *login,
+                        password,
+                    },
+                )?;
+                let r = QueryResult::tag("CREATE ROLE");
+                Ok(match notice {
+                    Some(n) => r.with_notice(n),
+                    None => r,
+                })
+            }
+            Utility::AlterRole {
+                name,
+                superuser,
+                login,
+                password,
+            } => {
+                let target = cat
+                    .lookup_user(txn, name)?
+                    .ok_or_else(|| CatalogError::UndefinedUser(name.clone()))?;
+                if !self.is_superuser(txn)? {
+                    // A user may change their own password, nothing else.
+                    let own_password = *name == self.user && superuser.is_none() && login.is_none();
+                    if !own_password {
+                        return Err(SqlError::new(
+                            code::INSUFFICIENT_PRIVILEGE,
+                            "permission denied to alter role",
+                        ));
+                    }
+                }
+                if target.oid == BOOTSTRAP_USER_OID && *superuser == Some(false) {
+                    return Err(SqlError::new(
+                        code::INSUFFICIENT_PRIVILEGE,
+                        "permission denied to alter role: the bootstrap user must have the SUPERUSER attribute",
+                    ));
+                }
+                let mut notice = None;
+                let password = match password {
+                    Some(p) => {
+                        let (v, n) = stored_password(p.as_deref())?;
+                        notice = n;
+                        Some(v)
+                    }
+                    None => None,
+                };
+                cat.alter_user(
+                    txn,
+                    name,
+                    &UserChange {
+                        superuser: *superuser,
+                        can_login: *login,
+                        password,
+                    },
+                )?;
+                let r = QueryResult::tag("ALTER ROLE");
+                Ok(match notice {
+                    Some(n) => r.with_notice(n),
+                    None => r,
+                })
+            }
+            Utility::DropRole { names, if_exists } => {
+                if !self.is_superuser(txn)? {
+                    return Err(SqlError::new(
+                        code::INSUFFICIENT_PRIVILEGE,
+                        "permission denied to drop role",
+                    ));
+                }
+                let mut r = QueryResult::tag("DROP ROLE");
+                for name in names {
+                    if cat.lookup_user(txn, name)?.is_none() {
+                        if *if_exists {
+                            r = r.with_notice(format!(
+                                "NOTICE: role \"{name}\" does not exist, skipping"
+                            ));
+                            continue;
+                        }
+                        return Err(CatalogError::UndefinedUser(name.clone()).into());
+                    }
+                    if *name == self.user {
+                        return Err(SqlError::new(
+                            code::OBJECT_IN_USE,
+                            "current user cannot be dropped",
+                        ));
+                    }
+                    cat.drop_user(txn, name)?;
                 }
                 Ok(r)
             }
@@ -1512,6 +1691,9 @@ fn starts_implicit(kind: &Kind<'_>) -> bool {
                 | Utility::DropTable { .. }
                 | Utility::CreateIndex { .. }
                 | Utility::DropIndex { .. }
+                | Utility::CreateRole { .. }
+                | Utility::AlterRole { .. }
+                | Utility::DropRole { .. }
         ),
     }
 }
@@ -1528,6 +1710,25 @@ fn cannot_run_in_block(kind: Kind<'_>) -> SqlError {
         code::ACTIVE_SQL_TRANSACTION,
         format!("{what} cannot run inside a transaction block"),
     )
+}
+
+/// What sys_user stores for a PASSWORD given in SQL, and a notice: a SCRAM
+/// verifier is stored as is (so verifiers move between servers, as in
+/// PostgreSQL), any other text is hashed into a new verifier, and an empty
+/// password removes the password (PostgreSQL's rule).
+fn stored_password(given: Option<&str>) -> Result<(Option<String>, Option<String>)> {
+    match given {
+        None => Ok((None, None)),
+        Some("") => Ok((
+            None,
+            Some("NOTICE: empty string is not a valid password, clearing password".to_owned()),
+        )),
+        Some(s) if Verifier::parse(s).is_some() => Ok((Some(s.to_owned()), None)),
+        Some(s) => {
+            let v = Verifier::new(s).map_err(|e| SqlError::internal(e.to_string()))?;
+            Ok((Some(v.to_string()), None))
+        }
+    }
 }
 
 fn check_user_relation(oid: u32, name: &str) -> Result<()> {
