@@ -21,6 +21,7 @@
 3. Rust: https://rustup.rs 의 설치 스크립트로 rustup을 설치한 뒤 `rustup toolchain install stable` 실행.
    `Cargo.toml`의 `rust-version`보다 낮은 툴체인이면 빌드가 거부된다.
    rustfmt와 clippy가 필요하다: `rustup component add rustfmt clippy`.
+   정적 바이너리(`make`)에는 musl 타깃이 필요하다: `rustup target add x86_64-unknown-linux-musl`. musl-gcc는 필요 없다(호스트 gcc를 쓴다).
 4. 저장소 받기: `git clone <저장소 URL> ~/work/tidemark && cd ~/work/tidemark`
 
 ## 확인 (작업 완료 조건과 같은 4개 명령)
@@ -34,6 +35,23 @@ cargo fmt --check
 
 - `cargo test`에는 실제 O_DIRECT 파일 I/O 테스트와 kill -9 테스트(`tests/crash.rs`, 자기 자신을 작업 모드로 다시 실행해 SIGKILL)가 들어 있다. 이 테스트들은 `target/tmp` 아래에 임시 디렉터리를 만든다.
 - 처음 실행할 때 crates.io에서 의존성을 내려받는다 (인터넷 필요).
+- `make check`도 같은 네 명령을 실행한다.
+
+## 빌드와 설치 (패키징, 28번)
+
+```sh
+make                      # 정적 바이너리 target/x86_64-unknown-linux-musl/release/tidemark (공유 라이브러리 없음)
+sudo make install         # /usr/local/bin/tidemark, /usr/local/share/tidemark/tidemark.service, 문서
+make native               # 호스트 glibc에 동적 링크한 target/release/tidemark (벤치마크용)
+sudo make install-native  # 그것을 설치
+make dist                 # target/dist/tidemark-<버전>-x86_64-unknown-linux-musl.tar.gz
+sudo make uninstall
+```
+
+- `PREFIX`(기본 /usr/local)와 `DESTDIR`(패키지 빌드용 스테이징 루트)를 받는다: `make install PREFIX=/opt/tidemark`.
+- `make install`은 cargo를 부르지 않는다: 사용자로 `make`한 뒤 root로 설치한다. 바이너리는 strip해서 설치한다.
+- 정적 바이너리는 어느 x86_64 리눅스에서나 돈다(glibc 버전 무관). 대신 musl의 malloc을 쓰므로 할당이 많고 스레드가 많은 부하에서는 `make native`보다 느릴 수 있다. 성능 비교(29번)는 native로 한다.
+- systemd: `share/tidemark/tidemark.service`의 주석대로 `tidemark` 시스템 사용자와 `/var/lib/tidemark`를 만들고 initdb한 뒤 `/etc/systemd/system`에 복사해 `systemctl enable --now tidemark`. SIGTERM으로 정상 종료(체크포인트)하고, 로그는 stderr(journald)로 간다. access.conf는 파일을 고치면 바로 반영되므로 reload가 없다.
 
 ## sqllogictest 기대값 생성용 PostgreSQL (DESIGN r11)
 

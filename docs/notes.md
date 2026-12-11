@@ -113,6 +113,36 @@ and "statement_timeout (0 only)").
   limits (MAX_EST_EXEC_TIME, CANCEL_SQL); MySQL: KILL QUERY and
   max_execution_time (SELECT only).
 
+### Packaging (step 28, proposed for DESIGN)
+
+Chosen by recommendation; to move into `DESIGN.md` once approved.
+
+- `make` builds a fully static binary for x86_64-unknown-linux-musl
+  (static-pie, no shared libraries; runs on any x86_64 Linux whatever its
+  glibc). The only C in the build is psm's assembly (sqlparser's stack
+  guard), assembled by the host gcc (`CC_x86_64_unknown_linux_musl=gcc`),
+  so no musl toolchain is needed beyond `rustup target add`.
+  Rejected: static glibc (`+crt-static` on the gnu target) needs
+  glibc-static and glibc warns about static NSS use.
+- `make native` builds against the host glibc. musl's malloc is slower
+  under many threads; the comparison benchmarks (step 29) use native. No
+  custom allocator (jemalloc/mimalloc would need a C toolchain for musl
+  and a dependency).
+- `make install` (PREFIX, DESTDIR; no cargo, so build as a user and
+  install as root): bin/tidemark (stripped), share/tidemark/
+  tidemark.service, share/doc/tidemark/SETUP.md. `make install-native`,
+  `make uninstall`, `make check` (the four completion checks), `make dist`
+  (tarball of the same layout, unit pointing at /usr/local/bin).
+- systemd unit sample (`packaging/tidemark.service`): Type=simple,
+  dedicated user, data in /var/lib/tidemark/data, SIGTERM stop with 60s
+  timeout (checkpoint), logs on stderr to journald, Restart=on-failure,
+  basic hardening. No reload (access.conf is re-read per connection; other
+  settings need a restart). No sd_notify (Type=notify) yet.
+- PG ships distro packages (postgresql-N-server, pg_ctl, systemd units
+  per version); Oracle an installer (OUI/runInstaller) and dbca; MySQL
+  tarballs and distro packages with mysqld.service. Tidemark: one static
+  file, like CockroachDB or etcd.
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

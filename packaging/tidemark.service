@@ -1,0 +1,37 @@
+# Tidemark server as a systemd service (installed by 'make install' into
+# share/tidemark; copy it to /etc/systemd/system and adjust).
+#
+#   useradd --system --home-dir /var/lib/tidemark tidemark
+#   install -d -o tidemark -g tidemark -m 0700 /var/lib/tidemark
+#   sudo -u tidemark @BINDIR@/tidemark initdb -D /var/lib/tidemark/data \
+#       -U admin --pwfile /path/to/pw --auth scram-sha-256
+#   systemctl enable --now tidemark
+#
+# The data directory must be on a file system with O_DIRECT (not tmpfs).
+
+[Unit]
+Description=Tidemark database server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tidemark
+Group=tidemark
+ExecStart=@BINDIR@/tidemark server -D /var/lib/tidemark/data
+# SIGTERM: sessions get 57P01, a checkpoint is written, the process exits.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=60
+# Logs go to stderr (journald).
+StandardError=journal
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

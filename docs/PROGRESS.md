@@ -1,13 +1,13 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-11 (27번 완료)
+마지막 갱신: 2026-12-11 (28번 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
-| 로드맵 이후 항목(23~29번) 7개 중 완료 | 5개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소) |
+| 로드맵 이후 항목(23~29번) 7개 중 완료 | 6개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회, 27번 문장 취소, 28번 패키징) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -19,7 +19,7 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → 27 문장 취소 + statement_timeout(완료) → **28 패키징(다음)** → 29 비교 벤치마크. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
+0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → 27 문장 취소 + statement_timeout(완료) → 28 패키징(완료) → **29 비교 벤치마크(다음)**. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 22번까지 끝났다).
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
@@ -27,6 +27,15 @@
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
+
+## 완료: 28번 (패키징)
+
+설계는 docs/notes.md "Packaging" (DESIGN 반영 대기: r34 후보).
+
+완료한 단위:
+- (이 문서와 같은 커밋) Makefile: `make`(musl 정적 바이너리, psm의 어셈블리는 호스트 gcc), `make native`(glibc 동적, 벤치마크용), `make install`/`install-native`/`uninstall`(PREFIX, DESTDIR, strip, cargo 호출 없음), `make check`, `make dist`(tar.gz). `packaging/tidemark.service`(systemd 유닛 예시). 확인: 정적 바이너리로 initdb·서버·실제 psql 질의와 statement_timeout, DESTDIR 설치·제거, dist 내용, native 빌드. docs/SETUP.md에 musl 타깃 준비와 빌드·설치 절.
+
+남은 단위: 없음. 남은 한계: x86_64만(aarch64 타깃 없음), 배포판 패키지(rpm/deb) 없음, sd_notify(Type=notify) 없음, 설정 reload(SIGHUP) 없음, musl malloc이 native보다 느릴 수 있음(측정은 29번).
 
 ## 완료: 27번 (문장 취소 + statement_timeout)
 
@@ -84,7 +93,8 @@
 | 2-17 | sync / sync_strict 복제 모드: 커밋의 대기 사본 flush 대기, sync의 강등과 복귀, sync_strict의 차단, pg_stat_replication.sync_state | `7ef33b5` |
 | 2-16 | 수동 전환 + timeline: history 파일, history를 따르는 WAL 읽기·쓰기, `tidemark promote`, 새 timeline을 따라가는 대기 사본, `make-standby` | `8b12619`..`421fe15` |
 | 2-15 | WAL 전송 + 대기 사본 재생(async): 세그먼트 hold와 WAL 바이트 읽기/이어 붙이기, 복제 프레임과 HMAC 상호 인증, WAL sender(주소 검사, max_wal_senders, keepalive/피드백, 연결 중 hold, timeout, 종료 시 남은 WAL), 운영 노드 복제 설정, WAL 수신기(재접속), 대기 사본 모드(control 복구 요청 Standby, 재생 스레드), restartpoint(next_oid/next_xid 포함), `restore --standby`와 대기 사본 기동(57P03 거절), pg_stat_replication, 두 프로세스 통합 테스트 | `0ca92cd`..(이 커밋) |
-| 27 | 문장 취소: 세션별 Interrupt(취소 플래그, 문장 deadline), 실행기·잠금 대기·CREATE INDEX·VACUUM의 검사 지점, statement_timeout, pg_sleep, CancelRequest(랜덤 키, 상수 시간 비교), pg_cancel_backend, 동기 복제 커밋 대기의 취소(WARNING), 실제 psql Ctrl+C 확인 | `924c282`..(이 커밋) |
+| 28 | 패키징: Makefile(musl 정적 바이너리, native, install/uninstall/dist/check), systemd 유닛 예시 | (이 커밋) |
+| 27 | 문장 취소: 세션별 Interrupt(취소 플래그, 문장 deadline), 실행기·잠금 대기·CREATE INDEX·VACUUM의 검사 지점, statement_timeout, pg_sleep, CancelRequest(랜덤 키, 상수 시간 비교), pg_cancel_backend, 동기 복제 커밋 대기의 취소(WARNING), 실제 psql Ctrl+C 확인 | `924c282`..`ec8d13c` |
 | 26 | 카탈로그 조회: tm_tables/tm_columns/tm_indexes/tm_constraints/tm_users 뷰, 시스템 뷰 이름 예약, SHOW TABLES, DESCRIBE, SHOW COLUMNS | `1b3c469`..(이 커밋) |
 | 25 | SCRAM-SHA-256 인증: auth 모듈(base64, PBKDF2, PG 형식 verifier, 서버 교환), sys_user와 부트스트랩 superuser, CREATE/ALTER/DROP ROLE·USER와 superuser 검사, access.conf(첫 일치, 자동 다시 읽기), mock 교환으로 사용자 이름 숨김, 실제 psql 확인 | `3d27943`..(이 커밋) |
 | 2-14 | WAL 아카이브 + 백업 + PITR: 세그먼트 전환(SWITCH, pg_switch_wal), 커밋 시각 기록, control v2(백업 끝, 복구 요청), 아카이브 디렉터리와 archiver 스레드(내용 비교로 충돌 검출, r17), 아카이브 복구(목표 LSN/xid/시각/끝, 일관 지점, 새 timeline 분기), 서버 쪽 베이스 백업(tidemark_base_backup), `tidemark restore`, 이름 변경(mydb → Tidemark, r18), 바이너리 PITR 통합 테스트 | `0fc3c57`..(이 커밋) |
