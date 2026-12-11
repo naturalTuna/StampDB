@@ -43,6 +43,7 @@ struct Inner {
     deadline: AtomicU64,
     sleep: Mutex<()>,
     cv: Condvar,
+    warnings: Mutex<Vec<String>>,
 }
 
 /// One session's interrupt flag and statement deadline. Clones share it.
@@ -84,6 +85,11 @@ impl Interrupt {
         self.0.deadline.store(0, Ordering::SeqCst);
     }
 
+    /// Whether a span is open.
+    pub fn is_active(&self) -> bool {
+        self.0.state.load(Ordering::SeqCst) & ACTIVE != 0
+    }
+
     /// Closes the span: later cancels are ignored until the next one.
     pub fn end(&self) {
         self.0
@@ -122,6 +128,20 @@ impl Interrupt {
         drop(self.0.sleep.lock());
         self.0.cv.notify_all();
         true
+    }
+
+    /// Takes a cancel or timeout as handled without failing the statement
+    /// (a commit that stopped waiting for a standby): clears both and
+    /// leaves `warning` for the client.
+    pub fn consume(&self, warning: String) {
+        self.0.state.fetch_and(!CANCELED, Ordering::SeqCst);
+        self.0.deadline.store(0, Ordering::SeqCst);
+        self.0.warnings.lock().push(warning);
+    }
+
+    /// Warnings left by [`Interrupt::consume`] since the last call.
+    pub fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.warnings.lock())
     }
 
     /// Fails if the span was canceled or the statement's deadline passed.

@@ -125,6 +125,18 @@ pub trait TransactionManager: Send + Sync + fmt::Debug {
     /// is in the commit record, so recovery deletes them too.
     fn commit_dropping(&self, xid: Xid, drop: &[RelFileId]) -> Result<()>;
 
+    /// As [`TransactionManager::commit_dropping`], but a wait for a
+    /// synchronous standby ends early if `interrupt` fires.
+    fn commit_interruptible(
+        &self,
+        xid: Xid,
+        drop: &[RelFileId],
+        interrupt: Option<&crate::interrupt::Interrupt>,
+    ) -> Result<()> {
+        let _ = interrupt;
+        self.commit_dropping(xid, drop)
+    }
+
     /// Aborts `xid`, then deletes the relation files it created.
     fn abort_dropping(&self, xid: Xid, drop: &[RelFileId]) -> Result<()>;
 }

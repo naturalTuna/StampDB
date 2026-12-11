@@ -78,7 +78,7 @@ impl Database {
                     continue;
                 }
             };
-            match self.vacuum_table(&info, true) {
+            match self.vacuum_table(&info, true, None) {
                 Ok(Some(_)) => round.vacuumed.push(oid),
                 Ok(None) => self.stats().remove(oid),
                 Err(e) if e.code == code::LOCK_NOT_AVAILABLE => round.skipped.push(oid),

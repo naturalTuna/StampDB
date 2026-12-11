@@ -15,6 +15,7 @@
 //! server shutdown releases them, with a warning, since the transaction
 //! is already committed locally.
 
+use crate::interrupt::{Interrupt, Interrupted};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -71,6 +72,9 @@ pub enum SyncWait {
     Degraded,
     /// The server is stopping: committed locally, maybe not replicated.
     Released,
+    /// The statement was canceled or timed out: committed locally, maybe
+    /// not replicated (a WARNING tells the client).
+    Canceled,
 }
 
 #[derive(Debug)]
@@ -251,6 +255,19 @@ impl SyncRep {
     /// Waits until a caught-up standby has flushed up to `lsn` (the end
     /// of a commit record that is flushed locally), as the mode asks.
     pub fn wait(&self, lsn: Lsn) -> SyncWait {
+        self.wait_interruptible(lsn, None)
+    }
+
+    /// Wakes waiting commits to look at their interrupts (after a cancel).
+    pub fn wake(&self) {
+        let _st = self.state.lock();
+        self.cv.notify_all();
+    }
+
+    /// As [`SyncRep::wait`], but a cancel or statement timeout of
+    /// `interrupt` stops waiting (PostgreSQL's SyncRepWaitForLSN on
+    /// QueryCancelPending). The commit stays: it is in the local WAL.
+    pub fn wait_interruptible(&self, lsn: Lsn, interrupt: Option<&Interrupt>) -> SyncWait {
         let mut st = self.state.lock();
         if st.mode == SyncMode::Async {
             return SyncWait::NotNeeded;
@@ -259,6 +276,20 @@ impl SyncRep {
         loop {
             if st.confirmed >= lsn {
                 return SyncWait::Confirmed;
+            }
+            if let Some(Err(why)) = interrupt.map(Interrupt::check) {
+                let what = match why {
+                    Interrupted::Cancel => "user request",
+                    Interrupted::Timeout => "statement timeout",
+                };
+                let msg = format!(
+                    "canceling wait for synchronous replication due to {what}; the transaction has already committed locally, but might not have been replicated to the standby"
+                );
+                log("WARNING", None, &format!("{msg} (commit at {lsn})"));
+                if let Some(i) = interrupt {
+                    i.consume(format!("WARNING: {msg}"));
+                }
+                return SyncWait::Canceled;
             }
             if st.released || st.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                 log(
@@ -337,6 +368,37 @@ mod tests {
     }
 
     const LONG: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn cancel_and_timeout_end_a_strict_wait() {
+        let r = rep(SyncMode::SyncStrict, LONG);
+        let i = Interrupt::new();
+        i.begin();
+        let w = {
+            let (r, i) = (r.clone(), i.clone());
+            std::thread::spawn(move || r.wait_interruptible(Lsn(100), Some(&i)))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!w.is_finished(), "sync_strict waits without a standby");
+        assert!(i.cancel());
+        r.wake();
+        assert_eq!(w.join().unwrap(), SyncWait::Canceled);
+        let warn = i.take_warnings();
+        assert_eq!(warn.len(), 1);
+        assert!(
+            warn[0].starts_with(
+                "WARNING: canceling wait for synchronous replication due to user request"
+            ),
+            "{warn:?}"
+        );
+        // Consumed: the statement goes on.
+        assert_eq!(i.check(), Ok(()));
+
+        i.arm(Some(Duration::from_millis(50)));
+        assert_eq!(r.wait_interruptible(Lsn(100), Some(&i)), SyncWait::Canceled);
+        assert!(i.take_warnings()[0].contains("due to statement timeout"));
+        assert_eq!(i.check(), Ok(()));
+    }
 
     #[test]
     fn async_and_degraded_sync_do_not_wait() {

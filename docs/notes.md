@@ -93,6 +93,20 @@ and "statement_timeout (0 only)").
   their own user (PG also allows pg_signal_backend members; no role
   membership here). True if the session exists, even idle (PG: the signal
   was sent); unknown pid gives false with PG's WARNING.
+- A commit waiting for a synchronous standby (sync / sync_strict) stops
+  waiting on cancel or statement timeout: the commit stays (it is in the
+  local WAL) and the client gets WARNING "canceling wait for synchronous
+  replication due to user request|statement timeout; the transaction has
+  already committed locally, but might not have been replicated to the
+  standby" (PG: same text, as WARNING + DETAIL, and "user request" for
+  both). The cancel is consumed, so later statements of the message run.
+  The group's implicit commit gets its own statement_timeout window and
+  is cancellable also at an extended-protocol Sync. This replaces DESIGN
+  r24's "no statement cancel: only a standby releases a sync_strict wait".
+- CREATE INDEX checks between heap pages of the build (a cancel rolls
+  back the index), VACUUM between pages of the prune pass and before the
+  index pass (not after: once index entries go, the pass finishes).
+  Autovacuum is not cancelled by conflicting lock requests (unchanged).
 - pg_sleep(seconds) as a top-level `SELECT pg_sleep(n)` with a numeric
   literal (returns void shown as ''); used by tests and for comparison.
 - Oracle: ALTER SYSTEM CANCEL SQL 'sid,serial#' and Resource Manager

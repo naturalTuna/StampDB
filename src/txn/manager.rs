@@ -1,5 +1,6 @@
 //! Local transaction manager: running set + commit log + WAL.
 
+use crate::interrupt::Interrupt;
 use std::sync::Arc;
 
 use super::clog::Clog;
@@ -52,7 +53,13 @@ impl LocalTxnManager {
         }
     }
 
-    fn finish(&self, xid: Xid, committed: bool, drop: &[RelFileId]) -> Result<()> {
+    fn finish(
+        &self,
+        xid: Xid,
+        committed: bool,
+        drop: &[RelFileId],
+        interrupt: Option<&Interrupt>,
+    ) -> Result<()> {
         if !self.procs.is_running(xid) {
             return Err(TxnError::NotRunning(xid));
         }
@@ -68,7 +75,7 @@ impl LocalTxnManager {
                 // Still running for everyone else until a standby has
                 // the record too, as the replication mode asks (DESIGN
                 // r24; PostgreSQL's SyncRepWaitForLSN).
-                wal.sync_rep().wait(end);
+                wal.sync_rep().wait_interruptible(end, interrupt);
             }
         }
         self.procs.remove(xid);
@@ -133,11 +140,20 @@ impl TransactionManager for LocalTxnManager {
     }
 
     fn commit_dropping(&self, xid: Xid, drop: &[RelFileId]) -> Result<()> {
-        self.finish(xid, true, drop)
+        self.finish(xid, true, drop, None)
+    }
+
+    fn commit_interruptible(
+        &self,
+        xid: Xid,
+        drop: &[RelFileId],
+        interrupt: Option<&Interrupt>,
+    ) -> Result<()> {
+        self.finish(xid, true, drop, interrupt)
     }
 
     fn abort_dropping(&self, xid: Xid, drop: &[RelFileId]) -> Result<()> {
-        self.finish(xid, false, drop)
+        self.finish(xid, false, drop, None)
     }
 }
 

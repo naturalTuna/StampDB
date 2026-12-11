@@ -34,6 +34,9 @@ pub enum VacuumError {
 
     #[error(transparent)]
     Transaction(#[from] TransactionError),
+
+    #[error(transparent)]
+    Interrupted(#[from] crate::interrupt::Interrupted),
 }
 
 /// Result alias for this module.
@@ -78,6 +81,10 @@ pub fn vacuum(heap: &HeapFile, indexes: &[&BTree], txn: &mut Transaction) -> Res
 
     let mut dead: BTreeMap<BlockNumber, Vec<SlotId>> = BTreeMap::new();
     for blk in 0..stats.heap_pages {
+        // Stopping here or before the index pass leaves only pruned pages
+        // behind; the next vacuum picks up the dead line pointers. Once
+        // index entries go, the pass runs to the end.
+        txn.check_interrupt()?;
         let p = heap.prune_page(BlockNumber(blk), horizon, tm)?;
         stats.live_tuples += p.live;
         stats.recently_dead_tuples += p.recently_dead;
@@ -86,6 +93,7 @@ pub fn vacuum(heap: &HeapFile, indexes: &[&BTree], txn: &mut Transaction) -> Res
         }
     }
 
+    txn.check_interrupt()?;
     if !dead.is_empty() {
         let set: HashSet<Tid> = dead
             .iter()

@@ -221,7 +221,12 @@ impl Database {
     /// the statistics. Autovacuum (`auto`) does not wait for the table
     /// lock: it fails with 55P03 instead. A table dropped meanwhile is
     /// skipped (`None`).
-    pub fn vacuum_table(&self, table: &RelationInfo, auto: bool) -> Result<Option<VacuumStats>> {
+    pub fn vacuum_table(
+        &self,
+        table: &RelationInfo,
+        auto: bool,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Option<VacuumStats>> {
         let policy = if auto {
             WaitPolicy {
                 lock_timeout: Some(Duration::ZERO),
@@ -234,6 +239,9 @@ impl Database {
         let tm = self.catalog.txn_manager().clone();
         let mut t = Transaction::begin(tm, self.locks.clone(), Isolation::ReadCommitted, policy)
             .with_stats(self.stats.clone());
+        if let Some(i) = interrupt {
+            t.set_interrupt(i.clone());
+        }
         t.lock_relation(table.rel, LockMode::ShareUpdateExclusive)?;
         t.statement_snapshot();
         if self.catalog.lookup_oid(&mut t, table.oid)?.is_none() {
@@ -317,8 +325,11 @@ impl Database {
         if !i.cancel() {
             return false;
         }
-        // Lock waits do not poll: wake them to look at the flag.
+        // Lock and commit waits do not poll: wake them to look at it.
         self.locks.wake_all();
+        if let Ok(e) = self.engine() {
+            e.wal().sync_rep().wake();
+        }
         true
     }
 
@@ -528,7 +539,23 @@ impl Session {
     pub fn end_group(&mut self, ok: bool) -> Result<()> {
         self.group = None;
         match std::mem::replace(&mut self.state, State::Idle) {
-            State::Implicit(t) if ok => Ok(t.commit()?),
+            State::Implicit(t) if ok => {
+                // The commit may wait for a standby: let a cancel reach it
+                // also at an extended protocol Sync, outside any Execute,
+                // and time it like a statement (PostgreSQL's timeout also
+                // covers the implicit commit).
+                let opened = !self.interrupt.is_active();
+                if opened {
+                    self.interrupt.begin();
+                }
+                self.interrupt.arm(self.settings.statement_timeout);
+                let r = t.commit();
+                self.interrupt.disarm();
+                if opened {
+                    self.interrupt.end();
+                }
+                Ok(r?)
+            }
             State::Implicit(t) => Ok(t.abort()?),
             other => {
                 self.state = other;
@@ -752,8 +779,11 @@ impl Session {
         let r: Result<Vec<QueryResult>> = stmts.iter().map(|s| self.run(s)).collect();
         let ended = self.end_group(r.is_ok());
         self.end_statement();
-        let r = r?;
+        let mut r = r?;
         ended?;
+        if let Some(last) = r.last_mut() {
+            last.notices.extend(self.take_warnings());
+        }
         Ok(r)
     }
 
@@ -877,9 +907,18 @@ impl Session {
         // statement_timeout runs per statement, also within a message
         // of several (PostgreSQL 13+).
         self.interrupt.arm(self.settings.statement_timeout);
-        let r = self.run_statement(stmt);
+        let mut r = self.run_statement(stmt);
         self.interrupt.disarm();
+        if let Ok(q) = &mut r {
+            q.notices.extend(self.interrupt.take_warnings());
+        }
         r
+    }
+
+    /// Warnings left after the last statement's result: a group's
+    /// implicit commit that stopped waiting for a standby.
+    pub fn take_warnings(&self) -> Vec<String> {
+        self.interrupt.take_warnings()
     }
 
     fn run_statement(&mut self, stmt: &ast::Statement) -> Result<QueryResult> {
@@ -1191,7 +1230,7 @@ impl Session {
         };
         t.abort()?;
         for info in targets? {
-            self.db.vacuum_table(&info, false)?;
+            self.db.vacuum_table(&info, false, Some(&self.interrupt))?;
         }
         Ok(r)
     }

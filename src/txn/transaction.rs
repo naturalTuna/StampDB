@@ -263,7 +263,10 @@ impl Transaction {
         }
         self.finished = true;
         let res = match self.xid {
-            Some(x) if commit => self.tm.commit_dropping(x, &self.drop_on_commit),
+            Some(x) if commit => {
+                self.tm
+                    .commit_interruptible(x, &self.drop_on_commit, self.interrupt.as_ref())
+            }
             Some(x) => self.tm.abort_dropping(x, &self.drop_on_abort),
             None => Ok(()),
         };

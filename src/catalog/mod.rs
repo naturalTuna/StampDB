@@ -51,6 +51,9 @@ pub enum CatalogError {
     #[error(transparent)]
     Vacuum(#[from] crate::vacuum::VacuumError),
 
+    #[error(transparent)]
+    Interrupted(#[from] crate::interrupt::Interrupted),
+
     #[error("relation \"{0}\" already exists")]
     DuplicateRelation(String),
 
@@ -1138,6 +1141,9 @@ impl Catalog {
         let horizon = txn.tm().oldest_xmin();
         let desc = t.desc();
         for blk in 0..heap.nblocks()? {
+            // Between pages: a cancel aborts the transaction, which
+            // deletes the new index file.
+            txn.check_interrupt()?;
             for (tid, tuple) in heap.page_tuples(crate::storage::page::BlockNumber(blk))? {
                 let h =
                     crate::access::tuple::TupleHeader::decode(&tuple).map_err(HeapError::from)?;

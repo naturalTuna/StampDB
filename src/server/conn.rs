@@ -578,6 +578,9 @@ impl Conn {
                     if let Err(e) = session.end_group(!skipping) {
                         self.error(&e)?;
                     }
+                    for n in session.take_warnings() {
+                        self.notice(&n)?;
+                    }
                     // pg_stat_activity: no longer in the implicit
                     // transaction.
                     session.end_statement();
@@ -632,6 +635,9 @@ impl Conn {
                 }
                 if let Err(e) = session.end_group(ok) {
                     self.error(&e)?;
+                }
+                for n in session.take_warnings() {
+                    self.notice(&n)?;
                 }
             }
         }

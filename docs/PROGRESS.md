@@ -37,9 +37,10 @@
 
 - server: CancelRequest 처리(세션별 /dev/urandom 키, 상수 시간 비교, 틀린 키·pid는 로그만, access.conf 대상 아님, pgwire가 키를 바이트로 디코드하므로 4바이트 big-endian으로 읽음), `SELECT pg_cancel_backend(pid)`(정수 리터럴; superuser는 모두, 그 밖은 같은 사용자 세션만, 42501; 없는 pid는 false + WARNING). 테스트: sql `pg_cancel_backend_function`, 서버 `cancel_request`(유휴 취소 무시, 틀린 키·pid 무시, 실행 중 취소, statement_timeout), 실제 psql에서 SIGINT(Ctrl-C) 취소 확인(통과).
 
+- wal/sql: 동기 복제 커밋 대기(sync/sync_strict)의 취소·statement_timeout — 커밋은 로컬에 남고 클라이언트에 WARNING(PG 문구), 취소는 소비되어 메시지의 뒤 문장은 계속, 묵시적 커밋은 자기 timeout 구간을 받고 extended Sync에서도 취소 가능(`SyncRep::wait_interruptible`, `TransactionManager::commit_interruptible`, `Interrupt::consume`). CREATE INDEX 색인 생성은 heap 페이지마다, VACUUM은 prune 페이지마다와 인덱스 단계 전에 검사(SQL VACUUM의 트랜잭션에도 세션 interrupt 연결). 테스트: syncrep `cancel_and_timeout_end_a_strict_wait`, sql `cancel_and_timeout_end_a_commit_waiting_for_a_standby`, `create_index_and_vacuum_can_be_canceled`.
+
 남은 단위:
-1. 동기 복제 커밋 대기의 취소(WARNING, 로컬에는 커밋됨; DESIGN r24의 "문장 취소가 없으므로" 해소), CREATE INDEX 기존 행 색인과 VACUUM의 검사.
-2. 문서(SETUP, PROGRESS 완료 처리).
+1. 문서(SETUP, PROGRESS 완료 처리).
 
 ## 완료: 26번 (카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE)
 

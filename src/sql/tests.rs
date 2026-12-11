@@ -1750,6 +1750,90 @@ fn cancel_backend_stops_the_running_statement() {
 }
 
 #[test]
+fn cancel_and_timeout_end_a_commit_waiting_for_a_standby() {
+    let db = db();
+    let mut a = db.session();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (a int)");
+    // sync_strict without a standby: every commit waits.
+    let rep = db.engine().unwrap().wal().sync_rep();
+    rep.configure(crate::wal::SyncMode::SyncStrict, Duration::from_secs(60));
+
+    // An implicit commit, canceled: committed locally, with a WARNING.
+    let pid = s.pid();
+    let t = std::thread::spawn(move || {
+        let r = s.execute("INSERT INTO t VALUES (1)").unwrap();
+        (s, r)
+    });
+    let start = std::time::Instant::now();
+    while !t.is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        db.cancel_backend(pid);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (mut s, r) = t.join().unwrap();
+    assert_eq!(r[0].tag, "INSERT 0 1");
+    assert!(
+        r[0].notices[0].starts_with(
+            "WARNING: canceling wait for synchronous replication due to user request; the transaction has already committed locally"
+        ),
+        "{:?}",
+        r[0].notices
+    );
+
+    // statement_timeout: COMMIT of a block, and an implicit commit.
+    ok(&mut s, "SET statement_timeout = '100ms'");
+    ok(&mut s, "BEGIN");
+    ok(&mut s, "INSERT INTO t VALUES (2)");
+    let r = s.execute("COMMIT").unwrap();
+    assert_eq!(r[0].tag, "COMMIT");
+    assert!(
+        r[0].notices[0].contains("due to statement timeout"),
+        "{r:?}"
+    );
+    let r = s.execute("INSERT INTO t VALUES (3)").unwrap();
+    assert!(
+        r[0].notices[0].contains("due to statement timeout"),
+        "{r:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(20));
+
+    rep.configure(crate::wal::SyncMode::Async, Duration::from_secs(60));
+    assert_eq!(
+        q(&mut a, "SELECT a FROM t ORDER BY a"),
+        rows(&[&["1"], &["2"], &["3"]])
+    );
+}
+
+#[test]
+fn create_index_and_vacuum_can_be_canceled() {
+    let db = db();
+    let mut a = db.session();
+    let mut s = db.session();
+    ok(&mut s, "CREATE TABLE t (a int)");
+    ok(&mut s, "INSERT INTO t VALUES (1), (2), (3)");
+    // Canceling itself: the flag hits the next statement of the message
+    // at the index build's first page.
+    let sql = format!(
+        "SELECT pg_cancel_backend({}); CREATE INDEX t_a ON t (a)",
+        s.pid()
+    );
+    assert_eq!(fails(&mut s, &sql).code, code::QUERY_CANCELED);
+    assert_eq!(
+        fails(&mut s, "DROP INDEX t_a").code,
+        code::UNDEFINED_OBJECT,
+        "the index was rolled back"
+    );
+    // VACUUM's own transaction waits for a lock under statement_timeout.
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "CREATE INDEX t_a ON t (a)");
+    ok(&mut s, "SET statement_timeout = 100");
+    assert_eq!(fails(&mut s, "VACUUM t").code, code::QUERY_CANCELED);
+    ok(&mut a, "COMMIT");
+    ok(&mut s, "VACUUM t");
+}
+
+#[test]
 fn pg_cancel_backend_function() {
     let db = db();
     let mut admin = db.session();

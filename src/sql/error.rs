@@ -237,6 +237,7 @@ impl From<VacuumError> for SqlError {
             VacuumError::Heap(h) => h.into(),
             VacuumError::BTree(b) => b.into(),
             VacuumError::Transaction(t) => t.into(),
+            VacuumError::Interrupted(i) => i.into(),
         }
     }
 }
@@ -251,6 +252,7 @@ impl From<CatalogError> for SqlError {
             CatalogError::Key(k) => k.into(),
             CatalogError::Transaction(t) => t.into(),
             CatalogError::Vacuum(v) => v.into(),
+            CatalogError::Interrupted(i) => i.into(),
             CatalogError::DuplicateRelation(_) => Self::new(code::DUPLICATE_TABLE, msg),
             CatalogError::UndefinedRelation(_) => Self::new(code::UNDEFINED_TABLE, msg),
             CatalogError::UniqueViolation(_) => Self::new(code::UNIQUE_VIOLATION, msg),
