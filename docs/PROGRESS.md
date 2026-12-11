@@ -17,16 +17,22 @@
 
 ## 다음에 이어서 할 일 (재개 지점)
 
-작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
+작업 트리는 깨끗하고 모든 작업이 커밋되어 origin/main에 올라가 있다(2026-12-11, 28번까지; VM을 내리기 전 정리). 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`의 "새 VM 준비": git, gcc, rustup stable, rustfmt·clippy, `rustup target add x86_64-unknown-linux-musl`, sqllogictest와 psql 테스트용 PG 18은 `~/pg18`).
+
+**새 VM에서 재개 순서**
+1. SETUP.md "새 VM 준비"대로 환경을 만들고 `git clone` 후 `make check`(네 가지 완료 조건)가 통과하는지 본다.
+2. 실제 psql 테스트: PG 18을 SETUP.md대로 `~/pg18`에 빌드한 뒤 `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
+3. 다음 작업은 **29번 비교 벤치마크**(아래 0). 시작할 때 측정 설계(부하 종류, 도구, PG 18 설정 맞추기, 처리량·복구 시간·전환 RTO의 측정 방법)를 먼저 제시한다. 빌드는 `make native`(glibc; musl 정적 빌드는 malloc이 느릴 수 있음)로 하고, 같은 VM에서 musl 정적 빌드와의 차이도 한 번 잰다.
+4. DESIGN 반영 대기(사용자 지시가 있으면 r34로): docs/notes.md의 26번(카탈로그 뷰), 27번(문장 취소; r15의 CancelRequest·statement_timeout 문구와 r24의 "문장 취소가 없으므로" 문구 수정 포함), 28번(패키징).
 
 0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → 27 문장 취소 + statement_timeout(완료) → 28 패키징(완료) → **29 비교 벤치마크(다음)**. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
-2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 22번까지 끝났다).
+2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 로드맵 22번과 로드맵 이후 28번까지 끝났다).
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
 4. (해소) 20번 전에 결정할 것이던 "모든 victim의 flush가 보류될 때"는 20번 설계에서 정했다 (기다린 뒤 제외).
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
-6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
+6. 원격 저장: origin은 GitHub(SSH). 커밋과 push는 사용자가 요청할 때 세션에서 하거나, 사용자가 `git push origin main`으로 올린다. `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
 
 ## 완료: 28번 (패키징)
 
