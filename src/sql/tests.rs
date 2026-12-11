@@ -1631,6 +1631,125 @@ fn lock_timeout_setting_applies_to_lock_waits() {
 }
 
 #[test]
+fn statement_timeout_and_pg_sleep() {
+    let db = db();
+    let mut s = db.session();
+    assert_eq!(q(&mut s, "SELECT pg_sleep(0.01)"), rows(&[&[""]]));
+    assert_eq!(q(&mut s, "SELECT pg_sleep(-1) AS z"), rows(&[&[""]]));
+    assert_eq!(q(&mut s, "SHOW statement_timeout"), rows(&[&["0"]]));
+    ok(&mut s, "SET statement_timeout = '100ms'");
+    assert_eq!(q(&mut s, "SHOW statement_timeout"), rows(&[&["100ms"]]));
+    let start = std::time::Instant::now();
+    let e = fails(&mut s, "SELECT pg_sleep(30)");
+    assert_eq!(e.code, code::QUERY_CANCELED);
+    assert_eq!(e.message, "canceling statement due to statement timeout");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    // Per statement: two statements of one message each get 100ms.
+    ok(&mut s, "SELECT pg_sleep(0.06); SELECT pg_sleep(0.06)");
+
+    // A long scan stops between rows.
+    ok(&mut s, "CREATE TABLE t (a int)");
+    let values: Vec<String> = (0..300).map(|i| format!("({i})")).collect();
+    ok(
+        &mut s,
+        &format!("INSERT INTO t VALUES {}", values.join(",")),
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(
+        fails(
+            &mut s,
+            "SELECT count(*) FROM t x, t y, t z WHERE x.a + y.a = z.a - 1000"
+        )
+        .code,
+        code::QUERY_CANCELED
+    );
+    assert!(start.elapsed() < Duration::from_secs(10));
+
+    // In a block the timeout fails the block like any error.
+    ok(&mut s, "BEGIN");
+    assert_eq!(
+        fails(&mut s, "SELECT pg_sleep(1)").code,
+        code::QUERY_CANCELED
+    );
+    assert_eq!(
+        fails(&mut s, "SELECT 1").code,
+        code::IN_FAILED_SQL_TRANSACTION
+    );
+    ok(&mut s, "ROLLBACK");
+    ok(&mut s, "RESET statement_timeout");
+    assert_eq!(q(&mut s, "SHOW statement_timeout"), rows(&[&["0"]]));
+}
+
+#[test]
+fn statement_timeout_ends_lock_waits() {
+    let db = db();
+    let mut a = db.session();
+    let mut b = db.session();
+    ok(&mut a, "CREATE TABLE t (id int PRIMARY KEY, v int)");
+    ok(&mut a, "CREATE TABLE u (id int)");
+    ok(&mut a, "INSERT INTO t VALUES (1, 0)");
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE t SET v = 1 WHERE id = 1");
+    // lock_timeout is 10s; the statement's 100ms ends the row wait first.
+    ok(&mut b, "SET statement_timeout = 100");
+    let start = std::time::Instant::now();
+    assert_eq!(
+        fails(&mut b, "UPDATE t SET v = 2 WHERE id = 1").code,
+        code::QUERY_CANCELED
+    );
+    // And a table lock wait.
+    ok(&mut a, "DROP TABLE u");
+    assert_eq!(fails(&mut b, "SELECT * FROM u").code, code::QUERY_CANCELED);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    ok(&mut a, "COMMIT");
+    assert_eq!(q(&mut b, "SELECT v FROM t"), rows(&[&["1"]]));
+}
+
+#[test]
+fn cancel_backend_stops_the_running_statement() {
+    let db = db();
+    let mut a = db.session();
+    let mut b = db.session();
+    let pid = b.pid();
+    // Idle: nothing to cancel, and the next statement is unaffected.
+    assert!(!db.cancel_backend(pid));
+    assert!(!db.cancel_backend(9999));
+    assert_eq!(q(&mut b, "SELECT 1"), rows(&[&["1"]]));
+
+    let cancel_soon = |db: Arc<Database>| {
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !db.cancel_backend(pid) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+
+    let t = cancel_soon(db.clone());
+    let e = fails(&mut b, "SELECT pg_sleep(30)");
+    assert_eq!(e.code, code::QUERY_CANCELED);
+    assert_eq!(e.message, "canceling statement due to user request");
+    t.join().unwrap();
+
+    // A row lock wait.
+    ok(&mut a, "CREATE TABLE t (id int PRIMARY KEY, v int)");
+    ok(&mut a, "INSERT INTO t VALUES (1, 0)");
+    ok(&mut a, "BEGIN");
+    ok(&mut a, "UPDATE t SET v = 1 WHERE id = 1");
+    let t = cancel_soon(db.clone());
+    assert_eq!(
+        fails(&mut b, "UPDATE t SET v = 2 WHERE id = 1").code,
+        code::QUERY_CANCELED
+    );
+    t.join().unwrap();
+    ok(&mut a, "COMMIT");
+    // The canceled update left nothing behind.
+    assert_eq!(q(&mut b, "SELECT v FROM t"), rows(&[&["1"]]));
+    ok(&mut b, "UPDATE t SET v = 3 WHERE id = 1");
+}
+
+#[test]
 fn session_functions() {
     let db = db();
     let mut s = db.session();
@@ -1914,6 +2033,7 @@ fn writer_and_reader() -> (Arc<Database>, Arc<crate::reader::Reader>, Arc<Databa
         r.clone(),
         DbOptions {
             policy,
+            statement_timeout: None,
             max_connections: 100,
             max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
             backup_directory: None,

@@ -25,6 +25,8 @@ pub struct Settings {
     /// `None`: wait forever.
     pub lock_timeout: Option<Duration>,
     pub deadlock_timeout: Duration,
+    /// `None`: no timeout.
+    pub statement_timeout: Option<Duration>,
     pub default_isolation: Isolation,
     pub extra_float_digits: i32,
     pub search_path: String,
@@ -38,6 +40,7 @@ impl Settings {
             application_name: String::new(),
             lock_timeout,
             deadlock_timeout,
+            statement_timeout: None,
             default_isolation: Isolation::ReadCommitted,
             extra_float_digits: 1,
             search_path: "\"$user\", public".to_owned(),
@@ -177,7 +180,8 @@ impl Settings {
                 "extra_float_digits" => self.extra_float_digits = defaults.extra_float_digits,
                 "search_path" => self.search_path = defaults.search_path.clone(),
                 "DateStyle" => self.date_order = defaults.date_order.clone(),
-                "client_encoding" | "TimeZone" | "statement_timeout" | "IntervalStyle" => {}
+                "statement_timeout" => self.statement_timeout = defaults.statement_timeout,
+                "client_encoding" | "TimeZone" | "IntervalStyle" => {}
                 _ => return Err(cannot_change(name)),
             }
             return Ok(name);
@@ -189,9 +193,8 @@ impl Settings {
                 self.lock_timeout = (!d.is_zero()).then_some(d);
             }
             "statement_timeout" => {
-                if !parse_ms(name, v)?.is_zero() {
-                    return Err(SqlError::unsupported("statement_timeout other than 0"));
-                }
+                let d = parse_ms(name, v)?;
+                self.statement_timeout = (!d.is_zero()).then_some(d);
             }
             "default_transaction_isolation" => {
                 self.default_isolation = parse_isolation(v).ok_or_else(|| invalid(name, v))?;
@@ -267,7 +270,7 @@ impl Settings {
             "max_connections" => max_connections.to_string(),
             "search_path" => self.search_path.clone(),
             "server_version" => SERVER_VERSION.to_owned(),
-            "statement_timeout" => "0".to_owned(),
+            "statement_timeout" => format_ms(self.statement_timeout),
             "TimeZone" => "UTC".to_owned(),
             "transaction_isolation" => {
                 isolation_name(current_isolation.unwrap_or(self.default_isolation)).to_owned()
@@ -314,6 +317,11 @@ mod tests {
                 .1,
             "read committed"
         );
+        s.set("statement_timeout", Some("30s"), &d).unwrap();
+        assert_eq!(s.statement_timeout, Some(Duration::from_secs(30)));
+        assert_eq!(s.show("statement_timeout", None, 100).unwrap().1, "30s");
+        s.set("statement_timeout", Some("0"), &d).unwrap();
+        assert_eq!(s.statement_timeout, None);
         assert_eq!(format_ms(Some(Duration::from_secs(1))), "1s");
     }
 
@@ -344,8 +352,8 @@ mod tests {
             code::CANT_CHANGE_RUNTIME_PARAM
         );
         assert_eq!(
-            c(s.set("statement_timeout", Some("5s"), &d)),
-            code::FEATURE_NOT_SUPPORTED
+            c(s.set("statement_timeout", Some("5x"), &d)),
+            code::INVALID_PARAMETER_VALUE
         );
         assert_eq!(
             c(s.set("extra_float_digits", Some("4"), &d)),

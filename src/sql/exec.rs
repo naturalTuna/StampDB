@@ -14,6 +14,7 @@ use crate::access::heap::HeapFile;
 use crate::access::tuple::{Tid, TupleDesc, deform_tuple};
 use crate::access::visibility::Me;
 use crate::buffer::BufferPool;
+use crate::interrupt::Interrupt;
 use crate::storage::page::BlockNumber;
 use crate::txn::{Snapshot, TransactionManager};
 use crate::types::{DataType, Numeric, Value};
@@ -32,7 +33,25 @@ pub struct ExecEnv {
     pub tm: Arc<dyn TransactionManager>,
     pub snap: Snapshot,
     pub me: Me,
+    /// The session's statement interrupt (`None`: cannot be interrupted).
+    pub interrupt: Option<Interrupt>,
 }
+
+impl ExecEnv {
+    /// Fails if the statement was canceled or timed out. Called between
+    /// rows, where stopping leaves nothing half done.
+    pub fn check(&self) -> Result<()> {
+        if let Some(i) = &self.interrupt {
+            i.check()?;
+        }
+        Ok(())
+    }
+}
+
+/// How many inner iterations an operator runs between interrupt checks
+/// when it produces no row (a nested loop whose join condition rarely
+/// matches, an index range being collected).
+const CHECK_EVERY: usize = 1024;
 
 /// Appends a hashable encoding of `vals` in which equal values (by SQL
 /// equality, with NULLs equal to each other as in GROUP BY and DISTINCT)
@@ -132,6 +151,7 @@ impl SeqScan {
             if self.next_blk >= self.nblocks {
                 return Ok(None);
             }
+            self.env.check()?;
             let blk = BlockNumber(self.next_blk);
             self.next_blk += 1;
             let env = &self.env;
@@ -170,10 +190,13 @@ impl IndexScan {
         filter: Option<Expr>,
         env: Arc<ExecEnv>,
     ) -> Result<Self> {
-        let tids = tree
-            .scan(lower, upper)?
-            .map(|e| e.map(|(_, tid)| tid))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut tids = Vec::new();
+        for e in tree.scan(lower, upper)? {
+            if tids.len().is_multiple_of(CHECK_EVERY) {
+                env.check()?;
+            }
+            tids.push(e?.1);
+        }
         Ok(Self {
             heap,
             desc,
@@ -186,6 +209,7 @@ impl IndexScan {
     pub fn next_with_tid(&mut self) -> Result<Option<(Tid, Row)>> {
         for tid in self.tids.by_ref() {
             let env = &self.env;
+            env.check()?;
             let Some(t) = self
                 .heap
                 .fetch_visible(tid, &env.snap, &env.me, env.tm.as_ref())?
@@ -325,6 +349,7 @@ struct NestedLoop {
     current: Option<Row>,
     pos: usize,
     matched: bool,
+    env: Arc<ExecEnv>,
 }
 
 impl Operator for NestedLoop {
@@ -342,6 +367,9 @@ impl Operator for NestedLoop {
                 }
             };
             while self.pos < self.right.len() {
+                if self.pos.is_multiple_of(CHECK_EVERY) {
+                    self.env.check()?;
+                }
                 let row = joined(l, &self.right[self.pos]);
                 self.pos += 1;
                 if passes(&self.on, &row)? {
@@ -790,6 +818,7 @@ pub fn build(plan: &Plan, env: &Arc<ExecEnv>) -> Result<Box<dyn Operator>> {
                 current: None,
                 pos: 0,
                 matched: false,
+                env: env.clone(),
             })
         }
         Plan::HashJoin {

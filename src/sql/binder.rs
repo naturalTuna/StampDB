@@ -100,6 +100,12 @@ pub enum Utility {
     SwitchWal {
         columns: Vec<String>,
     },
+    /// `SELECT pg_sleep(seconds)`: waits unless the statement is
+    /// canceled or times out first. `column` names the result column.
+    Sleep {
+        seconds: f64,
+        column: String,
+    },
     /// `SELECT tidemark_base_backup('label')` or `SELECT ... FROM
     /// tidemark_base_backup('label')` (DESIGN r16). `columns`: (index in
     /// [`BACKUP_COLUMNS`], output name).
@@ -910,6 +916,19 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
             }
             _ => Err(no_func("pg_switch_wal")),
         },
+        "pg_sleep" => match args {
+            Some([arg]) if !in_from => match number_arg(arg) {
+                Some(seconds) => Ok(Some(Utility::Sleep {
+                    seconds,
+                    column: select.unwrap_or(name),
+                })),
+                None => Err(SqlError::unsupported(
+                    "pg_sleep() with an argument other than a numeric literal",
+                )),
+            },
+            Some([_]) => Err(SqlError::unsupported("pg_sleep() in FROM")),
+            _ => Err(no_func("pg_sleep")),
+        },
         "tidemark_base_backup" => match args {
             Some([arg]) => match string_arg(arg) {
                 Some(label) => {
@@ -989,6 +1008,27 @@ fn function_args(a: &ast::FunctionArguments) -> Option<&[ast::FunctionArg]> {
 
 /// A string literal argument (possibly cast to text, as bound parameters
 /// with a declared type are).
+/// A numeric literal argument, possibly negated.
+fn number_arg(a: &ast::FunctionArg) -> Option<f64> {
+    let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) = a else {
+        return None;
+    };
+    let (e, sign) = match e {
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => (expr.as_ref(), -1.0),
+        e => (e, 1.0),
+    };
+    match e {
+        ast::Expr::Value(v) => match &v.value {
+            ast::Value::Number(n, _) => n.parse::<f64>().ok().map(|x| sign * x),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn string_arg(a: &ast::FunctionArg) -> Option<String> {
     let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) = a else {
         return None;

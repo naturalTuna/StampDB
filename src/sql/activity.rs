@@ -1,11 +1,12 @@
 //! What each session is doing (pg_stat_activity), and which transaction
 //! it runs (to attribute locks to sessions in pg_locks).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use parking_lot::Mutex;
 
+use crate::interrupt::Interrupt;
 use crate::stats::now_micros;
 use crate::txn::TxnId;
 use crate::types::TimestampMicros;
@@ -62,6 +63,8 @@ pub struct BackendInfo {
 pub struct Activity {
     next_pid: AtomicU32,
     backends: Mutex<BTreeMap<u32, BackendInfo>>,
+    /// Each session's interrupt, for cancel requests.
+    interrupts: Mutex<HashMap<u32, Interrupt>>,
 }
 
 impl Default for Activity {
@@ -69,6 +72,7 @@ impl Default for Activity {
         Self {
             next_pid: AtomicU32::new(1),
             backends: Mutex::new(BTreeMap::new()),
+            interrupts: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -103,6 +107,17 @@ impl Activity {
 
     pub fn remove(&self, pid: u32) {
         self.backends.lock().remove(&pid);
+        self.interrupts.lock().remove(&pid);
+    }
+
+    /// Lets session `pid` be canceled through `interrupt`.
+    pub fn set_interrupt(&self, pid: u32, interrupt: Interrupt) {
+        self.interrupts.lock().insert(pid, interrupt);
+    }
+
+    /// Session `pid`'s interrupt.
+    pub fn interrupt(&self, pid: u32) -> Option<Interrupt> {
+        self.interrupts.lock().get(&pid).cloned()
     }
 
     /// All sessions, by pid.

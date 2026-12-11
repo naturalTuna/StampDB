@@ -126,11 +126,14 @@ fn wait_for_transaction_end() {
     let x = Xid(42);
     lm.acquire(T1, LockTag::Transaction(x), LockMode::Exclusive, no_wait())
         .unwrap();
-    assert_eq!(lm.wait_for_xid(T2, x, no_wait()), Err(LockError::Timeout));
+    assert_eq!(
+        lm.wait_for_xid(T2, x, no_wait(), None),
+        Err(LockError::Timeout)
+    );
     let done = AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(|| {
-            lm.wait_for_xid(T2, x, WaitPolicy::default()).unwrap();
+            lm.wait_for_xid(T2, x, WaitPolicy::default(), None).unwrap();
             done.store(true, Ordering::SeqCst);
         });
         std::thread::sleep(Duration::from_millis(30));
@@ -140,7 +143,7 @@ fn wait_for_transaction_end() {
     assert!(done.load(Ordering::SeqCst));
     assert!(lm.held(T2, LockTag::Transaction(x)).is_empty());
     // A finished transaction is waited for without blocking.
-    lm.wait_for_xid(T3, Xid(7), no_wait()).unwrap();
+    lm.wait_for_xid(T3, Xid(7), no_wait(), None).unwrap();
 }
 
 #[test]
@@ -221,7 +224,7 @@ fn three_way_cycle_through_transaction_locks() {
                 let (lm, barrier) = (&lm, &barrier);
                 s.spawn(move || {
                     barrier.wait();
-                    let r = lm.wait_for_xid(owners[i], xs[(i + 1) % 3], fast_deadlock());
+                    let r = lm.wait_for_xid(owners[i], xs[(i + 1) % 3], fast_deadlock(), None);
                     lm.release_all(owners[i]);
                     r
                 })

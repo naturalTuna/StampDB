@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use super::{CommandId, Snapshot, TransactionManager, TxnError, TxnId, Xid};
+use crate::interrupt::{Interrupt, Interrupted};
 use crate::lock::{LockError, LockManager, LockMode, LockTag, WaitPolicy};
 use crate::stats::{StatsCollector, XactCounts};
 use crate::storage::backend::RelFileId;
@@ -50,6 +51,8 @@ pub struct Transaction {
     isolation: Isolation,
     snapshot: Option<Snapshot>,
     policy: WaitPolicy,
+    /// The session's statement interrupt: lock waits end when it fires.
+    interrupt: Option<Interrupt>,
     finished: bool,
     /// Relation files to delete if the transaction commits (DROP).
     drop_on_commit: Vec<RelFileId>,
@@ -77,6 +80,7 @@ impl Transaction {
             isolation,
             snapshot: None,
             policy,
+            interrupt: None,
             finished: false,
             drop_on_commit: Vec::new(),
             drop_on_abort: Vec::new(),
@@ -109,6 +113,21 @@ impl Transaction {
     /// Changes how later lock waits of this transaction behave.
     pub fn set_policy(&mut self, policy: WaitPolicy) {
         self.policy = policy;
+    }
+
+    /// Lets `interrupt` end this transaction's lock waits.
+    pub fn set_interrupt(&mut self, interrupt: Interrupt) {
+        self.interrupt = Some(interrupt);
+    }
+
+    /// The statement interrupt, if any.
+    pub fn interrupt(&self) -> Option<&Interrupt> {
+        self.interrupt.as_ref()
+    }
+
+    /// Fails if the running statement was canceled or timed out.
+    pub fn check_interrupt(&self) -> std::result::Result<(), Interrupted> {
+        self.interrupt.as_ref().map_or(Ok(()), Interrupt::check)
     }
 
     pub fn id(&self) -> TxnId {
@@ -191,23 +210,33 @@ impl Transaction {
 
     /// Waits until transaction `xid` ends (row update conflicts).
     pub fn wait_for(&self, xid: Xid) -> Result<()> {
-        Ok(self.locks.wait_for_xid(self.id, xid, self.policy)?)
+        Ok(self
+            .locks
+            .wait_for_xid(self.id, xid, self.policy, self.interrupt.as_ref())?)
     }
 
     /// Takes a table lock until the transaction ends.
     pub fn lock_relation(&self, rel: RelFileId, mode: LockMode) -> Result<()> {
-        Ok(self
-            .locks
-            .acquire(self.id, LockTag::Relation(rel), mode, self.policy)?)
+        Ok(self.locks.acquire_interruptible(
+            self.id,
+            LockTag::Relation(rel),
+            mode,
+            self.policy,
+            self.interrupt.as_ref(),
+        )?)
     }
 
     /// Locks a key value of unique index `index` until the transaction
     /// ends (foreign keys: Share on a referenced parent key, Exclusive to
     /// remove or change it).
     pub fn lock_key(&self, index: RelFileId, key: Vec<u8>, mode: LockMode) -> Result<()> {
-        Ok(self
-            .locks
-            .acquire(self.id, LockTag::Key { index, key }, mode, self.policy)?)
+        Ok(self.locks.acquire_interruptible(
+            self.id,
+            LockTag::Key { index, key },
+            mode,
+            self.policy,
+            self.interrupt.as_ref(),
+        )?)
     }
 
     /// Deletes `rel`'s file if this transaction aborts (it created it).

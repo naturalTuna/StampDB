@@ -52,6 +52,42 @@ Chosen by recommendation; to move into `DESIGN.md` once approved.
   psql's `\d` still does not work; revisit when GUI tool compatibility is
   needed (DESIGN r32).
 
+### Statement cancel and statement_timeout (step 27, proposed for DESIGN)
+
+Chosen by recommendation; to move into `DESIGN.md` once approved
+(replaces r15's "CancelRequest is accepted and the connection closed"
+and "statement_timeout (0 only)").
+
+- Each session owns an `Interrupt` (`src/interrupt.rs`): a cancel flag
+  and a statement deadline. Code that runs long polls it at safe points
+  and fails with 57014 "canceling statement due to user request" /
+  "... due to statement timeout"; the error then aborts the statement like
+  any other (a block fails, an implicit transaction rolls back). PG: the
+  same messages via SIGINT / SIGALRM and CHECK_FOR_INTERRUPTS. No signals
+  or timer thread here: another thread sets the flag, and the deadline is
+  compared with the clock when polled (one atomic load + `Instant::now`).
+- Safe points: each heap page of a sequential scan, each TID of an index
+  scan (and every 1024 entries while collecting the range), every 1024
+  inner rows of a nested loop, pg_sleep, and every lock wait (table, row
+  via xid, key). Lock waits wake on cancel through
+  `LockManager::wake_all` and bound their wait by the statement deadline.
+  Commit is never interrupted.
+- A cancel applies from the arrival of a query message to ReadyForQuery
+  (simple query: the message; extended: each Execute). A cancel while idle
+  is ignored, and a span counter makes a late cancel never hit the next
+  statement (PG has this race; it ignores cancels while reading a
+  command).
+- statement_timeout is per statement, also within a multi-statement
+  simple query (PG 13+). Extended protocol: per Execute (PG starts it at
+  the first Parse/Bind and stops at Execute completion or Sync; here
+  Parse/Bind/Describe are not timed). Settable by SET and in
+  `tidemark.conf` (`statement_timeout`, default 0).
+- pg_sleep(seconds) as a top-level `SELECT pg_sleep(n)` with a numeric
+  literal (returns void shown as ''); used by tests and for comparison.
+- Oracle: ALTER SYSTEM CANCEL SQL 'sid,serial#' and Resource Manager
+  limits (MAX_EST_EXEC_TIME, CANCEL_SQL); MySQL: KILL QUERY and
+  max_execution_time (SELECT only).
+
 ## Constraints to enforce later
 
 ### Buffer pool size vs. concurrent pins

@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-11 (26번 완료)
+마지막 갱신: 2026-12-11 (27번 진행 중)
 
 ## 진행률
 
@@ -19,7 +19,7 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → **27 문장 취소 + statement_timeout(다음)** → 28 패키징 → 29 비교 벤치마크. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
+0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → **27 문장 취소 + statement_timeout(진행 중)** → 28 패키징 → 29 비교 벤치마크. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 22번까지 끝났다).
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
@@ -27,6 +27,18 @@
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
+
+## 진행 중: 27번 (문장 취소 + statement_timeout)
+
+설계는 docs/notes.md "Statement cancel and statement_timeout" (DESIGN 반영 대기: 사용자 지시가 있으면 r34로 옮긴다).
+
+완료한 단위:
+- interrupt: 세션별 `Interrupt`(취소 플래그, 문장 deadline, span 카운터로 늦은 취소가 다음 문장에 닿지 않음), 안전 지점의 검사(seq scan 페이지마다, index scan TID마다·범위 수집 1024개마다, nested loop 안쪽 1024행마다, 모든 잠금 대기), `LockManager::wake_all`, 57014(user request / statement timeout), statement_timeout을 SET과 tidemark.conf로 설정(문장마다), `Database::cancel_backend(pid)`, `SELECT pg_sleep(n)`. 테스트: interrupt 단위 3개, sql `statement_timeout_and_pg_sleep`, `statement_timeout_ends_lock_waits`, `cancel_backend_stops_the_running_statement`.
+
+남은 단위:
+1. server: CancelRequest 처리(랜덤 비밀 키, 상수 시간 비교, 틀린 키는 로그만), `pg_cancel_backend(pid)`(superuser 또는 같은 사용자), 통합 테스트(자체 클라이언트, 실제 psql).
+2. 동기 복제 커밋 대기의 취소(WARNING, 로컬에는 커밋됨; DESIGN r24의 "문장 취소가 없으므로" 해소), CREATE INDEX 기존 행 색인과 VACUUM의 검사.
+3. 문서(SETUP, PROGRESS 완료 처리).
 
 ## 완료: 26번 (카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE)
 

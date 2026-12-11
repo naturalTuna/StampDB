@@ -92,6 +92,7 @@ fn start_with(tweak: impl FnOnce(&mut Config), rules: Option<&str>) -> TestServe
                 lock_timeout: Some(Duration::from_secs(10)),
                 deadlock_timeout: Duration::from_millis(100),
             },
+            statement_timeout: None,
             max_connections: cfg.max_connections,
             max_key_locks: 1000,
             backup_directory: None,

@@ -65,6 +65,7 @@ pub mod code {
     pub const INVALID_PASSWORD: &str = "28P01";
     pub const TOO_MANY_CONNECTIONS: &str = "53300";
     pub const ADMIN_SHUTDOWN: &str = "57P01";
+    pub const QUERY_CANCELED: &str = "57014";
     pub const INVALID_SQL_STATEMENT_NAME: &str = "26000";
     pub const INVALID_CURSOR_NAME: &str = "34000";
     pub const DUPLICATE_PREPARED_STATEMENT: &str = "42P05";
@@ -108,9 +109,16 @@ impl SqlError {
     }
 }
 
+impl From<crate::interrupt::Interrupted> for SqlError {
+    fn from(e: crate::interrupt::Interrupted) -> Self {
+        Self::new(code::QUERY_CANCELED, e.to_string())
+    }
+}
+
 impl From<LockError> for SqlError {
     fn from(e: LockError) -> Self {
         let c = match e {
+            LockError::Interrupted(i) => return i.into(),
             LockError::Timeout => code::LOCK_NOT_AVAILABLE,
             LockError::Deadlock => code::DEADLOCK_DETECTED,
             LockError::OutOfKeyLocks(_) => code::OUT_OF_MEMORY,

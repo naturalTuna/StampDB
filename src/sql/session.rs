@@ -40,6 +40,7 @@ use crate::catalog::{
     Catalog, CatalogError, Column, ConstraintKind, NewConstraint, RelKind, RelationInfo,
     UserChange, UserInfo,
 };
+use crate::interrupt::Interrupt;
 use crate::lock::LockMode;
 use crate::lock::{LockManager, WaitPolicy};
 use crate::reader::{NotServing, Reader};
@@ -58,6 +59,7 @@ pub struct Database {
     catalog: Catalog,
     locks: Arc<LockManager>,
     policy: WaitPolicy,
+    statement_timeout: Option<Duration>,
     stats: Arc<StatsCollector>,
     max_connections: usize,
     activity: Activity,
@@ -104,6 +106,7 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::DropIndex { .. } => "DROP INDEX",
             Utility::Vacuum { .. } => "VACUUM",
             Utility::SwitchWal { .. } => "pg_switch_wal()",
+            Utility::Sleep { .. } => return None,
             Utility::BaseBackup { .. } => "tidemark_base_backup()",
             Utility::CreateRole { .. } => "CREATE ROLE",
             Utility::AlterRole { .. } => "ALTER ROLE",
@@ -117,6 +120,8 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
 pub struct DbOptions {
     /// Default lock waiting policy of sessions.
     pub policy: WaitPolicy,
+    /// Default statement_timeout of sessions (`None`: no timeout).
+    pub statement_timeout: Option<Duration>,
     /// Shown by SHOW max_connections (the server enforces it).
     pub max_connections: usize,
     pub max_key_locks: usize,
@@ -132,6 +137,7 @@ impl Database {
             engine,
             DbOptions {
                 policy,
+                statement_timeout: None,
                 max_connections: 100,
                 max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
                 backup_directory: None,
@@ -162,6 +168,7 @@ impl Database {
             reader,
             locks: Arc::new(LockManager::with_key_limit(opts.max_key_locks)),
             policy: opts.policy,
+            statement_timeout: opts.statement_timeout,
             stats: Arc::new(StatsCollector::new()),
             max_connections: opts.max_connections,
             activity: Activity::default(),
@@ -271,20 +278,41 @@ impl Database {
     }
 
     pub fn session(self: &Arc<Self>) -> Session {
+        let pid = self.activity.register("tidemark", "tidemark");
+        let interrupt = Interrupt::new();
+        self.activity.set_interrupt(pid, interrupt.clone());
         Session {
             db: self.clone(),
             state: State::Idle,
             settings: self.default_settings(),
             user: "tidemark".to_owned(),
             database: "tidemark".to_owned(),
-            pid: self.activity.register("tidemark", "tidemark"),
+            pid,
             group: None,
+            interrupt,
         }
+    }
+
+    /// Cancels what session `pid` is running (a cancel request or
+    /// pg_cancel_backend); false if there is no such session or it is
+    /// idle.
+    pub fn cancel_backend(&self, pid: u32) -> bool {
+        let Some(i) = self.activity.interrupt(pid) else {
+            return false;
+        };
+        if !i.cancel() {
+            return false;
+        }
+        // Lock waits do not poll: wake them to look at the flag.
+        self.locks.wake_all();
+        true
     }
 
     /// Settings a new session starts with.
     pub fn default_settings(&self) -> Settings {
-        Settings::new(self.policy.lock_timeout, self.policy.deadlock_timeout)
+        let mut s = Settings::new(self.policy.lock_timeout, self.policy.deadlock_timeout);
+        s.statement_timeout = self.statement_timeout;
+        s
     }
 
     fn begin(&self, isolation: Isolation, policy: WaitPolicy) -> Transaction {
@@ -373,6 +401,8 @@ pub struct Session {
     pid: u32,
     /// The open message group, if any (see [`Session::begin_group`]).
     group: Option<Group>,
+    /// Cancel requests and statement_timeout.
+    interrupt: Interrupt,
 }
 
 /// A message group: statements outside a block share an implicit
@@ -495,6 +525,8 @@ impl Session {
 
     /// Marks the session active running `query` (pg_stat_activity).
     pub fn begin_statement(&self, query: &str) {
+        // From here to end_statement a cancel request applies.
+        self.interrupt.begin();
         let in_block = self.status() != 'I';
         self.db.activity.update(self.pid, |b| {
             b.state = BackendState::Active;
@@ -507,6 +539,7 @@ impl Session {
 
     /// Marks the session idle again after a statement.
     pub fn end_statement(&self) {
+        self.interrupt.end();
         let status = self.status();
         self.db.activity.update(self.pid, |b| {
             b.state = BackendState::from_status(status);
@@ -556,10 +589,11 @@ impl Session {
     }
 
     fn begin(&self, isolation: Option<Isolation>) -> Transaction {
-        let t = self.db.begin(
+        let mut t = self.db.begin(
             isolation.unwrap_or(self.settings.default_isolation),
             self.policy(),
         );
+        t.set_interrupt(self.interrupt.clone());
         let id = t.id();
         self.db.activity.update(self.pid, |b| b.txn = Some(id));
         t
@@ -706,6 +740,9 @@ impl Session {
             Kind::Utility(Utility::SwitchWal { columns }) => {
                 return Ok(Some(text_columns(columns)));
             }
+            Kind::Utility(Utility::Sleep { column, .. }) => {
+                return Ok(Some(text_columns([column])));
+            }
             Kind::Utility(Utility::BaseBackup { columns, .. }) => {
                 return Ok(Some(text_columns(columns.into_iter().map(|(_, n)| n))));
             }
@@ -785,6 +822,15 @@ impl Session {
     /// its pages (57P03 otherwise, also for a query during which that
     /// stopped being true); either failure fails an open block.
     pub fn run(&mut self, stmt: &ast::Statement) -> Result<QueryResult> {
+        // statement_timeout runs per statement, also within a message
+        // of several (PostgreSQL 13+).
+        self.interrupt.arm(self.settings.statement_timeout);
+        let r = self.run_statement(stmt);
+        self.interrupt.disarm();
+        r
+    }
+
+    fn run_statement(&mut self, stmt: &ast::Statement) -> Result<QueryResult> {
         let kind = match classify(stmt) {
             Ok(k) => k,
             Err(e) => {
@@ -992,6 +1038,16 @@ impl Session {
                 }
                 r
             }
+            (state, Kind::Utility(Utility::Sleep { seconds, column })) => {
+                // Holds no lock and changes nothing, but like any
+                // statement a failure (cancel, timeout) fails the block.
+                self.state = state;
+                let r = self.sleep(seconds, column);
+                if r.is_err() {
+                    self.fail()?;
+                }
+                r
+            }
             (State::Block(t), Kind::Utility(Utility::BaseBackup { .. })) => {
                 self.state = State::Block(t);
                 self.fail()?;
@@ -1094,6 +1150,20 @@ impl Session {
         Ok(QueryResult {
             columns: text_columns(columns),
             rows: vec![row],
+            ..QueryResult::tag("SELECT 1")
+        })
+    }
+
+    /// pg_sleep(seconds): void, shown as an empty string as PostgreSQL
+    /// does (negative or NaN seconds do not sleep).
+    fn sleep(&self, seconds: f64, column: String) -> Result<QueryResult> {
+        // Capped so that the deadline stays representable.
+        let max = Duration::from_secs(u64::from(u32::MAX));
+        let d = Duration::try_from_secs_f64(seconds.max(0.0)).map_or(max, |d| d.min(max));
+        self.interrupt.sleep(d)?;
+        Ok(QueryResult {
+            columns: text_columns([column]),
+            rows: vec![vec![Value::Text(String::new())]],
             ..QueryResult::tag("SELECT 1")
         })
     }
@@ -1416,6 +1486,7 @@ impl Session {
             | Utility::SetTransaction(_)
             | Utility::Vacuum { .. }
             | Utility::SwitchWal { .. }
+            | Utility::Sleep { .. }
             | Utility::BaseBackup { .. }
             | Utility::Set { .. }
             | Utility::Show(_)
@@ -1575,6 +1646,7 @@ impl Session {
                 xid: txn.xid(),
                 cid: txn.command_id(),
             },
+            interrupt: txn.interrupt().cloned(),
         })
     }
 

@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
+use crate::interrupt::{Interrupt, Interrupted};
 use crate::storage::backend::RelFileId;
 use crate::txn::{TxnId, Xid};
 
@@ -73,6 +74,10 @@ pub enum LockError {
 
     #[error("out of shared memory: the key lock table is full ({0} keys)")]
     OutOfKeyLocks(usize),
+
+    /// The waiting statement was canceled or timed out.
+    #[error(transparent)]
+    Interrupted(#[from] Interrupted),
 }
 
 /// Result alias for this module.
@@ -253,6 +258,19 @@ impl LockManager {
         mode: LockMode,
         policy: WaitPolicy,
     ) -> Result<()> {
+        self.acquire_interruptible(owner, tag, mode, policy, None)
+    }
+
+    /// As [`LockManager::acquire`], but a wait also ends when `interrupt`
+    /// fires (whoever cancels calls [`LockManager::wake_all`]).
+    pub fn acquire_interruptible(
+        &self,
+        owner: TxnId,
+        tag: LockTag,
+        mode: LockMode,
+        policy: WaitPolicy,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<()> {
         let mut table = self.table.lock();
         if tag.is_key() && !table.contains_key(&tag) {
             if self.keys.load(Ordering::SeqCst) >= self.max_keys {
@@ -282,7 +300,9 @@ impl LockManager {
                 return Ok(());
             }
             let now = Instant::now();
-            let failure = if deadline.is_some_and(|d| now >= d) {
+            let failure = if let Some(Err(i)) = interrupt.map(Interrupt::check) {
+                Some(LockError::Interrupted(i))
+            } else if deadline.is_some_and(|d| now >= d) {
                 Some(LockError::Timeout)
             } else if deadlock_check.is_some_and(|d| now >= d) {
                 // Checked once, like PostgreSQL: a cycle completed later is
@@ -305,7 +325,12 @@ impl LockManager {
                     Err(err)
                 };
             }
-            match [deadline, deadlock_check].into_iter().flatten().min() {
+            let statement_deadline = interrupt.and_then(Interrupt::deadline);
+            match [deadline, deadlock_check, statement_deadline]
+                .into_iter()
+                .flatten()
+                .min()
+            {
                 Some(d) => {
                     self.cv.wait_until(&mut table, d);
                 }
@@ -407,11 +432,25 @@ impl LockManager {
     }
 
     /// Waits until transaction `xid` has ended (its lock is free).
-    pub fn wait_for_xid(&self, owner: TxnId, xid: Xid, policy: WaitPolicy) -> Result<()> {
+    pub fn wait_for_xid(
+        &self,
+        owner: TxnId,
+        xid: Xid,
+        policy: WaitPolicy,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<()> {
         let tag = LockTag::Transaction(xid);
-        self.acquire(owner, tag.clone(), LockMode::Share, policy)?;
+        self.acquire_interruptible(owner, tag.clone(), LockMode::Share, policy, interrupt)?;
         self.release(owner, tag, LockMode::Share);
         Ok(())
+    }
+
+    /// Wakes every waiter to look at its interrupt again (after a cancel).
+    pub fn wake_all(&self) {
+        // Holding the table orders this after a waiter's check, so the
+        // notification cannot fall between its check and its wait.
+        let _t = self.table.lock();
+        self.cv.notify_all();
     }
 
     /// Modes `owner` holds on `tag` (diagnostics and tests).

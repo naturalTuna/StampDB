@@ -133,6 +133,8 @@ pub struct Config {
     /// Default lock_timeout of sessions (`None`: wait forever).
     pub lock_timeout: Option<Duration>,
     pub deadlock_timeout: Duration,
+    /// Default statement_timeout of sessions (`None`: no timeout).
+    pub statement_timeout: Option<Duration>,
     pub max_key_locks: usize,
     pub autovacuum: bool,
     pub autovacuum_config: AutovacuumConfig,
@@ -192,6 +194,7 @@ impl Default for Config {
             shared_buffers: (128 << 20) / PAGE_SIZE,
             lock_timeout: None,
             deadlock_timeout: Duration::from_secs(1),
+            statement_timeout: None,
             max_key_locks: crate::lock::DEFAULT_MAX_KEY_LOCKS,
             autovacuum: true,
             autovacuum_config: AutovacuumConfig::default(),
@@ -229,6 +232,7 @@ pub const DEFAULT_FILE: &str = "\
 #shared_buffers = 128MB
 #lock_timeout = 0
 #deadlock_timeout = 1s
+#statement_timeout = 0
 #autovacuum = on
 #autovacuum_naptime = 1min
 #checkpoint_timeout = 5min
@@ -319,6 +323,10 @@ impl Config {
             "lock_timeout" => {
                 let d = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
                 self.lock_timeout = (!d.is_zero()).then_some(d);
+            }
+            "statement_timeout" => {
+                let d = time(v, Duration::from_millis(1)).ok_or_else(bad)?;
+                self.statement_timeout = (!d.is_zero()).then_some(d);
             }
             "deadlock_timeout" => {
                 self.deadlock_timeout = time(v, Duration::from_millis(1))
@@ -622,6 +630,9 @@ mod tests {
         assert_eq!(c.autovacuum_config.scale_factor, 0.05);
         c.apply_option("lock_timeout=0").unwrap();
         assert_eq!(c.lock_timeout, None);
+        assert_eq!(c.statement_timeout, None);
+        c.apply_option("statement_timeout=2s").unwrap();
+        assert_eq!(c.statement_timeout, Some(Duration::from_secs(2)));
         c.apply_option("listen_addresses='*'").unwrap();
         assert_eq!(c.listen_addresses, ["*"]);
     }
