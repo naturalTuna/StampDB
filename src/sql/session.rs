@@ -27,6 +27,7 @@ use super::expr::{Expr, is_true};
 use super::plan::{OutCol, Plan};
 use super::planner;
 use super::settings::{self, Settings};
+use super::sysviews;
 use super::writer::Writer;
 use crate::access::btree::BTree;
 use crate::access::heap::{HeapFile, TmResult};
@@ -1190,11 +1191,14 @@ impl Session {
                 constraints,
                 if_not_exists,
             } => {
-                if *if_not_exists && cat.lookup_relation(txn, name)?.is_some() {
+                if *if_not_exists
+                    && (sysviews::is_view(name) || cat.lookup_relation(txn, name)?.is_some())
+                {
                     return Ok(QueryResult::tag("CREATE TABLE").with_notice(format!(
                         "NOTICE: relation \"{name}\" already exists, skipping"
                     )));
                 }
+                check_not_view(name)?;
                 let constraints = self.name_constraints(txn, name, columns, constraints)?;
                 cat.create_table_with(txn, name, columns, &constraints)?;
                 Ok(QueryResult::tag("CREATE TABLE"))
@@ -1240,11 +1244,14 @@ impl Session {
                 }
                 let name = match name {
                     Some(n) => {
-                        if *if_not_exists && cat.lookup_relation(txn, n)?.is_some() {
+                        if *if_not_exists
+                            && (sysviews::is_view(n) || cat.lookup_relation(txn, n)?.is_some())
+                        {
                             return Ok(QueryResult::tag("CREATE INDEX").with_notice(format!(
                                 "NOTICE: relation \"{n}\" already exists, skipping"
                             )));
                         }
+                        check_not_view(n)?;
                         n.clone()
                     }
                     None => {
@@ -1738,6 +1745,17 @@ fn stored_password(given: Option<&str>) -> Result<(Option<String>, Option<String
             Ok((Some(v.to_string()), None))
         }
     }
+}
+
+/// A system view's name is taken (the view would hide the relation).
+fn check_not_view(name: &str) -> Result<()> {
+    if sysviews::is_view(name) {
+        return Err(SqlError::new(
+            code::DUPLICATE_TABLE,
+            format!("relation \"{name}\" already exists"),
+        ));
+    }
+    Ok(())
 }
 
 fn check_user_relation(oid: u32, name: &str) -> Result<()> {

@@ -1343,6 +1343,119 @@ fn pg_stat_user_tables_view() {
 }
 
 #[test]
+fn catalog_views() {
+    let db = db();
+    let mut s = db.session();
+    ok(
+        &mut s,
+        "CREATE TABLE p (id int PRIMARY KEY, code varchar(8) UNIQUE); \
+         CREATE TABLE c (id int8 NOT NULL DEFAULT 7, pid int REFERENCES p ON DELETE CASCADE, \
+                         amount numeric(10,2) CHECK (amount > 0), note text); \
+         CREATE INDEX c_pid_id ON c (pid, id); \
+         CREATE USER alice PASSWORD 'pw'",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT table_name, system, column_count, size_bytes % 8192 FROM tm_tables \
+             WHERE NOT system OR table_name = 'sys_class' ORDER BY table_name"
+        ),
+        rows(&[
+            &["c", "f", "4", "0"],
+            &["p", "f", "2", "0"],
+            &["sys_class", "t", "5", "0"],
+        ])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT position, column_name, data_type, not_null, default_value FROM tm_columns \
+             WHERE table_name = 'c' ORDER BY position"
+        ),
+        rows(&[
+            &["1", "id", "bigint", "t", "7"],
+            &["2", "pid", "integer", "f", "NULL"],
+            &["3", "amount", "numeric(10,2)", "f", "NULL"],
+            &["4", "note", "text", "f", "NULL"],
+        ])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT index_name, table_name, columns, is_unique, is_primary, size_bytes > 0 \
+             FROM tm_indexes WHERE table_name IN ('p', 'c') ORDER BY index_name"
+        ),
+        rows(&[
+            &["c_pid_id", "c", "pid, id", "f", "f", "t"],
+            &["p_code_key", "p", "code", "t", "f", "t"],
+            &["p_pkey", "p", "id", "t", "t", "t"],
+        ])
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT constraint_name, table_name, constraint_type, columns, definition \
+             FROM tm_constraints ORDER BY table_name, constraint_name"
+        ),
+        rows(&[
+            &["c_amount_check", "c", "CHECK", "NULL", "CHECK (amount > 0)"],
+            &[
+                "c_pid_fkey",
+                "c",
+                "FOREIGN KEY",
+                "pid",
+                "FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE"
+            ],
+            &["p_code_key", "p", "UNIQUE", "code", "UNIQUE (code)"],
+            &["p_pkey", "p", "PRIMARY KEY", "id", "PRIMARY KEY (id)"],
+        ])
+    );
+    // Uncommitted DDL of the session's own transaction is visible.
+    ok(&mut s, "BEGIN; CREATE TABLE t (x int)");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM tm_tables WHERE table_name = 't'"
+        ),
+        rows(&[&["1"]])
+    );
+    ok(&mut s, "ROLLBACK");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*) FROM tm_columns WHERE table_name = 't'"
+        ),
+        rows(&[&["0"]])
+    );
+    // tm_users hides the verifiers and anyone may read it.
+    let mut alice = db.session();
+    alice.set_identity("alice", "tidemark");
+    assert_eq!(
+        q(
+            &mut alice,
+            "SELECT user_name, superuser, can_login, has_password FROM tm_users ORDER BY user_oid"
+        ),
+        rows(&[&["tidemark", "t", "t", "f"], &["alice", "f", "t", "t"]])
+    );
+    // View names are taken.
+    for sql in [
+        "CREATE TABLE tm_tables (x int)",
+        "CREATE TABLE pg_locks (x int)",
+        "CREATE INDEX tm_users ON p (code)",
+    ] {
+        assert_eq!(fails(&mut s, sql).code, code::DUPLICATE_TABLE, "{sql}");
+    }
+    assert_eq!(
+        ok(&mut s, "CREATE TABLE IF NOT EXISTS tm_columns (x int)"),
+        "CREATE TABLE"
+    );
+    assert_eq!(
+        fails(&mut s, "DELETE FROM tm_tables").code,
+        code::UNDEFINED_TABLE
+    );
+}
+
+#[test]
 fn set_show_reset() {
     let db = db();
     let mut s = db.session();

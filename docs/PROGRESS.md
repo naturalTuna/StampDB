@@ -1,6 +1,6 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-11 (25번 완료)
+마지막 갱신: 2026-12-11 (26번 진행 중)
 
 ## 진행률
 
@@ -27,6 +27,16 @@
 5. (해소 추정) 2026-12-07의 이름 모를 단위 테스트 실패: 2026-12-09 전체 실행에서 `replication::sender::tests::streams_the_stored_wal_and_follows_it`가 `flushed > sent` 상태를 보고 실패했다. sender가 WAL을 소켓에 쓴 뒤에 `sent`를 갱신해서, 대기 사본의 피드백이 그 사이에 반영될 수 있었다(pg_stat_replication에도 보일 수 있는 경쟁). 쓰기 전에 갱신하도록 고쳤다(reader 모드도). 같은 테스트가 다시 실패하면 다른 원인이다.
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
+
+## 진행 중: 26번 (카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE)
+
+설계는 docs/notes.md "Catalog views and SHOW TABLES/DESCRIBE" (DESIGN 반영 대기).
+
+완료한 단위:
+- sql: 조회 시 계산하는 카탈로그 뷰 tm_tables, tm_columns, tm_indexes, tm_constraints(정의를 SQL로), tm_users(verifier 없음, 누구나 읽음). 시스템 뷰 이름(pg_stat_*, pg_locks, tm_*)으로 CREATE TABLE/INDEX는 42P07. 테스트 `sql::tests::catalog_views`.
+
+남은 단위:
+2. SHOW TABLES, SHOW COLUMNS FROM t, DESCRIBE/DESC [TABLE] t (바인더에서 tm_* 행으로 응답, Describe 지원, reader 허용, 없는 테이블은 42P01), 실제 psql 확인, 문서.
 
 ## 완료: 25번 (SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙)
 
