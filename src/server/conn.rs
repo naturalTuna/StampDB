@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::{BufMut, BytesMut};
+use pgwire::messages::cancel::CancelRequest;
 use pgwire::messages::data::{
     DataRow, FieldDescription, NoData, ParameterDescription, RowDescription,
 };
@@ -187,6 +188,31 @@ impl Conn {
         self.flush()
     }
 
+    /// A cancel request (a connection of its own, answered by closing it,
+    /// as in PostgreSQL). Not subject to access.conf: the key is the
+    /// credential. A wrong key is only logged.
+    fn cancel_request(&mut self, db: Option<&Arc<Database>>, c: &CancelRequest) {
+        // pgwire decodes the key as bytes; protocol 3.0 keys are 4 bytes
+        // in network order, as BackendKeyData sent them.
+        let key = match &c.secret_key {
+            SecretKey::I32(k) => Some(*k),
+            SecretKey::Bytes(b) => <[u8; 4]>::try_from(b.as_ref()).ok().map(i32::from_be_bytes),
+        };
+        let pid = u32::try_from(c.pid).ok();
+        let (Some(db), Some(pid), Some(key)) = (db, pid, key) else {
+            return;
+        };
+        if db.activity().interrupt_with_key(pid, key).is_none() {
+            log(
+                "LOG",
+                None,
+                &format!("no process {pid} with the key in a cancel request"),
+            );
+        } else if db.cancel_request(pid, key) {
+            log("LOG", Some(pid), "statement canceled by cancel request");
+        }
+    }
+
     /// The startup handshake; `None` if the connection ends during it.
     fn startup(
         &mut self,
@@ -211,8 +237,10 @@ impl Conn {
                 F::SslNegotiation(SslNegotiationMetaMessage::None) => {
                     self.ctx.awaiting_frontend_ssl = false;
                 }
-                // Cancelling a running statement is not supported.
-                F::CancelRequest(_) => return Ok(None),
+                F::CancelRequest(c) => {
+                    self.cancel_request(db, &c);
+                    return Ok(None);
+                }
                 F::Startup(s) => break s,
                 _ => return Err(ConnError::Protocol("expected a startup message".into())),
             }
@@ -497,11 +525,10 @@ impl Conn {
         for (n, v) in reported {
             self.send(B::ParameterStatus(ParameterStatus::new(n.to_owned(), v)))?;
         }
-        let secret = secret_key(session.pid());
         let pid = i32::try_from(session.pid()).unwrap_or(i32::MAX);
         self.send(B::BackendKeyData(BackendKeyData::new(
             pid,
-            SecretKey::I32(secret),
+            SecretKey::I32(session.cancel_key()),
         )))?;
         self.ready(&session)?;
         Ok(Some(session))
@@ -963,12 +990,4 @@ fn binary(v: &Value) -> Option<Vec<u8>> {
         Value::Text(s) => s.as_bytes().to_vec(),
         Value::Numeric(n) => n.to_binary(),
     })
-}
-
-/// A cancel key for BackendKeyData (cancellation itself is not supported).
-fn secret_key(pid: u32) -> i32 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u32(pid);
-    h.finish() as i32
 }

@@ -35,10 +35,11 @@
 완료한 단위:
 - interrupt: 세션별 `Interrupt`(취소 플래그, 문장 deadline, span 카운터로 늦은 취소가 다음 문장에 닿지 않음), 안전 지점의 검사(seq scan 페이지마다, index scan TID마다·범위 수집 1024개마다, nested loop 안쪽 1024행마다, 모든 잠금 대기), `LockManager::wake_all`, 57014(user request / statement timeout), statement_timeout을 SET과 tidemark.conf로 설정(문장마다), `Database::cancel_backend(pid)`, `SELECT pg_sleep(n)`. 테스트: interrupt 단위 3개, sql `statement_timeout_and_pg_sleep`, `statement_timeout_ends_lock_waits`, `cancel_backend_stops_the_running_statement`.
 
+- server: CancelRequest 처리(세션별 /dev/urandom 키, 상수 시간 비교, 틀린 키·pid는 로그만, access.conf 대상 아님, pgwire가 키를 바이트로 디코드하므로 4바이트 big-endian으로 읽음), `SELECT pg_cancel_backend(pid)`(정수 리터럴; superuser는 모두, 그 밖은 같은 사용자 세션만, 42501; 없는 pid는 false + WARNING). 테스트: sql `pg_cancel_backend_function`, 서버 `cancel_request`(유휴 취소 무시, 틀린 키·pid 무시, 실행 중 취소, statement_timeout), 실제 psql에서 SIGINT(Ctrl-C) 취소 확인(통과).
+
 남은 단위:
-1. server: CancelRequest 처리(랜덤 비밀 키, 상수 시간 비교, 틀린 키는 로그만), `pg_cancel_backend(pid)`(superuser 또는 같은 사용자), 통합 테스트(자체 클라이언트, 실제 psql).
-2. 동기 복제 커밋 대기의 취소(WARNING, 로컬에는 커밋됨; DESIGN r24의 "문장 취소가 없으므로" 해소), CREATE INDEX 기존 행 색인과 VACUUM의 검사.
-3. 문서(SETUP, PROGRESS 완료 처리).
+1. 동기 복제 커밋 대기의 취소(WARNING, 로컬에는 커밋됨; DESIGN r24의 "문장 취소가 없으므로" 해소), CREATE INDEX 기존 행 색인과 VACUUM의 검사.
+2. 문서(SETUP, PROGRESS 완료 처리).
 
 ## 완료: 26번 (카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE)
 

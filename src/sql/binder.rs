@@ -106,6 +106,11 @@ pub enum Utility {
         seconds: f64,
         column: String,
     },
+    /// `SELECT pg_cancel_backend(pid)` with an integer literal.
+    CancelBackend {
+        pid: i64,
+        column: String,
+    },
     /// `SELECT tidemark_base_backup('label')` or `SELECT ... FROM
     /// tidemark_base_backup('label')` (DESIGN r16). `columns`: (index in
     /// [`BACKUP_COLUMNS`], output name).
@@ -928,6 +933,21 @@ fn wal_function(q: &ast::Query) -> Result<Option<Utility>> {
             },
             Some([_]) => Err(SqlError::unsupported("pg_sleep() in FROM")),
             _ => Err(no_func("pg_sleep")),
+        },
+        "pg_cancel_backend" => match args {
+            Some([arg]) if !in_from => match number_arg(arg) {
+                Some(pid) if pid.fract() == 0.0 && pid.abs() <= 2f64.powi(53) => {
+                    Ok(Some(Utility::CancelBackend {
+                        pid: pid as i64,
+                        column: select.unwrap_or(name),
+                    }))
+                }
+                _ => Err(SqlError::unsupported(
+                    "pg_cancel_backend() with an argument other than an integer literal",
+                )),
+            },
+            Some([_]) => Err(SqlError::unsupported("pg_cancel_backend() in FROM")),
+            _ => Err(no_func("pg_cancel_backend")),
         },
         "tidemark_base_backup" => match args {
             Some([arg]) => match string_arg(arg) {

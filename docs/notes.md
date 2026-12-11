@@ -82,6 +82,17 @@ and "statement_timeout (0 only)").
   the first Parse/Bind and stops at Execute completion or Sync; here
   Parse/Bind/Describe are not timed). Settable by SET and in
   `tidemark.conf` (`statement_timeout`, default 0).
+- CancelRequest: the cancel key in BackendKeyData is 4 random bytes from
+  /dev/urandom per session, compared in constant time. The request is
+  answered by closing the connection (PG same) and is not subject to
+  access.conf (the key is the credential; PG same). A wrong key or pid is
+  only logged. Standbys (no sessions) ignore it.
+- `SELECT pg_cancel_backend(pid)` with an integer literal (no
+  `... FROM pg_stat_activity` form yet: it is a statement, not an
+  expression). A superuser cancels any session; others only sessions of
+  their own user (PG also allows pg_signal_backend members; no role
+  membership here). True if the session exists, even idle (PG: the signal
+  was sent); unknown pid gives false with PG's WARNING.
 - pg_sleep(seconds) as a top-level `SELECT pg_sleep(n)` with a numeric
   literal (returns void shown as ''); used by tests and for comparison.
 - Oracle: ALTER SYSTEM CANCEL SQL 'sid,serial#' and Resource Manager

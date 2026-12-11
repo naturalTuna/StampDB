@@ -63,8 +63,8 @@ pub struct BackendInfo {
 pub struct Activity {
     next_pid: AtomicU32,
     backends: Mutex<BTreeMap<u32, BackendInfo>>,
-    /// Each session's interrupt, for cancel requests.
-    interrupts: Mutex<HashMap<u32, Interrupt>>,
+    /// Each session's cancel key and interrupt, for cancel requests.
+    interrupts: Mutex<HashMap<u32, (i32, Interrupt)>>,
 }
 
 impl Default for Activity {
@@ -110,14 +110,33 @@ impl Activity {
         self.interrupts.lock().remove(&pid);
     }
 
-    /// Lets session `pid` be canceled through `interrupt`.
-    pub fn set_interrupt(&self, pid: u32, interrupt: Interrupt) {
-        self.interrupts.lock().insert(pid, interrupt);
+    /// Lets session `pid` be canceled through `interrupt`, by a cancel
+    /// request that knows `key` (BackendKeyData).
+    pub fn set_interrupt(&self, pid: u32, key: i32, interrupt: Interrupt) {
+        self.interrupts.lock().insert(pid, (key, interrupt));
     }
 
     /// Session `pid`'s interrupt.
     pub fn interrupt(&self, pid: u32) -> Option<Interrupt> {
-        self.interrupts.lock().get(&pid).cloned()
+        self.interrupts.lock().get(&pid).map(|(_, i)| i.clone())
+    }
+
+    /// Session `pid`'s interrupt if `key` is its cancel key (compared in
+    /// constant time).
+    pub fn interrupt_with_key(&self, pid: u32, key: i32) -> Option<Interrupt> {
+        let map = self.interrupts.lock();
+        let (k, i) = map.get(&pid)?;
+        let diff = k
+            .to_ne_bytes()
+            .iter()
+            .zip(key.to_ne_bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        (diff == 0).then(|| i.clone())
+    }
+
+    /// The user of session `pid`.
+    pub fn user_of(&self, pid: u32) -> Option<String> {
+        self.backends.lock().get(&pid).map(|b| b.user.clone())
     }
 
     /// All sessions, by pid.

@@ -1750,6 +1750,57 @@ fn cancel_backend_stops_the_running_statement() {
 }
 
 #[test]
+fn pg_cancel_backend_function() {
+    let db = db();
+    let mut admin = db.session();
+    ok(&mut admin, "CREATE USER bob; CREATE USER carol");
+    let mut bob = db.session();
+    bob.set_identity("bob", "tidemark");
+    let mut bob2 = db.session();
+    bob2.set_identity("bob", "tidemark");
+    let mut carol = db.session();
+    carol.set_identity("carol", "tidemark");
+
+    let r = admin.execute("SELECT pg_cancel_backend(99999)").unwrap();
+    assert_eq!(r[0].rows, vec![vec![crate::types::Value::Bool(false)]]);
+    assert_eq!(
+        r[0].notices,
+        ["WARNING: PID 99999 is not a PostgreSQL backend process"]
+    );
+    // Others' sessions: only a superuser.
+    let sql = format!("SELECT pg_cancel_backend({})", bob.pid());
+    assert_eq!(fails(&mut carol, &sql).code, code::INSUFFICIENT_PRIVILEGE);
+    // The same user's idle session: true, as PostgreSQL (signal sent).
+    assert_eq!(q(&mut bob2, &sql), rows(&[&["t"]]));
+    assert_eq!(
+        q(
+            &mut admin,
+            &format!("SELECT pg_cancel_backend({}) AS c", bob.pid())
+        ),
+        rows(&[&["t"]])
+    );
+    assert_eq!(q(&mut bob, "SELECT 1"), rows(&[&["1"]]), "idle: no effect");
+    assert_eq!(
+        fails(&mut admin, "SELECT pg_cancel_backend(1.5)").code,
+        code::FEATURE_NOT_SUPPORTED
+    );
+
+    // A running statement.
+    let pid = bob.pid();
+    let t = std::thread::spawn(move || {
+        let e = bob.execute("SELECT pg_sleep(30)").unwrap_err();
+        assert_eq!(e.code, code::QUERY_CANCELED);
+    });
+    let start = std::time::Instant::now();
+    while !t.is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        q(&mut admin, &format!("SELECT pg_cancel_backend({pid})"));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    t.join().unwrap();
+}
+
+#[test]
 fn session_functions() {
     let db = db();
     let mut s = db.session();

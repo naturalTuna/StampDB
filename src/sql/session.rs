@@ -106,7 +106,7 @@ fn write_command(kind: &Kind<'_>) -> Option<&'static str> {
             Utility::DropIndex { .. } => "DROP INDEX",
             Utility::Vacuum { .. } => "VACUUM",
             Utility::SwitchWal { .. } => "pg_switch_wal()",
-            Utility::Sleep { .. } => return None,
+            Utility::Sleep { .. } | Utility::CancelBackend { .. } => return None,
             Utility::BaseBackup { .. } => "tidemark_base_backup()",
             Utility::CreateRole { .. } => "CREATE ROLE",
             Utility::AlterRole { .. } => "ALTER ROLE",
@@ -280,7 +280,9 @@ impl Database {
     pub fn session(self: &Arc<Self>) -> Session {
         let pid = self.activity.register("tidemark", "tidemark");
         let interrupt = Interrupt::new();
-        self.activity.set_interrupt(pid, interrupt.clone());
+        let cancel_key = new_cancel_key(pid);
+        self.activity
+            .set_interrupt(pid, cancel_key, interrupt.clone());
         Session {
             db: self.clone(),
             state: State::Idle,
@@ -290,6 +292,7 @@ impl Database {
             pid,
             group: None,
             interrupt,
+            cancel_key,
         }
     }
 
@@ -297,9 +300,20 @@ impl Database {
     /// pg_cancel_backend); false if there is no such session or it is
     /// idle.
     pub fn cancel_backend(&self, pid: u32) -> bool {
-        let Some(i) = self.activity.interrupt(pid) else {
-            return false;
-        };
+        self.activity
+            .interrupt(pid)
+            .is_some_and(|i| self.cancel(&i))
+    }
+
+    /// A protocol cancel request: cancels session `pid` if `key` is its
+    /// cancel key. False if not (wrong key, no such session, idle).
+    pub fn cancel_request(&self, pid: u32, key: i32) -> bool {
+        self.activity
+            .interrupt_with_key(pid, key)
+            .is_some_and(|i| self.cancel(&i))
+    }
+
+    fn cancel(&self, i: &Interrupt) -> bool {
         if !i.cancel() {
             return false;
         }
@@ -318,6 +332,18 @@ impl Database {
     fn begin(&self, isolation: Isolation, policy: WaitPolicy) -> Transaction {
         let tm = self.catalog.txn_manager().clone();
         Transaction::begin(tm, self.locks.clone(), isolation, policy).with_stats(self.stats.clone())
+    }
+}
+
+/// One boolean row.
+fn bool_result(column: String, v: bool) -> QueryResult {
+    QueryResult {
+        columns: vec![OutCol {
+            name: column,
+            ty: crate::types::DataType::Bool,
+        }],
+        rows: vec![vec![Value::Bool(v)]],
+        ..QueryResult::tag("SELECT 1")
     }
 }
 
@@ -403,6 +429,21 @@ pub struct Session {
     group: Option<Group>,
     /// Cancel requests and statement_timeout.
     interrupt: Interrupt,
+    /// The secret a cancel request must show (BackendKeyData).
+    cancel_key: i32,
+}
+
+/// A random cancel key. /dev/urandom should not fail; if it does, a
+/// per-process random hash still keeps keys unguessable across restarts.
+fn new_cancel_key(pid: u32) -> i32 {
+    let mut b = [0u8; 4];
+    if crate::auth::random_bytes(&mut b).is_ok() {
+        return i32::from_ne_bytes(b);
+    }
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(pid);
+    h.finish() as i32
 }
 
 /// A message group: statements outside a block share an implicit
@@ -521,6 +562,11 @@ impl Session {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// The key a cancel request for this session must show.
+    pub fn cancel_key(&self) -> i32 {
+        self.cancel_key
     }
 
     /// Marks the session active running `query` (pg_stat_activity).
@@ -742,6 +788,12 @@ impl Session {
             }
             Kind::Utility(Utility::Sleep { column, .. }) => {
                 return Ok(Some(text_columns([column])));
+            }
+            Kind::Utility(Utility::CancelBackend { column, .. }) => {
+                return Ok(Some(vec![OutCol {
+                    name: column,
+                    ty: crate::types::DataType::Bool,
+                }]));
             }
             Kind::Utility(Utility::BaseBackup { columns, .. }) => {
                 return Ok(Some(text_columns(columns.into_iter().map(|(_, n)| n))));
@@ -1048,6 +1100,15 @@ impl Session {
                 }
                 r
             }
+            (state, Kind::Utility(Utility::CancelBackend { pid, column })) => {
+                // Not transactional, like pg_switch_wal().
+                self.state = state;
+                let r = self.cancel_backend(pid, column);
+                if r.is_err() {
+                    self.fail()?;
+                }
+                r
+            }
             (State::Block(t), Kind::Utility(Utility::BaseBackup { .. })) => {
                 self.state = State::Block(t);
                 self.fail()?;
@@ -1166,6 +1227,41 @@ impl Session {
             rows: vec![vec![Value::Text(String::new())]],
             ..QueryResult::tag("SELECT 1")
         })
+    }
+
+    /// pg_cancel_backend(pid): a superuser cancels any session, others
+    /// only sessions of their own user (PostgreSQL also lets members of
+    /// pg_signal_backend; there are no role memberships here). True if
+    /// the session exists, also when it is idle and there is nothing to
+    /// cancel (as PostgreSQL, which reports that the signal was sent).
+    fn cancel_backend(&self, pid: i64, column: String) -> Result<QueryResult> {
+        let target = u32::try_from(pid)
+            .ok()
+            .and_then(|p| Some((p, self.db.activity.user_of(p)?)));
+        let done = match target {
+            None => {
+                return Ok(bool_result(column, false).with_notice(format!(
+                    "WARNING: PID {pid} is not a PostgreSQL backend process"
+                )));
+            }
+            Some((p, user)) => {
+                if user != self.user {
+                    let mut t = self.begin(None);
+                    t.statement_snapshot();
+                    let su = self.is_superuser(&mut t);
+                    t.abort()?;
+                    if !su? {
+                        return Err(SqlError::new(
+                            code::INSUFFICIENT_PRIVILEGE,
+                            "permission denied to cancel query",
+                        ));
+                    }
+                }
+                self.db.cancel_backend(p);
+                true
+            }
+        };
+        Ok(bool_result(column, done))
     }
 
     /// tidemark_base_backup(label) (DESIGN r16).
@@ -1487,6 +1583,7 @@ impl Session {
             | Utility::Vacuum { .. }
             | Utility::SwitchWal { .. }
             | Utility::Sleep { .. }
+            | Utility::CancelBackend { .. }
             | Utility::BaseBackup { .. }
             | Utility::Set { .. }
             | Utility::Show(_)

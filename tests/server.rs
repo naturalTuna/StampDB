@@ -11,10 +11,12 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use pgwire::messages::cancel::CancelRequest;
 use pgwire::messages::extendedquery::{Bind, Describe, Execute, Parse, Sync as SyncMsg};
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::startup::{
-    Authentication, PasswordMessageFamily, SASLInitialResponse, SASLResponse, SslRequest, Startup,
+    Authentication, PasswordMessageFamily, SASLInitialResponse, SASLResponse, SecretKey,
+    SslRequest, Startup,
 };
 use pgwire::messages::terminate::Terminate;
 use pgwire::messages::{
@@ -352,6 +354,81 @@ fn startup_failures_and_negotiation() {
     std::thread::sleep(Duration::from_millis(200));
     let (_e, m) = Client::connect_with(srv.addr, &[("user", "u")], 0);
     assert_eq!(show(&m).last().unwrap(), "Z I");
+}
+
+/// Sends a cancel request on a connection of its own; the server answers
+/// by closing it.
+fn send_cancel(addr: SocketAddr, pid: i32, key: i32) {
+    let mut c = Client::raw(addr);
+    c.send(F::CancelRequest(CancelRequest::new(
+        pid,
+        SecretKey::I32(key),
+    )));
+    assert!(c.recv().is_none(), "no answer to a cancel request");
+}
+
+#[test]
+fn cancel_request() {
+    let srv = start(|_| {});
+    let (mut c, m) = Client::connect_with(srv.addr, &[("user", "tester")], 0);
+    let (pid, key) = m
+        .iter()
+        .find_map(|m| match m {
+            B::BackendKeyData(k) => match k.secret_key {
+                SecretKey::I32(key) => Some((k.pid, key)),
+                SecretKey::Bytes(_) => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    // Idle: nothing happens, and the next query runs.
+    send_cancel(srv.addr, pid, key);
+    assert_eq!(
+        show(&c.query("SELECT 1")),
+        ["T ?column?:23:0", "D 1", "C SELECT 1", "Z I"]
+    );
+
+    let start = std::time::Instant::now();
+    c.send(F::Query(Query::new("SELECT pg_sleep(30)".into())));
+    // A wrong key or pid is ignored.
+    std::thread::sleep(Duration::from_millis(300));
+    send_cancel(srv.addr, pid, key.wrapping_add(1));
+    send_cancel(srv.addr, pid + 1000, key);
+    std::thread::sleep(Duration::from_millis(200));
+    // The right key, until the statement has seen it.
+    let stop = Arc::new(AtomicBool::new(false));
+    let canceler = {
+        let stop = stop.clone();
+        let addr = srv.addr;
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                send_cancel(addr, pid, key);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let m = show(&c.until_ready());
+    stop.store(true, Ordering::SeqCst);
+    canceler.join().unwrap();
+    assert_eq!(
+        m,
+        ["E 57014 canceling statement due to user request", "Z I"]
+    );
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(500), "{took:?}");
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    // The session goes on.
+    assert_eq!(show(&c.query("SELECT 2"))[1], "D 2");
+
+    // statement_timeout from the configuration and SET.
+    assert_eq!(
+        show(&c.query("SET statement_timeout = '100ms'; SELECT pg_sleep(30)")),
+        [
+            "C SET",
+            "E 57014 canceling statement due to statement timeout",
+            "Z I"
+        ]
+    );
 }
 
 #[test]
