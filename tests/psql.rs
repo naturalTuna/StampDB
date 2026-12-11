@@ -1,5 +1,5 @@
 //! The server with a real psql (libpq): SCRAM-SHA-256 login, simple and
-//! extended protocol, role management. Ignored by default: run with the
+//! extended protocol, role management, SHOW TABLES/DESCRIBE. Ignored by default: run with the
 //! path of a PostgreSQL 18 psql, e.g.
 //! `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
@@ -16,6 +16,9 @@ SELECT owner FROM acct WHERE id = $1 \parse q1
 \bind_named q1 2 \g
 SELECT current_user, current_database();
 CREATE USER bob PASSWORD 'b0b-secret';
+SHOW TABLES;
+DESCRIBE acct;
+SELECT constraint_name, definition FROM tm_constraints ORDER BY 1 \bind \g
 ";
 
 /// Runs `script` through psql as `user` with `password`; returns the
@@ -136,7 +139,13 @@ fn psql_session() {
             "2|lee|1050",
             "lee",
             "alice|shop",
-            "CREATE ROLE"
+            "CREATE ROLE",
+            "acct",
+            "id|integer|t|",
+            "owner|text|t|",
+            "bal|integer|f|",
+            "acct_bal_check|CHECK (bal >= 0)",
+            "acct_pkey|PRIMARY KEY (id)"
         ],
         "stderr: {alice_err}"
     );

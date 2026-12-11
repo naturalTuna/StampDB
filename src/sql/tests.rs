@@ -1456,6 +1456,90 @@ fn catalog_views() {
 }
 
 #[test]
+fn show_tables_and_describe() {
+    let db = db();
+    let mut s = db.session();
+    assert_eq!(q(&mut s, "SHOW TABLES"), Vec::<Vec<String>>::new());
+    ok(
+        &mut s,
+        "CREATE TABLE zeta (x int); \
+         CREATE TABLE alpha (id int8 PRIMARY KEY, name varchar(20) NOT NULL DEFAULT 'n', \
+                             price numeric(8,2), at timestamp)",
+    );
+    let r = s.execute("SHOW TABLES").unwrap();
+    let r = r.last().unwrap();
+    assert_eq!(r.columns[0].name, "table_name");
+    assert_eq!(r.tag, "SELECT 2");
+    assert_eq!(q(&mut s, "SHOW TABLES"), rows(&[&["alpha"], &["zeta"]]));
+    let alpha = rows(&[
+        &["id", "bigint", "t", "NULL"],
+        &["name", "character varying(20)", "t", "'n'"],
+        &["price", "numeric(8,2)", "f", "NULL"],
+        &["at", "timestamp without time zone", "f", "NULL"],
+    ]);
+    for sql in [
+        "DESCRIBE alpha",
+        "DESC alpha",
+        "describe public.alpha",
+        "SHOW COLUMNS FROM alpha",
+        "SHOW COLUMNS IN alpha",
+    ] {
+        assert_eq!(q(&mut s, sql), alpha, "{sql}");
+    }
+    // System tables and views can be described too.
+    assert_eq!(q(&mut s, "DESCRIBE sys_user").len(), 5);
+    assert_eq!(
+        q(&mut s, "DESCRIBE pg_locks")[0],
+        vec!["locktype", "text", "f", "NULL"]
+    );
+    // Extended protocol Describe.
+    let stmt = &super::session::parse("DESCRIBE alpha").unwrap()[0];
+    let cols: Vec<String> = s
+        .describe(stmt)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(
+        cols,
+        ["column_name", "data_type", "not_null", "default_value"]
+    );
+    // Errors.
+    assert_eq!(fails(&mut s, "DESCRIBE nope").code, code::UNDEFINED_TABLE);
+    assert_eq!(
+        fails(&mut s, "DESCRIBE alpha_pkey").code,
+        code::WRONG_OBJECT_TYPE
+    );
+    for sql in [
+        "SHOW TABLES LIKE 'a%'",
+        "SHOW TABLES FROM public",
+        "SHOW FULL TABLES",
+        "SHOW COLUMNS FROM alpha LIKE 'i%'",
+        "EXPLAIN alpha",
+    ] {
+        assert_eq!(
+            fails(&mut s, sql).code,
+            code::FEATURE_NOT_SUPPORTED,
+            "{sql}"
+        );
+    }
+    // Inside a block, the block's own DDL shows; a failed block refuses.
+    ok(&mut s, "BEGIN; CREATE TABLE beta (b bool)");
+    assert_eq!(
+        q(&mut s, "SHOW TABLES"),
+        rows(&[&["alpha"], &["beta"], &["zeta"]])
+    );
+    assert_eq!(fails(&mut s, "DESCRIBE nope").code, code::UNDEFINED_TABLE);
+    assert_eq!(
+        fails(&mut s, "SHOW TABLES").code,
+        code::IN_FAILED_SQL_TRANSACTION
+    );
+    ok(&mut s, "ROLLBACK");
+    assert_eq!(q(&mut s, "SHOW TABLES"), rows(&[&["alpha"], &["zeta"]]));
+}
+
+#[test]
 fn set_show_reset() {
     let db = db();
     let mut s = db.session();
@@ -1972,6 +2056,19 @@ fn a_reader_refuses_to_change_anything() {
     );
     assert_eq!(ok(&mut rs, "COMMIT"), "ROLLBACK");
     assert_eq!(q(&mut rs, "SELECT v FROM t"), rows(&[&["a"]]));
+    // Catalog introspection reads.
+    assert_eq!(q(&mut rs, "SHOW TABLES"), rows(&[&["t"]]));
+    assert_eq!(
+        q(&mut rs, "DESCRIBE t"),
+        rows(&[&["id", "integer", "t", "NULL"], &["v", "text", "f", "NULL"]])
+    );
+    assert_eq!(
+        q(
+            &mut rs,
+            "SELECT index_name FROM tm_indexes WHERE table_name = 't'"
+        ),
+        rows(&[&["t_pkey"]])
+    );
 
     // Nothing reached the writer.
     reader_caught_up(&w, &r);

@@ -561,7 +561,13 @@ pub fn classify(stmt: &ast::Statement) -> Result<Kind<'_>> {
     use ast::Statement as S;
     Ok(Kind::Utility(match stmt {
         S::Query(q) if let Some(u) = wal_function(q)? => u,
-        S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) => {
+        S::Query(_)
+        | S::Insert(_)
+        | S::Update(_)
+        | S::Delete(_)
+        | S::ShowTables { .. }
+        | S::ShowColumns { .. }
+        | S::ExplainTable { .. } => {
             return Ok(Kind::Plannable(stmt));
         }
         S::StartTransaction { modes, .. } => Utility::Begin(modes_isolation(modes)?),
@@ -1004,6 +1010,34 @@ fn string_arg(a: &ast::FunctionArg) -> Option<String> {
     }
 }
 
+/// SHOW statements take no LIKE, STARTS WITH, or LIMIT.
+fn no_show_options(o: &ast::ShowStatementOptions) -> bool {
+    o.filter_position.is_none()
+        && o.starts_with.is_none()
+        && o.limit.is_none()
+        && o.limit_from.is_none()
+}
+
+/// A query returning constant `rows`.
+fn constant_query(columns: &[(&str, DataType)], rows: Vec<Vec<Value>>) -> Bound {
+    Bound::Query {
+        plan: Plan::Values {
+            rows: rows
+                .into_iter()
+                .map(|r| r.into_iter().map(Expr::Const).collect())
+                .collect(),
+            width: columns.len(),
+        },
+        columns: columns
+            .iter()
+            .map(|&(name, ty)| OutCol {
+                name: name.to_owned(),
+                ty,
+            })
+            .collect(),
+    }
+}
+
 /// A system view in FROM: its rows as constants.
 fn view_factor(
     name: &str,
@@ -1298,8 +1332,88 @@ impl<'a> Binder<'a> {
             S::Insert(i) => self.bind_insert(i),
             S::Update(u) => self.bind_update(u),
             S::Delete(d) => self.bind_delete(d),
+            S::ShowTables {
+                terse: false,
+                history: false,
+                extended: false,
+                full: false,
+                external: false,
+                show_options,
+            } if no_show_options(show_options) && show_options.show_in.is_none() => {
+                self.bind_show_tables()
+            }
+            S::ShowColumns {
+                extended: false,
+                full: false,
+                show_options,
+            } if no_show_options(show_options) => match &show_options.show_in {
+                Some(ast::ShowStatementIn {
+                    parent_type: None | Some(ast::ShowStatementInParentType::Table),
+                    parent_name: Some(name),
+                    ..
+                }) => self.bind_describe(name),
+                _ => Err(SqlError::unsupported(format!("statement {stmt}"))),
+            },
+            S::ExplainTable {
+                describe_alias: ast::DescribeAlias::Describe | ast::DescribeAlias::Desc,
+                hive_format: None,
+                table_name,
+                ..
+            } => self.bind_describe(table_name),
             _ => Err(SqlError::unsupported(format!("statement {stmt}"))),
         }
+    }
+
+    /// SHOW TABLES: the names of the user tables (tm_tables without the
+    /// system tables), sorted.
+    fn bind_show_tables(&mut self) -> Result<Bound> {
+        let mut names: Vec<String> = self
+            .cat
+            .tables(self.txn)?
+            .into_iter()
+            .filter(|t| t.oid >= FIRST_USER_OID)
+            .map(|t| t.name)
+            .collect();
+        names.sort();
+        let rows = names.into_iter().map(|n| vec![Value::Text(n)]).collect();
+        Ok(constant_query(&[("table_name", DataType::Text)], rows))
+    }
+
+    /// DESCRIBE t and SHOW COLUMNS FROM t: tm_columns of one table (or
+    /// the columns of a system view), in position order. The table is
+    /// locked as SELECT locks it, so a concurrent DROP waits.
+    fn bind_describe(&mut self, name: &ast::ObjectName) -> Result<Bound> {
+        let name = object_name(name)?;
+        let rows = match sysviews::view(&name, self.cat, self.txn, None)? {
+            Some(v) => v
+                .columns
+                .iter()
+                .map(|(n, ty)| {
+                    vec![
+                        Value::Text((*n).to_owned()),
+                        Value::Text(ty.to_string()),
+                        Value::Bool(false),
+                        Value::Null,
+                    ]
+                })
+                .collect(),
+            None => {
+                let table = self.open_table(&name, LockMode::AccessShare)?;
+                sysviews::column_rows(&table)
+                    .into_iter()
+                    .map(|(_, r)| r)
+                    .collect()
+            }
+        };
+        Ok(constant_query(
+            &[
+                ("column_name", DataType::Text),
+                ("data_type", DataType::Text),
+                ("not_null", DataType::Bool),
+                ("default_value", DataType::Text),
+            ],
+            rows,
+        ))
     }
 
     /// sys_user holds password verifiers: only superusers read it (as

@@ -1,13 +1,13 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-11 (26번 진행 중)
+마지막 갱신: 2026-12-11 (26번 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
-| 로드맵 이후 항목(23~29번) 7개 중 완료 | 3개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증) |
+| 로드맵 이후 항목(23~29번) 7개 중 완료 | 4개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증, 26번 카탈로그 조회) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -19,7 +19,7 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → **26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(다음)** → 27 문장 취소 + statement_timeout → 28 패키징 → 29 비교 벤치마크. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
+0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(완료) → **27 문장 취소 + statement_timeout(다음)** → 28 패키징 → 29 비교 벤치마크. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 22번까지 끝났다).
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
@@ -28,15 +28,16 @@
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
 
-## 진행 중: 26번 (카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE)
+## 완료: 26번 (카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE)
 
-설계는 docs/notes.md "Catalog views and SHOW TABLES/DESCRIBE" (DESIGN 반영 대기).
+설계는 docs/notes.md "Catalog views and SHOW TABLES/DESCRIBE" (DESIGN 반영 대기: 사용자 지시가 있으면 r34로 옮긴다).
 
 완료한 단위:
 - sql: 조회 시 계산하는 카탈로그 뷰 tm_tables, tm_columns, tm_indexes, tm_constraints(정의를 SQL로), tm_users(verifier 없음, 누구나 읽음). 시스템 뷰 이름(pg_stat_*, pg_locks, tm_*)으로 CREATE TABLE/INDEX는 42P07. 테스트 `sql::tests::catalog_views`.
 
-남은 단위:
-2. SHOW TABLES, SHOW COLUMNS FROM t, DESCRIBE/DESC [TABLE] t (바인더에서 tm_* 행으로 응답, Describe 지원, reader 허용, 없는 테이블은 42P01), 실제 psql 확인, 문서.
+- (이 문서와 같은 커밋) sql: SHOW TABLES, DESCRIBE/DESC t, SHOW COLUMNS FROM|IN t를 바인더에서 상수 질의로 응답(extended Describe, reader 노드 동작, AccessShare 잠금, 없는 테이블 42P01, 인덱스 42809, 시스템 뷰도 설명). LIKE/LIMIT/FULL/FROM 스키마, EXPLAIN t는 0A000. 테스트 `sql::tests::show_tables_and_describe`, reader 테스트에 조회 추가, 실제 psql 테스트에 SHOW TABLES/DESCRIBE/tm_constraints(extended) 추가(통과). docs/SETUP.md에 안내.
+
+남은 단위: 없음. 남은 한계: 스키마 붙은 이름(information_schema, pg_catalog) 없음이라 psql `\d`와 GUI 도구의 스키마 탐색은 동작하지 않음, SHOW의 LIKE 필터 없음, 크기는 파일 블록 수(빈 공간 구분 없음).
 
 ## 완료: 25번 (SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙)
 
@@ -68,6 +69,7 @@
 | 2-17 | sync / sync_strict 복제 모드: 커밋의 대기 사본 flush 대기, sync의 강등과 복귀, sync_strict의 차단, pg_stat_replication.sync_state | `7ef33b5` |
 | 2-16 | 수동 전환 + timeline: history 파일, history를 따르는 WAL 읽기·쓰기, `tidemark promote`, 새 timeline을 따라가는 대기 사본, `make-standby` | `8b12619`..`421fe15` |
 | 2-15 | WAL 전송 + 대기 사본 재생(async): 세그먼트 hold와 WAL 바이트 읽기/이어 붙이기, 복제 프레임과 HMAC 상호 인증, WAL sender(주소 검사, max_wal_senders, keepalive/피드백, 연결 중 hold, timeout, 종료 시 남은 WAL), 운영 노드 복제 설정, WAL 수신기(재접속), 대기 사본 모드(control 복구 요청 Standby, 재생 스레드), restartpoint(next_oid/next_xid 포함), `restore --standby`와 대기 사본 기동(57P03 거절), pg_stat_replication, 두 프로세스 통합 테스트 | `0ca92cd`..(이 커밋) |
+| 26 | 카탈로그 조회: tm_tables/tm_columns/tm_indexes/tm_constraints/tm_users 뷰, 시스템 뷰 이름 예약, SHOW TABLES, DESCRIBE, SHOW COLUMNS | `1b3c469`..(이 커밋) |
 | 25 | SCRAM-SHA-256 인증: auth 모듈(base64, PBKDF2, PG 형식 verifier, 서버 교환), sys_user와 부트스트랩 superuser, CREATE/ALTER/DROP ROLE·USER와 superuser 검사, access.conf(첫 일치, 자동 다시 읽기), mock 교환으로 사용자 이름 숨김, 실제 psql 확인 | `3d27943`..(이 커밋) |
 | 2-14 | WAL 아카이브 + 백업 + PITR: 세그먼트 전환(SWITCH, pg_switch_wal), 커밋 시각 기록, control v2(백업 끝, 복구 요청), 아카이브 디렉터리와 archiver 스레드(내용 비교로 충돌 검출, r17), 아카이브 복구(목표 LSN/xid/시각/끝, 일관 지점, 새 timeline 분기), 서버 쪽 베이스 백업(tidemark_base_backup), `tidemark restore`, 이름 변경(mydb → Tidemark, r18), 바이너리 PITR 통합 테스트 | `0fc3c57`..(이 커밋) |
 | 1-13 | 서버: 설정(tidemark.conf, -c, 단위, 검증), pgwire 코덱만 쓰는 동기 프로토콜 루프(세션당 스레드, startup/SSL 거절/3.0 협상/trust, simple query, extended query 텍스트·바이너리·max_rows, Sync까지 오류 복구), allowed_clients·max_connections, SET/SHOW/RESET, version()/current_user 등, pg_stat_activity·pg_locks, 파라미터 리터럴 치환과 Describe, `tidemark initdb/server` 바이너리, SIGTERM 종료(57P01 + 체크포인트), 자체 stderr 로그, 통합 테스트(자체 클라이언트, 바이너리, 실제 psql) | `b83878a`..(이 커밋) |

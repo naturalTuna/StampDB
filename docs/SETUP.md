@@ -82,9 +82,10 @@ echo 'my-secret' > ~/pw
 - 사용자: initdb의 `-U`(기본 $USER)가 부트스트랩 superuser, `--pwfile`의 첫 줄이 그 비밀번호(SCRAM verifier로 저장). 나머지는 SQL로 `CREATE USER bob PASSWORD '...'`, `ALTER ROLE bob SUPERUSER`, `DROP ROLE bob` (superuser만). 테이블 권한(GRANT)은 없다: 로그인한 사용자는 모든 테이블을 쓸 수 있다.
 - `access.conf`: 한 줄에 `<사용자|all> <IP|CIDR|loopback|all> <trust|scram-sha-256|reject>`, 위에서부터 첫 일치. 기본은 `all loopback trust`, `all all scram-sha-256`. 파일을 고치면 다음 접속부터 반영된다(재시작·reload 없음; 틀린 새 버전은 서버 로그에 남기고 이전 규칙 유지).
 - 25번 이전에 만든 데이터 디렉터리는 sys_user가 없어 기동할 수 없다: initdb를 다시 한다. 예전 `allowed_clients` 설정이 tidemark.conf에 있으면 지운다(알 수 없는 설정으로 기동 오류).
+- 스키마 조회: `SHOW TABLES;`, `DESCRIBE t;`(또는 `DESC t`, `SHOW COLUMNS FROM t`), 뷰 `tm_tables`, `tm_columns`, `tm_indexes`, `tm_constraints`, `tm_users`. psql의 `\d` 계열은 pg_catalog가 없어 동작하지 않는다.
 - 종료는 Ctrl+C 또는 `kill -TERM <pid>` (세션에 57P01을 보내고 체크포인트 후 종료).
 - 아래 절들의 `tidemark_base_backup()`·`pg_switch_wal()`은 superuser만 부를 수 있고, 다른 호스트에서 붙는 psql은 기본 규칙(`all all scram-sha-256`)에 따라 비밀번호가 있는 사용자여야 한다.
-- 실제 psql로 서버를 확인하는 테스트 (SCRAM 로그인, 사용자 생성·권한 포함): `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
+- 실제 psql로 서버를 확인하는 테스트 (SCRAM 로그인, 사용자 생성·권한, SHOW TABLES/DESCRIBE 포함): `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
 ## WAL 아카이브, 베이스 백업, 시점 복구 (DESIGN r16, r17)
 

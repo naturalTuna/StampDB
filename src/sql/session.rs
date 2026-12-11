@@ -709,7 +709,12 @@ impl Session {
             Kind::Utility(Utility::BaseBackup { columns, .. }) => {
                 return Ok(Some(text_columns(columns.into_iter().map(|(_, n)| n))));
             }
-            Kind::Plannable(stmt @ ast::Statement::Query(_)) => stmt,
+            Kind::Plannable(
+                stmt @ (ast::Statement::Query(_)
+                | ast::Statement::ShowTables { .. }
+                | ast::Statement::ShowColumns { .. }
+                | ast::Statement::ExplainTable { .. }),
+            ) => stmt,
             _ => return Ok(None),
         };
         let bind = |s: &Session, t: &mut Transaction| -> Result<Vec<OutCol>> {

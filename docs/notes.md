@@ -37,6 +37,17 @@ Chosen by recommendation; to move into `DESIGN.md` once approved.
   read); no free-space accounting.
 - View names are reserved: CREATE TABLE/INDEX with one fails 42P07 (before
   this, `CREATE TABLE pg_locks` succeeded and the view hid the table).
+- SHOW TABLES (user tables, one column `table_name`, sorted), DESCRIBE /
+  DESC t and SHOW COLUMNS FROM|IN t (`column_name, data_type, not_null,
+  default_value`; a system view describes its columns). Bound in the
+  binder as constant queries over the same rows as the tm_* views, so the
+  extended protocol's Describe and reader nodes work; the table is locked
+  AccessShare as a SELECT would (a missing one is 42P01). Tag is
+  `SELECT n`. LIKE/STARTS WITH/LIMIT, FULL/EXTENDED, SHOW TABLES FROM,
+  and EXPLAIN t are 0A000; `DESCRIBE TABLE t` is a syntax error
+  (sqlparser takes it only in Snowflake's dialect). MySQL is the model
+  (SHOW TABLES/DESCRIBE); PG has only psql's \dt/\d, Oracle SQL*Plus
+  DESCRIBE.
 - No schema-qualified names (`information_schema.tables`, `pg_catalog.*`):
   psql's `\d` still does not work; revisit when GUI tool compatibility is
   needed (DESIGN r32).
