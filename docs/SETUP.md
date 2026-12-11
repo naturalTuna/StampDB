@@ -68,15 +68,23 @@ TIDEMARK_PSQL=$HOME/pg18/bin/psql PGHOST=/tmp PGPORT=54321 PGUSER=postgres \
 
 ```sh
 cargo build --release
-./target/release/tidemark initdb -D ~/tidemarkdata          # 클러스터와 기본 tidemark.conf 생성
+./target/release/tidemark initdb -D ~/tidemarkdata          # 클러스터, 기본 tidemark.conf와 access.conf 생성
 ./target/release/tidemark server -D ~/tidemarkdata -c port=55432
-~/pg18/bin/psql -h 127.0.0.1 -p 55432 -U me -d tidemark  # 아무 psql/libpq 클라이언트 (trust)
+~/pg18/bin/psql -h 127.0.0.1 -p 55432 -U $USER -d tidemark  # 아무 psql/libpq 클라이언트 (loopback은 trust)
+
+# 비밀번호 인증으로 시작하려면 (loopback도 SCRAM-SHA-256)
+echo 'my-secret' > ~/pw
+./target/release/tidemark initdb -D ~/tidemarkdata -U admin --pwfile ~/pw --auth scram-sha-256
 ```
 
 - 데이터 디렉터리도 O_DIRECT가 되는 파일시스템이어야 한다 (/tmp가 tmpfs면 안 된다).
-- 설정은 `<dir>/tidemark.conf`(PG 형식)와 `-c 이름=값`. 외부 주소는 `listen_addresses`와 `allowed_clients`(IP/CIDR)를 둘 다 지정해야 접속된다.
+- 설정은 `<dir>/tidemark.conf`(PG 형식)와 `-c 이름=값`. 외부 접속은 `listen_addresses`와 `<dir>/access.conf` 규칙이 함께 허용해야 된다.
+- 사용자: initdb의 `-U`(기본 $USER)가 부트스트랩 superuser, `--pwfile`의 첫 줄이 그 비밀번호(SCRAM verifier로 저장). 나머지는 SQL로 `CREATE USER bob PASSWORD '...'`, `ALTER ROLE bob SUPERUSER`, `DROP ROLE bob` (superuser만). 테이블 권한(GRANT)은 없다: 로그인한 사용자는 모든 테이블을 쓸 수 있다.
+- `access.conf`: 한 줄에 `<사용자|all> <IP|CIDR|loopback|all> <trust|scram-sha-256|reject>`, 위에서부터 첫 일치. 기본은 `all loopback trust`, `all all scram-sha-256`. 파일을 고치면 다음 접속부터 반영된다(재시작·reload 없음; 틀린 새 버전은 서버 로그에 남기고 이전 규칙 유지).
+- 25번 이전에 만든 데이터 디렉터리는 sys_user가 없어 기동할 수 없다: initdb를 다시 한다. 예전 `allowed_clients` 설정이 tidemark.conf에 있으면 지운다(알 수 없는 설정으로 기동 오류).
 - 종료는 Ctrl+C 또는 `kill -TERM <pid>` (세션에 57P01을 보내고 체크포인트 후 종료).
-- 실제 psql로 서버를 확인하는 테스트: `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
+- 아래 절들의 `tidemark_base_backup()`·`pg_switch_wal()`은 superuser만 부를 수 있고, 다른 호스트에서 붙는 psql은 기본 규칙(`all all scram-sha-256`)에 따라 비밀번호가 있는 사용자여야 한다.
+- 실제 psql로 서버를 확인하는 테스트 (SCRAM 로그인, 사용자 생성·권한 포함): `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
 ## WAL 아카이브, 베이스 백업, 시점 복구 (DESIGN r16, r17)
 

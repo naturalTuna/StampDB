@@ -1,5 +1,6 @@
-//! The server with a real psql (libpq), simple and extended protocol.
-//! Ignored by default: run with the path of a PostgreSQL 18 psql, e.g.
+//! The server with a real psql (libpq): SCRAM-SHA-256 login, simple and
+//! extended protocol, role management. Ignored by default: run with the
+//! path of a PostgreSQL 18 psql, e.g.
 //! `TIDEMARK_PSQL=$HOME/pg18/bin/psql cargo test --test psql -- --ignored`.
 
 use std::io::Write;
@@ -14,7 +15,52 @@ SELECT id, owner, bal + $1 AS more FROM acct WHERE id >= $2 ORDER BY id \bind 10
 SELECT owner FROM acct WHERE id = $1 \parse q1
 \bind_named q1 2 \g
 SELECT current_user, current_database();
+CREATE USER bob PASSWORD 'b0b-secret';
 ";
+
+/// Runs `script` through psql as `user` with `password`; returns the
+/// non-empty stdout lines and stderr.
+fn run_psql(
+    psql: &str,
+    port: &str,
+    user: &str,
+    password: &str,
+    script: &str,
+) -> (Vec<String>, String) {
+    let mut child = Command::new(psql)
+        .args([
+            "-X",
+            "-A",
+            "-t",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            port,
+            "-U",
+            user,
+            "-d",
+            "shop",
+        ])
+        .env("PGPASSWORD", password)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let lines = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    (lines, String::from_utf8_lossy(&out.stderr).into_owned())
+}
 
 #[test]
 #[ignore = "needs TIDEMARK_PSQL"]
@@ -25,9 +71,20 @@ fn psql_session() {
     let bin = env!("CARGO_BIN_EXE_tidemark");
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let data = dir.path().join("data");
+    let pwfile = dir.path().join("pw");
+    std::fs::write(&pwfile, "al1ce-secret\n").unwrap();
     assert!(
         Command::new(bin)
-            .args(["initdb", "-D"])
+            .args([
+                "initdb",
+                "-U",
+                "alice",
+                "--auth",
+                "scram-sha-256",
+                "--pwfile"
+            ])
+            .arg(&pwfile)
+            .arg("-D")
             .arg(&data)
             .status()
             .unwrap()
@@ -56,52 +113,47 @@ fn psql_session() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut child = Command::new(&psql)
-        .args([
-            "-X",
-            "-A",
-            "-t",
-            "-h",
-            "127.0.0.1",
-            "-p",
-            &port,
-            "-U",
-            "alice",
-            "-d",
-            "shop",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(SCRIPT.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let (alice, alice_err) = run_psql(&psql, &port, "alice", "al1ce-secret", SCRIPT);
+    let (bob, bob_err) = run_psql(
+        &psql,
+        &port,
+        "bob",
+        "b0b-secret",
+        "SELECT current_user, owner FROM acct ORDER BY id;\nDROP ROLE alice;\n",
+    );
+    let (_, wrong_err) = run_psql(&psql, &port, "bob", "wrong", "SELECT 1;\n");
+    let (_, ghost_err) = run_psql(&psql, &port, "ghost", "wrong", "SELECT 1;\n");
     let _ = Command::new("kill")
         .args(["-TERM", &server.id().to_string()])
         .status();
     assert!(server.wait().unwrap().success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
-        stdout.lines().filter(|l| !l.is_empty()).collect::<Vec<_>>(),
+        alice,
         [
             "CREATE TABLE",
             "INSERT 0 2",
             "1|kim|1100",
             "2|lee|1050",
             "lee",
-            "alice|shop"
+            "alice|shop",
+            "CREATE ROLE"
         ],
-        "stderr: {stderr}"
+        "stderr: {alice_err}"
     );
     assert!(
-        stderr.contains("violates check constraint \"acct_bal_check\""),
-        "{stderr}"
+        alice_err.contains("violates check constraint \"acct_bal_check\""),
+        "{alice_err}"
     );
+    assert_eq!(bob, ["bob|kim", "bob|lee"], "stderr: {bob_err}");
+    assert!(
+        bob_err.contains("permission denied to drop role"),
+        "{bob_err}"
+    );
+    // A wrong password and an unknown user fail the same way.
+    for err in [wrong_err, ghost_err] {
+        assert!(
+            err.contains("password authentication failed for user"),
+            "{err}"
+        );
+    }
 }

@@ -1,13 +1,13 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-11 (25번 진행 중: 4/5 단위)
+마지막 갱신: 2026-12-11 (25번 완료)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
-| 로드맵 이후 항목(23~29번) 7개 중 완료 | 2개 (23번 NUMERIC, 24번 묵시적 트랜잭션); 25번 4/5 단위 |
+| 로드맵 이후 항목(23~29번) 7개 중 완료 | 3개 (23번 NUMERIC, 24번 묵시적 트랜잭션, 25번 SCRAM 인증) |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -19,7 +19,7 @@
 
 작업 트리는 깨끗하고 모든 작업이 커밋되어 있다. 새 VM이나 새 세션에서는 이 절부터 읽는다 (환경 준비는 `docs/SETUP.md`).
 
-0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → **25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(다음)** → 26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE → 27 문장 취소 + statement_timeout → 28 패키징 → 29 비교 벤치마크. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
+0. **방향 (2026-12-09, 사용자)**: PG를 Rust로 다시 만드는 것이 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 장단점을 비교하는 것이 목표다. 그에 맞춰 로드맵 이후 순서를 24~29번으로 정했다(DESIGN r32 tasks): 24 묵시적 트랜잭션(완료) → 25 SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙(완료) → **26 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE(다음)** → 27 문장 취소 + statement_timeout → 28 패키징 → 29 비교 벤치마크. pg_catalog 호환은 GUI 도구 호환이 필요해질 때 다시 본다.
 1. **로드맵 22개 항목 완료.** 마지막 항목인 3단계 22번(writer 장애 시 reader 승격)은 아래 "완료: 3단계 22번"에 있다. 다음 작업은 정해져 있지 않다: 사용자가 정한다(후보: 아래 한계 중 고를 것, open_questions, docs/notes.md의 미결).
 2. 사용자가 할 일: `CLAUDE.md`의 "현재 단계" 줄 갱신 (아직 16번으로 적혀 있다; 22번까지 끝났다).
 3. (해소) DESIGN 반영: 18번 세부는 r26, 19번은 r27, 20번은 r28, 21번은 r29, 22번은 r30 (2026-12-09). `docs/notes.md`에는 pg_stat_replication에서 reader를 구분하는 방법 하나가 미결로 남았다.
@@ -28,9 +28,9 @@
    2026-12-09 25번 3단위 확인 중 전체 `cargo test` 5회 중 1회에서 테스트 하나가 실패했다(이름은 기록하지 못함; 나머지 4회 통과). 다시 보이면 이름을 기록한다.
 6. 원격 저장: 커밋은 사용자가 `git push origin main`으로 올린다 (세션에서 직접 push하지 않는다). `git status -sb`의 "앞에: N"이 0이 아니면 아직 올라가지 않은 것이다.
 
-## 진행 중: 25번 (SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙)
+## 완료: 25번 (SCRAM-SHA-256 인증 + 사용자 카탈로그 + 접속 규칙)
 
-설계는 docs/notes.md "Step 25 design" (추천대로 정함; DESIGN [인증과 접속] 반영은 사용자 확인 뒤).
+설계는 DESIGN r33 ([인증과 접속], [서버 실행]).
 
 완료한 단위:
 - auth: 새 모듈 `auth` — `base64`(RFC 4648, 정규형만 받음), `scram`(PBKDF2-HMAC-SHA256, PG 형식 verifier `SCRAM-SHA-256$iter:salt$StoredKey:ServerKey`의 생성·파싱, 서버 쪽 교환 `ServerExchange`(gs2 `n`/`y`만, `p`는 거절, authzid 거절, mock 교환), 테스트·도구용 `Client`), `random_bytes`(/dev/urandom). 테스트: RFC 7677 벡터(서버·클라이언트), PG 18이 만든 verifier와 같은 값, 틀린 비밀번호·mock·변조된 메시지.
@@ -41,8 +41,9 @@
 
 - server: 접속 규칙 파일 `<dir>/access.conf`(새 모듈 `server::access`: `<user|all> <IP|CIDR|loopback|all> <trust|scram-sha-256|reject>`, 첫 일치, 일치 없음·reject는 28000 "no access.conf entry for ..."/"access.conf rejects connection for ..."), `allowed_clients` 설정 제거(기존 파일에 있으면 알 수 없는 설정으로 기동 오류). 파일은 접속마다 mtime+크기를 보고 바뀌었으면 다시 읽고, 틀린 새 버전은 로그 후 이전 규칙 유지(파일 없음도 같음). 기동 시 파일이 없거나 틀리면 기동 오류. writer·reader 모두 데이터 디렉터리의 파일(reader는 writer와 같은 디렉터리라 같은 규칙). startup: trust는 사용자 존재(28000 role does not exist)·LOGIN(28000 not permitted to log in) 검사, scram은 SASL 교환(SCRAM-SHA-256만 제시), 없는 사용자·비밀번호 없는 사용자는 mock 교환(프로세스별 비밀)으로 틀린 비밀번호와 같은 28P01, 이유는 서버 로그에만. 인증 뒤 max_connections 검사(PG처럼). is_superuser를 실제 값으로 보고. 클라이언트가 비밀번호 요청에서 끊으면(psql) 조용히 끝. `initdb --auth trust|scram-sha-256`(기본 trust, scram은 --pwfile 필요)이 기본 access.conf(`all loopback <auth>`, `all all scram-sha-256`)를 씀. 베이스 백업이 access.conf도 복사(복원한 디렉터리가 기동 가능하도록). 대기 사본(standby)은 어차피 모든 클라이언트를 57P03으로 거절하므로 규칙을 읽지 않음. 테스트: access 단위 4개(첫 일치, 기본 파일, 틀린 줄, 다시 읽기·오류 시 유지), 통합 2개(SCRAM 성공·실패·mock·NOLOGIN·중도 종료, 규칙 reject·일치 없음·편집 반영·틀린 편집 유지), 바이너리 테스트는 `-U tester`.
 
-남은 단위:
-5. 실제 psql 확인, docs/SETUP.md, DESIGN 반영 제안.
+- (이 문서와 같은 커밋) 확인과 문서: 실제 psql 테스트(tests/psql.rs)를 `initdb -U alice --pwfile --auth scram-sha-256`으로 바꿔 libpq의 SCRAM 교환, CREATE USER 후 그 사용자로 로그인, 일반 사용자의 DROP ROLE 거절(42501), 틀린 비밀번호와 없는 사용자가 같은 28P01인지 확인(통과). docs/SETUP.md 서버 절에 사용자, access.conf, 기존 데이터 디렉터리(initdb 다시) 안내.
+
+남은 단위: 없음. 남은 한계: SASLprep 없음(비ASCII 비밀번호), 테이블 권한(GRANT) 없음, TLS 없음(SCRAM이 비밀번호는 보호하지만 내용은 평문), 비밀번호 만료(VALID UNTIL)·접속 수 제한 없음, 카탈로그 업그레이드 경로 없음.
 
 ## 완료한 단계
 
@@ -57,6 +58,7 @@
 | 2-17 | sync / sync_strict 복제 모드: 커밋의 대기 사본 flush 대기, sync의 강등과 복귀, sync_strict의 차단, pg_stat_replication.sync_state | `7ef33b5` |
 | 2-16 | 수동 전환 + timeline: history 파일, history를 따르는 WAL 읽기·쓰기, `tidemark promote`, 새 timeline을 따라가는 대기 사본, `make-standby` | `8b12619`..`421fe15` |
 | 2-15 | WAL 전송 + 대기 사본 재생(async): 세그먼트 hold와 WAL 바이트 읽기/이어 붙이기, 복제 프레임과 HMAC 상호 인증, WAL sender(주소 검사, max_wal_senders, keepalive/피드백, 연결 중 hold, timeout, 종료 시 남은 WAL), 운영 노드 복제 설정, WAL 수신기(재접속), 대기 사본 모드(control 복구 요청 Standby, 재생 스레드), restartpoint(next_oid/next_xid 포함), `restore --standby`와 대기 사본 기동(57P03 거절), pg_stat_replication, 두 프로세스 통합 테스트 | `0ca92cd`..(이 커밋) |
+| 25 | SCRAM-SHA-256 인증: auth 모듈(base64, PBKDF2, PG 형식 verifier, 서버 교환), sys_user와 부트스트랩 superuser, CREATE/ALTER/DROP ROLE·USER와 superuser 검사, access.conf(첫 일치, 자동 다시 읽기), mock 교환으로 사용자 이름 숨김, 실제 psql 확인 | `3d27943`..(이 커밋) |
 | 2-14 | WAL 아카이브 + 백업 + PITR: 세그먼트 전환(SWITCH, pg_switch_wal), 커밋 시각 기록, control v2(백업 끝, 복구 요청), 아카이브 디렉터리와 archiver 스레드(내용 비교로 충돌 검출, r17), 아카이브 복구(목표 LSN/xid/시각/끝, 일관 지점, 새 timeline 분기), 서버 쪽 베이스 백업(tidemark_base_backup), `tidemark restore`, 이름 변경(mydb → Tidemark, r18), 바이너리 PITR 통합 테스트 | `0fc3c57`..(이 커밋) |
 | 1-13 | 서버: 설정(tidemark.conf, -c, 단위, 검증), pgwire 코덱만 쓰는 동기 프로토콜 루프(세션당 스레드, startup/SSL 거절/3.0 협상/trust, simple query, extended query 텍스트·바이너리·max_rows, Sync까지 오류 복구), allowed_clients·max_connections, SET/SHOW/RESET, version()/current_user 등, pg_stat_activity·pg_locks, 파라미터 리터럴 치환과 Describe, `tidemark initdb/server` 바이너리, SIGTERM 종료(57P01 + 체크포인트), 자체 stderr 로그, 통합 테스트(자체 클라이언트, 바이너리, 실제 psql) | `b83878a`..(이 커밋) |
 | 1-12 | 테이블 통계 + autovacuum: stats 모듈(메모리 카운터, 트랜잭션 종료 시 pgstat 규칙으로 반영, 시스템 테이블 포함), prune의 live/recently dead 집계, SQL VACUUM [테이블](25001, 테이블별 트랜잭션), autovacuum 스레드(50 + 0.2 × live 임계식, lock 즉시 실패 시 건너뜀, 삭제된 테이블 통계 정리), pg_stat_user_tables 가상 뷰, 동시 DML + 크래시 통합 테스트 | `ee55ba0`..`4206b10` |
@@ -68,7 +70,7 @@
 | 1-6 | 트랜잭션 + MVCC + lock manager: TxnId/ProcArray/스냅샷/trait, CLOG(버퍼 풀 relation)와 커밋·abort WAL, 가시성 판단(스냅샷 우선), PG 8모드 lock manager, deadlock 검출, lock_timeout, Transaction(RC/SI), heap MVCC DML(TM_Result, xid 대기, SI 직렬화 오류, 갱신 체인), 가시 스캔과 hint 일괄 설정, 격리 수준 시나리오 테스트 | `0ecc010`..(이 커밋) |
 | 1-5 | WAL + 복구: 레코드 형식, 세그먼트/control 파일, FPW, hint FPI, WAL-before-data, heap/btree physiological 로깅과 redo, INCOMPLETE_SPLIT 마무리, 복구, 체크포인트, pending sync, 체크포인트 스레드, bgwriter, 세그먼트 삭제, kill -9 테스트 | `1f9ca23`..`a9432b5` |
 
-DESIGN.md 변경 이력: r3(블록 크기 sysfs, CRC32C, sync 토큰) / r4(hint bit 설정 방식, cmin/cmax, 패딩 없음, NUMERIC·타입 OID) / r5(B+Tree 키·TID·NULL·split) / r6(WAL 방식, abort 정책, control 파일, 세그먼트, kill -9 테스트) / r7(CLOG, lock 모드, 행 대기, xid 발급 시점, 동기 커밋, SAVEPOINT 제외) / r8(vacuum horizon, ShareUpdateExclusive, 메모리 FSM, B+Tree 페이지 삭제 범위) / r9(트랜잭션 DDL) / r10(카탈로그 이름·캐시 없음·relname unique·부트스트랩 xid·pending deletes·OID·CREATE INDEX lock) / r11(SQL 범위, 규칙 기반 플래너, 메모리 내 처리, 타입 규칙과 NUMERIC 전 처리, 출력 형식, 세션 규칙, sqllogictest용 PG) / r12(sys_constraint, CHECK·DEFAULT 텍스트 저장, PK 구성, 10단계 범위) / r13(키 잠금, FK 검사 방식, CASCADE/SET NULL/SET DEFAULT를 open_questions에서 이동) / r14(테이블 통계, VACUUM 명령, autovacuum, pg_stat_user_tables, 플래너 통계 제외) / r15(서버 실행·설정, 프로토콜 범위, 접속 제어, 세션 설정, 통계 뷰, 종료, 로그) / r16(채널 인증 결정, 세그먼트 전환, 아카이브, 베이스 백업, 복원과 PITR, 커밋 시각) / r17(아카이브 세그먼트 내용 비교) / r18(이름 Tidemark) / r19(WAL 스트리밍 복제 채널·sender·대기 사본 모드·restartpoint) / r20(대기 사본 기동·클라이언트 거절·설정) / r21(pg_stat_replication, 뒤처진 대기 사본) / r22(수동 전환과 timeline) / r23(승격 세부: 대기 조건, 남은 promote 파일, 목표 timeline 고정, 일관 지점 전 거절) / r24(복제 모드와 sync/sync_strict 세부) / r25(fencing과 자동 전환) / r26(witness 프로토콜과 노드 동작) / r27(reader 노드) / r28(flush 제약과 reader 지연 한도) / r29(reader 스냅샷, xmin 피드백, 복구 충돌) / r30(reader 승격) / r31(NUMERIC 세부).
+DESIGN.md 변경 이력: r3(블록 크기 sysfs, CRC32C, sync 토큰) / r4(hint bit 설정 방식, cmin/cmax, 패딩 없음, NUMERIC·타입 OID) / r5(B+Tree 키·TID·NULL·split) / r6(WAL 방식, abort 정책, control 파일, 세그먼트, kill -9 테스트) / r7(CLOG, lock 모드, 행 대기, xid 발급 시점, 동기 커밋, SAVEPOINT 제외) / r8(vacuum horizon, ShareUpdateExclusive, 메모리 FSM, B+Tree 페이지 삭제 범위) / r9(트랜잭션 DDL) / r10(카탈로그 이름·캐시 없음·relname unique·부트스트랩 xid·pending deletes·OID·CREATE INDEX lock) / r11(SQL 범위, 규칙 기반 플래너, 메모리 내 처리, 타입 규칙과 NUMERIC 전 처리, 출력 형식, 세션 규칙, sqllogictest용 PG) / r12(sys_constraint, CHECK·DEFAULT 텍스트 저장, PK 구성, 10단계 범위) / r13(키 잠금, FK 검사 방식, CASCADE/SET NULL/SET DEFAULT를 open_questions에서 이동) / r14(테이블 통계, VACUUM 명령, autovacuum, pg_stat_user_tables, 플래너 통계 제외) / r15(서버 실행·설정, 프로토콜 범위, 접속 제어, 세션 설정, 통계 뷰, 종료, 로그) / r16(채널 인증 결정, 세그먼트 전환, 아카이브, 베이스 백업, 복원과 PITR, 커밋 시각) / r17(아카이브 세그먼트 내용 비교) / r18(이름 Tidemark) / r19(WAL 스트리밍 복제 채널·sender·대기 사본 모드·restartpoint) / r20(대기 사본 기동·클라이언트 거절·설정) / r21(pg_stat_replication, 뒤처진 대기 사본) / r22(수동 전환과 timeline) / r23(승격 세부: 대기 조건, 남은 promote 파일, 목표 timeline 고정, 일관 지점 전 거절) / r24(복제 모드와 sync/sync_strict 세부) / r25(fencing과 자동 전환) / r26(witness 프로토콜과 노드 동작) / r27(reader 노드) / r28(flush 제약과 reader 지연 한도) / r29(reader 스냅샷, xmin 피드백, 복구 충돌) / r30(reader 승격) / r31(NUMERIC 세부) / r32(로드맵 이후 항목, 묵시적 트랜잭션) / r33(SCRAM 인증, sys_user, access.conf).
 
 ## 모듈 지도
 
@@ -83,7 +85,8 @@ src/lock      lock manager (PG 8모드, FIFO, xid 대기, deadlock 검출, lock_
 src/stats     테이블 통계 (메모리 카운터, 트랜잭션별 집계 반영, vacuum 결과)
 src/vacuum    수동 VACUUM 진입점 (prune → 인덱스 bulk delete → UNUSED → 빈 leaf 삭제)
 src/catalog   시스템 카탈로그 (schema, initdb, 조회, CREATE/DROP TABLE/INDEX, 인덱스 유지)
-src/server    config(tidemark.conf), conn(프로토콜 루프), log, 리스너와 종료 (mod.rs); src/main.rs는 tidemark 바이너리
+src/auth      base64, scram(PBKDF2, verifier, ServerExchange, 테스트용 Client), random_bytes
+src/server    config(tidemark.conf), access(access.conf 규칙), conn(프로토콜 루프, 인증), log, 리스너와 종료 (mod.rs); src/main.rs는 tidemark 바이너리
 src/sql       error(SQLSTATE), datum(텍스트 입출력), expr(식 평가), binder, plan, planner, exec(Volcano), session(트랜잭션 블록, DML),
               writer(행 쓰기: 제약, 인덱스, FK와 연쇄 동작), ri(FK 검사와 키 잠금), autovacuum(백그라운드 스레드), sysviews(pg_stat_*, pg_locks), settings(SET/SHOW), activity(세션 목록), params(프로토콜 파라미터)
 src/wal       record, log(WAL 쓰기/읽기), control, recovery(Engine, initdb, checkpoint, 아카이브 복구), archive(아카이브 디렉터리), background
@@ -95,7 +98,7 @@ tests/        O_DIRECT 통합 테스트, WAL, 버퍼 풀 스트레스, kill -9, 
 docs/         SETUP.md(환경), PROGRESS.md(이 문서), notes.md(구현 중 미결 사항)
 ```
 
-테스트: 522개 통과 (단위·통합·sqllogictest 9개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
+테스트: 528개 통과 (단위·통합·sqllogictest 9개 파일), ignored 2개 (PG 기대값 생성, 실제 psql로 서버 확인).
 
 ## 완료: 2단계 16번 (수동 전환 + timeline)
 

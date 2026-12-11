@@ -4,6 +4,10 @@
 decisions의 변경은 채팅 리뷰를 거친 뒤에만 반영하고, 반영 시 아래 변경 이력에 남긴다.
 
 ## 변경 이력
+- r33 (2026-12-11)
+  - [수정] [인증과 접속]: "trust만"과 allowed_clients(r15)를 SCRAM-SHA-256 인증, 사용자 카탈로그 sys_user, ROLE/USER DDL과 superuser 검사, 접속 규칙 파일 access.conf로 대체 (25단계; 구현 중 추천대로 정함, docs/notes.md에서 이동). PG(pg_authid + pg_hba.conf), Oracle(데이터 사전 사용자 + listener valid node checking), MySQL(user@host 계정)과 비교.
+  - [수정] [서버 실행]: 설정에서 allowed_clients 제거, initdb에 -U/--pwfile/--auth와 기본 access.conf.
+  - r15의 접속 제어 항목은 이 개정으로 대체된다.
 - r32 (2026-12-09)
   - [추가] tasks에 로드맵 이후 항목 24~29번(사용자 지시: PG 복제가 아니라 자체 DB를 서비스 수준으로 만들고 상용·오픈소스 DB와 비교하는 방향): 묵시적 트랜잭션, SCRAM-SHA-256 인증, 카탈로그 조회 뷰 + SHOW TABLES/DESCRIBE, 문장 취소 + statement_timeout, 패키징, 비교 벤치마크.
   - [수정] [프로토콜]: 블록 밖의 문장은 메시지 그룹(simple query 메시지 하나, extended는 Sync까지) 단위의 묵시적 트랜잭션을 공유한다 (24단계, PG와 같음). 이전의 "Execute마다 자동 커밋"을 대체.
@@ -208,22 +212,30 @@ PostgreSQL과 Oracle의 아키텍처를 개념 수준에서 이해하고 있다
 - SQL은 PG 문법의 부분집합. 파싱은 sqlparser(PostgreSQL dialect), 바인더/플래너/실행기는 직접 구현.
 - 실행 모델은 Volcano(iterator)로 시작.
 
-[인증과 접속]
-- 인증은 trust만 지원한다.
-- 기본 수신 주소는 localhost로 한다. 외부 접속은 설정 파일에 허용 IP 목록을 명시한 경우에만 받는다.
-  근거: trust는 비밀번호 없이 접속을 허용하므로, 모든 인터페이스에서 수신하면 네트워크상의 누구나 접속할 수 있다.
-- 접속 판단(r15): loopback 주소의 접속은 항상 받는다. 그 밖의 주소는 allowed_clients(쉼표로 구분한 IP 또는 CIDR)에 맞을 때만 받고, 아니면 FATAL 28000 (PG의 "no pg_hba.conf entry")으로 끊는다.
-  listen_addresses가 loopback이 아닌데 allowed_clients가 비어 있으면 기동 시 경고한다 (모든 외부 접속이 거부된다).
-- max_connections(기본 100)를 넘는 접속은 FATAL 53300 "sorry, too many clients already".
-- 데이터베이스 이름은 하나의 클러스터에 하나뿐이라 startup의 database 값은 검사하지 않는다 (current_database()가 그 값을 돌려준다). user도 검사하지 않는다 (trust).
-- 복제·witness 채널의 인증(r16): 노드 간 연결(WAL 스트림, 승격 명령, witness 통신)은 공유 비밀 기반 HMAC-SHA256 챌린지-응답 + IP 목록으로 인증한다. 클라이언트 접속(trust)과는 별개다.
+[인증과 접속] (r33, 25단계에서 r15의 trust + allowed_clients를 대체)
+- 클라이언트 인증은 SCRAM-SHA-256(RFC 5802/7677)만 지원한다. TLS가 없으므로 채널 바인딩(-PLUS)은 없다: gs2 플래그 `n`/`y`는 받고 `p`와 authzid는 거절한다. MD5와 평문 비밀번호 방식은 없다.
+  근거: SCRAM은 평문 연결에서도 비밀번호를 보내지 않고 서버 저장값(verifier)이 유출돼도 바로 로그인에 쓰이지 않는다. MD5는 PG에서도 폐지 예정이다.
+  한계: SASLprep을 하지 않는다. libpq는 비밀번호를 SASLprep하므로 NFKC로 바뀌는 비ASCII 비밀번호는 맞지 않는다 (ASCII는 정확). 전송 내용은 암호화되지 않는다.
+- 저장 형식은 PG와 같은 `SCRAM-SHA-256$<iter>:<salt b64>$<StoredKey b64>:<ServerKey b64>`, 4096회, 16바이트 salt (PG 기본값). PG와 verifier를 그대로 옮길 수 있다. PASSWORD 문자열이 이미 verifier 형식이면 그대로 저장한다 (PG와 같음). 난수는 /dev/urandom.
+- 모듈 `auth`(최상위, sql과 server가 함께 씀): base64, PBKDF2-HMAC-SHA256, verifier, 서버 쪽 교환.
+- 사용자 카탈로그 `sys_user`(rel 1260, PG pg_authid의 OID): oid, usename, usesuper, usecanlogin, passwd(NULL = 비밀번호 없음), usename unique 인덱스(2676). initdb가 부트스트랩 superuser(oid 10, PG와 같음)를 `--username`(기본 $USER, 없으면 `tidemark`)으로 만들고 비밀번호는 `--pwfile`의 첫 줄. 부트스트랩 사용자는 삭제할 수 없다.
+  기존 데이터 디렉터리에는 sys_user가 없다: initdb를 다시 한다 (카탈로그 업그레이드 경로 없음).
+- SQL: CREATE ROLE/USER(USER는 LOGIN 포함), ALTER ROLE/USER(PASSWORD, SUPERUSER, LOGIN), DROP ROLE/USER [IF EXISTS]. 역할 관리는 superuser만(42501), 일반 사용자는 자기 비밀번호만 바꿀 수 있다. 현재 사용자 DROP은 거절(PG 문구). tidemark_base_backup()과 pg_switch_wal()은 superuser만.
+  GRANT/객체 권한은 없다: 로그인한 역할은 모든 DML/DDL을 할 수 있다 (비교점: PG는 객체별 ACL). superuser 여부는 캐시 없이 문장의 트랜잭션에서 조회한다.
+- 접속 규칙 파일 `<dir>/access.conf`: 한 줄에 `<user|all> <address|all|loopback> <trust|scram-sha-256|reject>`, 위에서부터 첫 일치, 일치 없음은 FATAL 28000. mtime이 바뀌면 다음 접속 때 다시 읽는다 (reload 신호 없음); 틀린 새 버전은 로그를 남기고 이전 규칙을 유지한다. 기동 시 파일이 없거나 틀리면 기동 오류.
+  initdb는 `all loopback trust`, `all all scram-sha-256`을 쓰고, `initdb --auth scram-sha-256`(--pwfile 필요)이면 loopback도 scram이다. 베이스 백업은 access.conf도 복사한다. reader는 writer와 같은 디렉터리의 규칙을 쓴다.
+- 접속 처리: trust에서는 사용자가 있고 LOGIN이어야 한다 (28000 `role "x" does not exist` / `role "x" is not permitted to log in`). scram에서 없는 사용자나 비밀번호 없는 사용자는 mock 교환(프로세스별 비밀에서 만든 salt)을 거쳐 틀린 비밀번호와 같은 28P01 `password authentication failed for user "x"`로 끝난다 (사용자 이름이 드러나지 않음). 이유는 서버 로그에만 남긴다. is_superuser와 session_authorization은 실제 역할을 보고한다.
+- 기본 수신 주소는 localhost.
+- max_connections(기본 100)를 넘는 접속은 인증 뒤에 FATAL 53300 "sorry, too many clients already" (PG와 같음).
+- 데이터베이스 이름은 하나의 클러스터에 하나뿐이라 startup의 database 값은 검사하지 않는다 (current_database()가 그 값을 돌려준다).
+- 복제·witness 채널의 인증(r16): 노드 간 연결(WAL 스트림, 승격 명령, witness 통신)은 공유 비밀 기반 HMAC-SHA256 챌린지-응답 + IP 목록으로 인증한다. 클라이언트 접속 인증(SCRAM, r33)과는 별개다.
   근거: 승격 명령이 위조되면 split-brain으로 이어지므로 IP 목록만으로는 부족하다. mTLS는 TLS 의존성과 인증서 관리가 학습 범위에 비해 무겁다. 인증 단계를 연결 수립 직후의 독립된 단계로 두어 이후 TLS를 얹을 수 있게 한다.
   한계: 전송 내용은 암호화되지 않는다 (신뢰할 수 있는 네트워크 전제). 비밀값 배포·교체는 운영자가 한다. 구현은 첫 노드 간 채널이 생기는 15단계.
 
 [서버 실행] (r15)
-- 바이너리 `tidemark`: `tidemark initdb -D <dir>`(클러스터 생성 + 기본 tidemark.conf), `tidemark server -D <dir> [-c 키=값]...`. 인자 해석은 직접 구현한다 (의존성 없음).
+- 바이너리 `tidemark`: `tidemark initdb -D <dir> [-U 사용자] [--pwfile 파일] [--auth trust|scram-sha-256]`(클러스터 생성 + 부트스트랩 superuser + 기본 tidemark.conf와 access.conf, r33), `tidemark server -D <dir> [-c 키=값]...`. 인자 해석은 직접 구현한다 (의존성 없음).
 - 설정 파일 `<dir>/tidemark.conf`: PG 형식(`키 = 값`, `#` 주석, 작은따옴표 문자열, 단위 kB/MB/GB와 ms/s/min/h). 알 수 없는 키는 기동 오류. `-c`가 파일보다 우선한다.
-- 설정과 기본값: listen_addresses='localhost', port=5432, allowed_clients='', max_connections=100, shared_buffers=128MB(8kB 페이지 수로 환산, 단위 없으면 페이지 수),
+- 설정과 기본값: listen_addresses='localhost', port=5432, max_connections=100, shared_buffers=128MB(8kB 페이지 수로 환산, 단위 없으면 페이지 수),
   lock_timeout=0, deadlock_timeout=1s, max_key_locks=1000000, autovacuum=on, autovacuum_naptime=60s, autovacuum_vacuum_threshold=50, autovacuum_vacuum_scale_factor=0.2,
   checkpoint_timeout=5min, max_wal_size=256MB(체크포인트 유발 WAL 양), bgwriter_delay=200ms, bgwriter_lru_maxpages=100.
 - 기동 시 shared_buffers ≥ max_connections × 16 + 64 페이지를 검사한다 (세션당 동시 pin 상한 추정 16). 근거: clock-sweep의 give-up 규칙은 pool이 동시 pin 수보다 충분히 커야 한다 (docs/notes.md).
