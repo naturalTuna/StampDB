@@ -14,7 +14,7 @@
 //! 6. write a control file that points at the checkpoint of step 2 and
 //!    carries the backup's end, so starting on the copy is an archive
 //!    recovery that must pass the end;
-//! 7. copy `tidemark.conf` and write `backup_label` (for people; its presence
+//! 7. copy `tidemark.conf` and `access.conf` and write `backup_label` (for people; its presence
 //!    also marks the backup as complete).
 //!
 //! PostgreSQL's `pg_backup_start`/`pg_backup_stop` add a backup-end WAL
@@ -39,6 +39,8 @@ use crate::wal::{ControlFile, Engine, RecoveryError, WalError};
 pub const LABEL_FILE: &str = "backup_label";
 /// The server configuration file copied into a backup.
 pub const CONFIG_FILE: &str = "tidemark.conf";
+/// The client access rules, copied from beside the configuration file.
+pub const ACCESS_FILE: &str = crate::server::access::ACCESS_FILE;
 
 /// Pages copied per read.
 const CHUNK_PAGES: usize = 32;
@@ -138,7 +140,8 @@ impl BaseBackups {
     }
 
     /// Writes a base backup into the new directory `root/label`; `conf` is
-    /// the configuration file to include, if any. On failure the partial
+    /// the configuration file to include, if any, with the access rules
+    /// file in its directory. On failure the partial
     /// directory is removed.
     pub fn run(
         &self,
@@ -186,6 +189,14 @@ fn check_label(label: &str) -> Result<()> {
     }
 }
 
+fn copy_file(src: &Path, dst: &Path) -> Result<()> {
+    fs::copy(src, dst).map_err(io_err("copy configuration file", src))?;
+    fs::File::open(dst)
+        .and_then(|f| f.sync_all())
+        .map_err(io_err("sync", dst))?;
+    Ok(())
+}
+
 fn write_backup(
     engine: &Engine,
     path: &Path,
@@ -195,11 +206,11 @@ fn write_backup(
     let target = Arc::new(LocalDirBackend::open(path)?);
     let info = copy_cluster(engine, target)?;
     if let Some(conf) = conf {
-        let dst = path.join(CONFIG_FILE);
-        fs::copy(conf, &dst).map_err(io_err("copy configuration file", conf))?;
-        fs::File::open(&dst)
-            .and_then(|f| f.sync_all())
-            .map_err(io_err("sync", &dst))?;
+        copy_file(conf, &path.join(CONFIG_FILE))?;
+        let access = conf.with_file_name(ACCESS_FILE);
+        if access.exists() {
+            copy_file(&access, &path.join(ACCESS_FILE))?;
+        }
     }
     let text = format!(
         "label: {label}\n\

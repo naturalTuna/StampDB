@@ -318,7 +318,7 @@ impl Drop for WalSenders {
 }
 
 /// Whether a standby at `ip` may connect: loopback always, others when
-/// listed (like allowed_clients, DESIGN r15).
+/// listed in allowed_standbys (DESIGN r16).
 fn allowed(cfg: &SenderConfig, ip: IpAddr) -> bool {
     canonical(ip).is_loopback() || cfg.allowed.iter().any(|c| c.contains(ip))
 }

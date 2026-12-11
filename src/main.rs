@@ -1,7 +1,7 @@
 //! `tidemark`: one binary with subcommands (DESIGN r15).
 //!
 //! ```text
-//! tidemark initdb -D <dir> [-U <user>] [--pwfile <file>]
+//! tidemark initdb -D <dir> [-U <user>] [--pwfile <file>] [--auth <method>]
 //! tidemark server -D <dir> [-c name=value]...
 //! tidemark server -D <dir> --role reader [--config <file>] [-c name=value]...
 //! tidemark restore -B <backup> -D <dir> [--archive <dir>]
@@ -54,6 +54,7 @@ use tidemark::replication::attach::ReaderLink;
 use tidemark::replication::auth::read_secret_file;
 use tidemark::replication::receiver::{ReceiverConfig, WalReceiver};
 use tidemark::replication::sender::{SenderConfig, WalSenders};
+use tidemark::server::access::{ACCESS_FILE, Access, Method};
 use tidemark::server::config::{CONFIG_FILE, Config, DEFAULT_FILE};
 use tidemark::server::log::log;
 use tidemark::server::{Server, socket_addrs};
@@ -72,10 +73,12 @@ const FENCE: FenceToken = FenceToken::new(1);
 
 const USAGE: &str = "\
 usage:
-  tidemark initdb -D <dir> [-U <user>] [--pwfile <file>]
+  tidemark initdb -D <dir> [-U <user>] [--pwfile <file>] [--auth trust|scram-sha-256]
                                             create a database cluster; its superuser is
                                             <user> (default: $USER), with the password on
-                                            the first line of <file> (default: none)
+                                            the first line of <file> (default: none);
+                                            --auth is the loopback method in access.conf
+                                            (default trust; others always need a password)
   tidemark server -D <dir> [-c name=value]...   run the server
   tidemark server -D <dir> --role reader [--config <file>] [-c name=value]...
                                             run a reader node on a running writer's
@@ -330,13 +333,14 @@ fn read_password_file(path: &Path) -> Result<String, String> {
 }
 
 fn initdb(args: &[String]) -> Result<(), String> {
-    let (mut dir, mut user, mut pwfile) = (None, None, None);
+    let (mut dir, mut user, mut pwfile, mut auth) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
             "-D" => &mut dir,
             "-U" | "--username" => &mut user,
             "--pwfile" => &mut pwfile,
+            "--auth" => &mut auth,
             other => return Err(format!("unexpected argument \"{other}\"\n{USAGE}")),
         };
         *slot = Some(
@@ -346,6 +350,18 @@ fn initdb(args: &[String]) -> Result<(), String> {
         );
     }
     let dir = PathBuf::from(dir.ok_or_else(|| format!("no data directory (-D)\n{USAGE}"))?);
+    let local = match auth.as_deref() {
+        None | Some("trust") => Method::Trust,
+        Some("scram-sha-256") if pwfile.is_some() => Method::Scram,
+        Some("scram-sha-256") => {
+            return Err("--auth scram-sha-256 needs a superuser password (--pwfile)".to_owned());
+        }
+        Some(other) => {
+            return Err(format!(
+                "invalid --auth \"{other}\": expected trust or scram-sha-256"
+            ));
+        }
+    };
     let user = tidemark::catalog::BootstrapUser {
         name: user.unwrap_or_else(default_user),
         password: pwfile
@@ -377,6 +393,11 @@ fn initdb(args: &[String]) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     std::fs::write(dir.join(CONFIG_FILE), DEFAULT_FILE)
         .map_err(|e| format!("could not write {CONFIG_FILE}: {e}"))?;
+    std::fs::write(
+        dir.join(ACCESS_FILE),
+        tidemark::server::access::default_file(local),
+    )
+    .map_err(|e| format!("could not write {ACCESS_FILE}: {e}"))?;
     println!(
         "database cluster created in {} (superuser \"{}\"{})",
         dir.display(),
@@ -556,6 +577,7 @@ fn make_standby(args: &[String]) -> Result<(), String> {
 /// WAL the reader still needs.
 fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(config, opts)?;
+    let access = load_access(dir)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
     let is_standby = Standby::requested(backend.clone(), Arc::new(FixedFence(FENCE)))
         .map_err(|e| e.to_string())?;
@@ -634,7 +656,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         },
     )
     .map_err(|e| format!("reader: {e}"))?;
-    let server = Server::bind(db.clone(), cfg).map_err(|e| e.to_string())?;
+    let server = Server::bind(db.clone(), cfg, access).map_err(|e| e.to_string())?;
     let halt = AtomicBool::new(false);
     let end = std::thread::scope(|s| {
         let watcher = s.spawn(|| {
@@ -725,7 +747,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         // The normal start: crash recovery of the shared storage, on the
         // same timeline, with this node's settings.
         let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
-        return primary(dir, backend, writer_cfg, Some(held));
+        return primary(dir, backend, writer_cfg, load_access(dir)?, Some(held));
     }
     drop(beats);
     log("LOG", None, "shutting down");
@@ -749,6 +771,7 @@ fn reader(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
 
 fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
     let cfg = load_config(config, opts)?;
+    let access = load_access(dir)?;
     let backend = Arc::new(LocalDirBackend::open(dir).map_err(|e| e.to_string())?);
     // A promote file from before this start is stale (PostgreSQL removes
     // its promote signal file at startup as well).
@@ -770,9 +793,14 @@ fn server(dir: &Path, config: &Path, opts: &[String]) -> Result<(), String> {
         // A promoted standby continues as a primary: its control file
         // now asks for a recovery to the end of the WAL, which the normal
         // start runs (DESIGN r22).
-        return primary(dir, backend, cfg, held);
+        return primary(dir, backend, cfg, access, held);
     }
-    primary(dir, backend, cfg, None)
+    primary(dir, backend, cfg, access, None)
+}
+
+/// The client access rules of the cluster in `dir`.
+fn load_access(dir: &Path) -> Result<Access, String> {
+    Access::load(&dir.join(ACCESS_FILE)).map_err(|e| e.to_string())
 }
 
 fn remove_promote_file(dir: &Path) -> Result<(), String> {
@@ -945,6 +973,7 @@ fn primary(
     dir: &Path,
     backend: Arc<LocalDirBackend>,
     cfg: Config,
+    access: Access,
     held: Option<Held>,
 ) -> Result<(), String> {
     let Some(Writer {
@@ -1046,7 +1075,7 @@ fn primary(
         // ones the witness promotes on its own (DESIGN r25).
         k.report_sync(Box::new(engine.wal().clone()));
     }
-    let server = Server::bind(db, cfg).map_err(|e| e.to_string())?;
+    let server = Server::bind(db, cfg, access).map_err(|e| e.to_string())?;
     log("LOG", None, "ready to accept connections");
     server.run(&STOP).map_err(|e| e.to_string())?;
     log("LOG", None, "shutting down");

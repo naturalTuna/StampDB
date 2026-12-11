@@ -1,13 +1,13 @@
 # 진행 상황
 
-마지막 갱신: 2026-12-09 (25번 진행 중: 3/5 단위)
+마지막 갱신: 2026-12-11 (25번 진행 중: 4/5 단위)
 
 ## 진행률
 
 | 기준 | 진행률 |
 |---|---|
 | 전체 로드맵 22개 항목 중 완료 | 22개 (100%) |
-| 로드맵 이후 항목(23~29번) 7개 중 완료 | 2개 (23번 NUMERIC, 24번 묵시적 트랜잭션); 25번 3/5 단위 |
+| 로드맵 이후 항목(23~29번) 7개 중 완료 | 2개 (23번 NUMERIC, 24번 묵시적 트랜잭션); 25번 4/5 단위 |
 | 3단계(공유 스토리지 다중 reader, 19~22번) 4개 중 완료 | 4개 (100%) |
 | 1단계(단일 노드, psql 접속까지) 13개 중 완료 | 13개 (100%) |
 | 2단계(복제와 백업, 14~18번) 5개 중 완료 | 5개 (100%) |
@@ -39,8 +39,9 @@
 
 - sql: CREATE ROLE/USER(USER는 LOGIN 포함; sqlparser가 PG 방언에서도 CREATE USER를 Snowflake 문법으로 읽어서 `session::parse`가 `CREATE USER`를 `parse_create_role` + LOGIN으로 읽는다), ALTER ROLE/USER(SUPERUSER, LOGIN, PASSWORD, PASSWORD NULL), DROP ROLE/USER [IF EXISTS] 여러 이름. 옵션: 모든 역할이 이미 그런 값(INHERIT, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS; pg_dumpall이 쓰는 형태)은 받고, 나머지(CREATEDB, REPLICATION, VALID UNTIL, CONNECTION LIMIT, IN ROLE, RENAME, SET 등)는 0A000. PASSWORD는 SCRAM verifier 형식이면 그대로, 아니면 새 verifier로 저장, 빈 문자열은 비밀번호 제거 + PG NOTICE. 권한(42501, PG 문구): 역할 관리는 superuser만, 일반 사용자는 자기 비밀번호만 변경, 부트스트랩 사용자의 NOSUPERUSER 거절, pg_switch_wal()·tidemark_base_backup()은 superuser만("permission denied for function ..."), sys_user 읽기는 superuser만("permission denied for table sys_user"; 바인더가 sys_user를 만날 때만 조회해서 다른 질의에는 비용 없음). 현재 사용자 DROP은 55006. superuser 여부는 캐시 없이 문장의 트랜잭션에서 sys_user를 조회(같은 트랜잭션의 변경이 바로 반영). reader에서는 세 명령 모두 25006. 바이너리로 initdb하는 통합 테스트(pitr, standby, fencing, replication)는 접속 사용자와 같게 `-U tester`. 테스트: sql 단위 4개(생성·변경·삭제와 오류 코드, 트랜잭션 롤백, 권한, CREATE USER 파싱), reader 거절 목록에 3개 추가.
 
+- server: 접속 규칙 파일 `<dir>/access.conf`(새 모듈 `server::access`: `<user|all> <IP|CIDR|loopback|all> <trust|scram-sha-256|reject>`, 첫 일치, 일치 없음·reject는 28000 "no access.conf entry for ..."/"access.conf rejects connection for ..."), `allowed_clients` 설정 제거(기존 파일에 있으면 알 수 없는 설정으로 기동 오류). 파일은 접속마다 mtime+크기를 보고 바뀌었으면 다시 읽고, 틀린 새 버전은 로그 후 이전 규칙 유지(파일 없음도 같음). 기동 시 파일이 없거나 틀리면 기동 오류. writer·reader 모두 데이터 디렉터리의 파일(reader는 writer와 같은 디렉터리라 같은 규칙). startup: trust는 사용자 존재(28000 role does not exist)·LOGIN(28000 not permitted to log in) 검사, scram은 SASL 교환(SCRAM-SHA-256만 제시), 없는 사용자·비밀번호 없는 사용자는 mock 교환(프로세스별 비밀)으로 틀린 비밀번호와 같은 28P01, 이유는 서버 로그에만. 인증 뒤 max_connections 검사(PG처럼). is_superuser를 실제 값으로 보고. 클라이언트가 비밀번호 요청에서 끊으면(psql) 조용히 끝. `initdb --auth trust|scram-sha-256`(기본 trust, scram은 --pwfile 필요)이 기본 access.conf(`all loopback <auth>`, `all all scram-sha-256`)를 씀. 베이스 백업이 access.conf도 복사(복원한 디렉터리가 기동 가능하도록). 대기 사본(standby)은 어차피 모든 클라이언트를 57P03으로 거절하므로 규칙을 읽지 않음. 테스트: access 단위 4개(첫 일치, 기본 파일, 틀린 줄, 다시 읽기·오류 시 유지), 통합 2개(SCRAM 성공·실패·mock·NOLOGIN·중도 종료, 규칙 reject·일치 없음·편집 반영·틀린 편집 유지), 바이너리 테스트는 `-U tester`.
+
 남은 단위:
-4. server: access.conf(첫 일치, mtime이 바뀌면 다시 읽음)로 allowed_clients 대체, startup의 trust/scram/reject, 28000/28P01, is_superuser 보고, initdb `--auth`, 통합 테스트(자체 SCRAM 클라이언트).
 5. 실제 psql 확인, docs/SETUP.md, DESIGN 반영 제안.
 
 ## 완료한 단계

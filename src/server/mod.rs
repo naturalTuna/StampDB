@@ -6,6 +6,7 @@
 //! threads block in reads and are woken at shutdown by shutting down the
 //! read side of their sockets.
 
+pub mod access;
 pub mod config;
 pub mod conn;
 pub mod log;
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::sql::Database;
+use access::Access;
 use config::Config;
 use log::log;
 
@@ -34,6 +36,10 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 pub struct Shared {
     pub cfg: Config,
+    /// Who may connect and how they authenticate.
+    pub access: Access,
+    /// Per-process secret behind mock SCRAM exchanges (unknown users).
+    pub mock_secret: [u8; 32],
     /// Connections past startup (counted against max_connections).
     pub active: AtomicUsize,
     pub shutting_down: AtomicBool,
@@ -51,19 +57,20 @@ pub struct Server {
 }
 
 impl Server {
-    /// Binds the sockets of `cfg.listen_addresses` (port 0: any port).
-    pub fn bind(db: Arc<Database>, cfg: Config) -> io::Result<Self> {
-        Self::bind_with(Some(db), cfg)
+    /// Binds the sockets of `cfg.listen_addresses` (port 0: any port);
+    /// clients are admitted by `access`.
+    pub fn bind(db: Arc<Database>, cfg: Config, access: Access) -> io::Result<Self> {
+        Self::bind_with(Some(db), cfg, access)
     }
 
     /// Binds the client port of a standby, which refuses every client
     /// after its startup packet (FATAL 57P03, like PostgreSQL with
     /// hot_standby = off).
     pub fn bind_standby(cfg: Config) -> io::Result<Self> {
-        Self::bind_with(None, cfg)
+        Self::bind_with(None, cfg, Access::fixed(Default::default()))
     }
 
-    fn bind_with(db: Option<Arc<Database>>, cfg: Config) -> io::Result<Self> {
+    fn bind_with(db: Option<Arc<Database>>, cfg: Config, access: Access) -> io::Result<Self> {
         let mut listeners = Vec::new();
         for addr in listen_socket_addrs(&cfg)? {
             match TcpListener::bind(addr) {
@@ -90,17 +97,21 @@ impl Server {
             .iter()
             .filter_map(|l| l.local_addr().ok())
             .any(|a| !a.ip().is_loopback());
-        if external && cfg.allowed_clients.is_empty() {
+        if external && db.is_some() && !access.rules().admits_remote() {
             log(
                 "WARNING",
                 None,
-                "listening on a non-loopback address with empty allowed_clients: remote clients will be rejected",
+                "listening on a non-loopback address, but no access rule admits remote clients",
             );
         }
+        let mut mock_secret = [0u8; 32];
+        crate::auth::random_bytes(&mut mock_secret)?;
         Ok(Self {
             db,
             shared: Arc::new(Shared {
                 cfg,
+                access,
+                mock_secret,
                 active: AtomicUsize::new(0),
                 shutting_down: AtomicBool::new(false),
                 conns: Mutex::new(HashMap::new()),

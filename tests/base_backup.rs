@@ -5,7 +5,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use tidemark::backup::base::{CONFIG_FILE, LABEL_FILE};
+use tidemark::backup::base::{ACCESS_FILE, CONFIG_FILE, LABEL_FILE};
 use tidemark::backup::{BackupError, BaseBackups};
 use tidemark::buffer::SingleModeFlush;
 use tidemark::storage::backend::{FenceToken, FixedFence, RelFileId};
@@ -44,6 +44,7 @@ fn backup_directory_is_complete_and_starts() {
     e.create_relation(rel).unwrap();
     let conf = data.join("tidemark.conf");
     fs::write(&conf, "port = 5433\n").unwrap();
+    fs::write(data.join(ACCESS_FILE), "all all trust\n").unwrap();
 
     let backups = BaseBackups::new();
     let info = backups.run(&e, &root, "b1", Some(&conf)).unwrap();
@@ -56,6 +57,10 @@ fn backup_directory_is_complete_and_starts() {
     assert_eq!(
         fs::read_to_string(info.path.join(CONFIG_FILE)).unwrap(),
         "port = 5433\n"
+    );
+    assert_eq!(
+        fs::read_to_string(info.path.join(ACCESS_FILE)).unwrap(),
+        "all all trust\n"
     );
     assert!(matches!(
         backups.run(&e, &root, "b1", None),

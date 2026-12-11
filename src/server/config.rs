@@ -127,8 +127,6 @@ pub struct Config {
     /// Host names or addresses to listen on ("localhost" for loopback).
     pub listen_addresses: Vec<String>,
     pub port: u16,
-    /// Non-loopback clients allowed to connect.
-    pub allowed_clients: Vec<Cidr>,
     pub max_connections: usize,
     /// Buffer pool size in pages.
     pub shared_buffers: usize,
@@ -190,7 +188,6 @@ impl Default for Config {
         Self {
             listen_addresses: vec!["localhost".to_owned()],
             port: 5432,
-            allowed_clients: Vec::new(),
             max_connections: 100,
             shared_buffers: (128 << 20) / PAGE_SIZE,
             lock_timeout: None,
@@ -224,12 +221,10 @@ impl Default for Config {
 /// The text of a default `tidemark.conf` (written by initdb).
 pub const DEFAULT_FILE: &str = "\
 # tidemark server settings (PostgreSQL format: name = value).
-# Clients on loopback addresses are always accepted (trust authentication).
-# Other clients need an entry in allowed_clients, e.g. '10.0.0.0/8, 192.168.1.7'.
+# Who may connect, and how they authenticate, is in access.conf.
 
 #listen_addresses = 'localhost'
 #port = 5432
-#allowed_clients = ''
 #max_connections = 100
 #shared_buffers = 128MB
 #lock_timeout = 0
@@ -308,12 +303,6 @@ impl Config {
                 self.listen_addresses = list(v);
             }
             "port" => self.port = v.parse().map_err(|_| bad())?,
-            "allowed_clients" => {
-                self.allowed_clients = list(v)
-                    .iter()
-                    .map(|c| Cidr::parse(c).ok_or_else(bad))
-                    .collect::<Result<_>>()?;
-            }
             "max_connections" => {
                 self.max_connections = v.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?;
             }
@@ -457,11 +446,6 @@ impl Config {
             }
         }
         Ok(())
-    }
-
-    /// Whether a client at `ip` may connect.
-    pub fn allows(&self, ip: IpAddr) -> bool {
-        canonical(ip).is_loopback() || self.allowed_clients.iter().any(|c| c.contains(ip))
     }
 }
 
@@ -621,7 +605,6 @@ mod tests {
              LOCK_TIMEOUT = 1500\n\
              autovacuum_naptime = 2min\n\
              autovacuum = off\n\
-             allowed_clients = '10.1.0.0/16,  192.168.1.7, ::1/128'\n\
              max_wal_size = 1GB\n\
              checkpoint_timeout = 30\n\
              autovacuum_vacuum_scale_factor = 0.05\n\
@@ -634,7 +617,6 @@ mod tests {
         assert_eq!(c.lock_timeout, Some(Duration::from_millis(1500)));
         assert_eq!(c.autovacuum_config.naptime, Duration::from_secs(120));
         assert!(!c.autovacuum);
-        assert_eq!(c.allowed_clients.len(), 3);
         assert_eq!(c.background.checkpoint_wal_bytes, 1 << 30);
         assert_eq!(c.background.checkpoint_timeout, Duration::from_secs(30));
         assert_eq!(c.autovacuum_config.scale_factor, 0.05);
@@ -664,7 +646,7 @@ mod tests {
             ("shared_buffers", "12XB"),
             ("lock_timeout", "-1"),
             ("autovacuum", "maybe"),
-            ("allowed_clients", "10.0.0.0/33"),
+            ("allowed_standbys", "10.0.0.0/33"),
             ("max_connections", "0"),
         ] {
             assert!(
@@ -801,18 +783,15 @@ mod tests {
     }
 
     #[test]
-    fn client_addresses() {
-        let mut c = Config::default();
+    fn address_ranges() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert!(c.allows(ip("127.0.0.1")) && c.allows(ip("::1")));
-        assert!(c.allows(ip("::ffff:127.0.0.1")));
-        assert!(!c.allows(ip("10.1.2.3")));
-        c.set("allowed_clients", "10.1.0.0/16, 192.168.1.7, fe80::/10")
-            .unwrap();
-        assert!(c.allows(ip("10.1.255.3")) && !c.allows(ip("10.2.0.1")));
-        assert!(c.allows(ip("192.168.1.7")) && !c.allows(ip("192.168.1.8")));
-        assert!(c.allows(ip("::ffff:10.1.0.9")));
-        assert!(c.allows(ip("fe80::1")) && !c.allows(ip("fec0::1")));
+        let c = Cidr::parse("10.1.0.0/16").unwrap();
+        assert!(c.contains(ip("10.1.255.3")) && !c.contains(ip("10.2.0.1")));
+        assert!(c.contains(ip("::ffff:10.1.0.9")));
+        let one = Cidr::parse("192.168.1.7").unwrap();
+        assert!(one.contains(ip("192.168.1.7")) && !one.contains(ip("192.168.1.8")));
+        let v6 = Cidr::parse("fe80::/10").unwrap();
+        assert!(v6.contains(ip("fe80::1")) && !v6.contains(ip("fec0::1")));
         let odd = Cidr::parse("10.128.0.0/9").unwrap();
         assert!(odd.contains(ip("10.200.0.1")) && !odd.contains(ip("10.100.0.1")));
     }

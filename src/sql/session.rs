@@ -260,6 +260,15 @@ impl Database {
         &self.stats
     }
 
+    /// The user `name` as of now (connection authentication).
+    pub fn lookup_user(&self, name: &str) -> Result<Option<UserInfo>> {
+        let mut t = self.begin(Isolation::ReadCommitted, self.policy);
+        t.statement_snapshot();
+        let r = self.catalog.lookup_user(&mut t, name);
+        t.abort()?;
+        Ok(r?)
+    }
+
     pub fn session(self: &Arc<Self>) -> Session {
         Session {
             db: self.clone(),

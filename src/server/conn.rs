@@ -21,7 +21,8 @@ use pgwire::messages::response::{
     TransactionStatus,
 };
 use pgwire::messages::startup::{
-    Authentication, BackendKeyData, NegotiateProtocolVersion, ParameterStatus, SecretKey, Startup,
+    Authentication, BackendKeyData, NegotiateProtocolVersion, ParameterStatus,
+    PasswordMessageFamily, SecretKey, Startup,
 };
 use pgwire::messages::{
     DecodeContext, PgWireBackendMessage as B, PgWireFrontendMessage as F, ProtocolVersion,
@@ -30,7 +31,10 @@ use pgwire::messages::{
 use sqlparser::ast;
 
 use super::Shared;
+use super::access::Method;
 use super::log::log;
+use crate::auth::scram::{ScramError, ServerExchange, Verifier};
+use crate::catalog::UserInfo;
 use crate::sql::datum::format_value;
 use crate::sql::error::{SqlError, code};
 use crate::sql::params::{self, ParamType};
@@ -38,6 +42,9 @@ use crate::sql::plan::OutCol;
 use crate::sql::settings::SERVER_VERSION;
 use crate::sql::{Database, QueryResult, Session};
 use crate::types::{DataType, Value};
+
+/// The only SASL mechanism offered (no -PLUS: no TLS to bind to).
+const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
 
 /// Flush the output buffer once it holds this much.
 const FLUSH_AT: usize = 64 * 1024;
@@ -259,17 +266,27 @@ impl Conn {
             )?;
             return Ok(None);
         }
-        if !shared.cfg.allows(peer.ip()) {
-            let host = crate::server::config::canonical(peer.ip());
-            self.fatal(
-                code::INVALID_AUTHORIZATION,
-                &format!(
-                    "no allowed_clients entry for host \"{host}\", user \"{user}\", database \"{database}\""
-                ),
-            )?;
-            log("LOG", None, &format!("rejected connection from {peer}"));
+        let host = crate::server::config::canonical(peer.ip());
+        let scram = match shared.access.rules().method(&user, peer.ip()) {
+            Some(Method::Trust) => false,
+            Some(Method::Scram) => true,
+            found => {
+                let what = if found.is_none() {
+                    "no access.conf entry for"
+                } else {
+                    "access.conf rejects connection for"
+                };
+                self.fatal(
+                    code::INVALID_AUTHORIZATION,
+                    &format!("{what} host \"{host}\", user \"{user}\", database \"{database}\""),
+                )?;
+                log("LOG", None, &format!("rejected connection from {peer}"));
+                return Ok(None);
+            }
+        };
+        let Some(info) = self.authenticate(db, shared, scram, &user, peer)? else {
             return Ok(None);
-        }
+        };
         if shared.active.fetch_add(1, Ordering::SeqCst) >= shared.cfg.max_connections {
             shared.active.fetch_sub(1, Ordering::SeqCst);
             self.fatal(
@@ -278,7 +295,7 @@ impl Conn {
             )?;
             return Ok(None);
         }
-        match self.open_session(db, &startup, &user, &database, peer) {
+        match self.open_session(db, &startup, &info, &database, peer) {
             Ok(Some(s)) => Ok(Some(s)),
             other => {
                 shared.active.fetch_sub(1, Ordering::SeqCst);
@@ -287,14 +304,153 @@ impl Conn {
         }
     }
 
+    /// Checks the user and, under `scram`, the password; `None` if the
+    /// connection was refused or ended.
+    fn authenticate(
+        &mut self,
+        db: &Database,
+        shared: &Shared,
+        scram: bool,
+        user: &str,
+        peer: SocketAddr,
+    ) -> Result<Option<UserInfo>> {
+        let found = match db.lookup_user(user) {
+            Ok(u) => u,
+            Err(e) => {
+                self.fatal(e.code, &e.message)?;
+                return Ok(None);
+            }
+        };
+        if scram {
+            // An unknown user or one without a password gets a mock
+            // exchange that fails like a wrong password: user names do
+            // not leak (PostgreSQL does the same).
+            let verifier = found
+                .as_ref()
+                .and_then(|u| u.password.as_deref())
+                .and_then(Verifier::parse);
+            let Some(outcome) = self.scram(verifier, user, &shared.mock_secret)? else {
+                return Ok(None);
+            };
+            match outcome {
+                Ok(()) => {}
+                Err(ScramError::Failed) => {
+                    let reason = match &found {
+                        None => format!("Role \"{user}\" does not exist."),
+                        Some(u) if u.password.is_none() => {
+                            format!("User \"{user}\" has no password assigned.")
+                        }
+                        Some(_) => "Password does not match.".to_owned(),
+                    };
+                    log(
+                        "LOG",
+                        None,
+                        &format!(
+                            "password authentication failed for user \"{user}\" from {peer}: {reason}"
+                        ),
+                    );
+                    self.fatal(
+                        code::INVALID_PASSWORD,
+                        &format!("password authentication failed for user \"{user}\""),
+                    )?;
+                    return Ok(None);
+                }
+                Err(e) => {
+                    self.fatal(code::PROTOCOL_VIOLATION, &e.to_string())?;
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(info) = found else {
+            self.fatal(
+                code::INVALID_AUTHORIZATION,
+                &format!("role \"{user}\" does not exist"),
+            )?;
+            return Ok(None);
+        };
+        if !info.can_login {
+            self.fatal(
+                code::INVALID_AUTHORIZATION,
+                &format!("role \"{user}\" is not permitted to log in"),
+            )?;
+            return Ok(None);
+        }
+        Ok(Some(info))
+    }
+
+    /// The SASL SCRAM-SHA-256 exchange; `None` if the client left or
+    /// broke the protocol.
+    fn scram(
+        &mut self,
+        verifier: Option<Verifier>,
+        user: &str,
+        secret: &[u8],
+    ) -> Result<Option<std::result::Result<(), ScramError>>> {
+        let mut exchange = ServerExchange::new(verifier, user, secret);
+        self.send(B::Authentication(Authentication::SASL(vec![
+            SCRAM_MECHANISM.to_owned(),
+        ])))?;
+        self.flush()?;
+        let Some(m) = self.password_message()? else {
+            return Ok(None);
+        };
+        let first = m
+            .into_sasl_initial_response()
+            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        if first.auth_method != SCRAM_MECHANISM {
+            self.fatal(
+                code::PROTOCOL_VIOLATION,
+                "client selected an invalid SASL authentication mechanism",
+            )?;
+            return Ok(None);
+        }
+        let server_first = match exchange.client_first(first.data.as_deref().unwrap_or(&[])) {
+            Ok(s) => s,
+            Err(e) => return Ok(Some(Err(e))),
+        };
+        self.send(B::Authentication(Authentication::SASLContinue(
+            server_first.into_bytes().into(),
+        )))?;
+        self.flush()?;
+        let Some(m) = self.password_message()? else {
+            return Ok(None);
+        };
+        let last = m
+            .into_sasl_response()
+            .map_err(|e| ConnError::Protocol(e.to_string()))?;
+        match exchange.client_final(&last.data) {
+            Ok(server_final) => {
+                self.send(B::Authentication(Authentication::SASLFinal(
+                    server_final.into_bytes().into(),
+                )))?;
+                Ok(Some(Ok(())))
+            }
+            Err(e) => Ok(Some(Err(e))),
+        }
+    }
+
+    /// The next message, which must be a password-family message; `None`
+    /// if the client left (psql does, to ask for the password).
+    fn password_message(&mut self) -> Result<Option<PasswordMessageFamily>> {
+        match self.read()? {
+            None => Ok(None),
+            Some(F::PasswordMessageFamily(m)) => Ok(Some(m)),
+            Some(_) => {
+                self.fatal(code::PROTOCOL_VIOLATION, "expected SASL response")?;
+                Ok(None)
+            }
+        }
+    }
+
     fn open_session(
         &mut self,
         db: &Arc<Database>,
         startup: &Startup,
-        user: &str,
+        info: &UserInfo,
         database: &str,
         peer: SocketAddr,
     ) -> Result<Option<Session>> {
+        let user = info.name.as_str();
         let mut session = db.session();
         session.set_identity(user, database);
         session.set_client_addr(&crate::server::config::canonical(peer.ip()).to_string());
@@ -328,7 +484,10 @@ impl Conn {
             ("in_hot_standby", "off".to_owned()),
             ("integer_datetimes", "on".to_owned()),
             ("IntervalStyle", "postgres".to_owned()),
-            ("is_superuser", "on".to_owned()),
+            (
+                "is_superuser",
+                if info.superuser { "on" } else { "off" }.to_owned(),
+            ),
             ("server_encoding", "UTF8".to_owned()),
             ("server_version", SERVER_VERSION.to_owned()),
             ("session_authorization", user.to_owned()),

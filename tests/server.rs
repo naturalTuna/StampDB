@@ -13,15 +13,20 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use pgwire::messages::extendedquery::{Bind, Describe, Execute, Parse, Sync as SyncMsg};
 use pgwire::messages::simplequery::Query;
-use pgwire::messages::startup::{SslRequest, Startup};
+use pgwire::messages::startup::{
+    Authentication, PasswordMessageFamily, SASLInitialResponse, SASLResponse, SslRequest, Startup,
+};
 use pgwire::messages::terminate::Terminate;
 use pgwire::messages::{
     DecodeContext, PgWireBackendMessage as B, PgWireFrontendMessage as F, ProtocolVersion,
 };
 
+use tidemark::auth::scram::Client as ScramClient;
 use tidemark::buffer::SingleModeFlush;
+use tidemark::catalog::BootstrapUser;
 use tidemark::lock::WaitPolicy;
 use tidemark::server::Server;
+use tidemark::server::access::{ACCESS_FILE, Access, Rules};
 use tidemark::server::config::Config;
 use tidemark::sql::{Database, DbOptions};
 use tidemark::storage::backend::FenceToken;
@@ -31,7 +36,7 @@ use tidemark::wal::{Engine, WalConfig};
 const FENCE: FenceToken = FenceToken::new(1);
 
 struct TestServer {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -46,14 +51,31 @@ impl Drop for TestServer {
     }
 }
 
+/// A server whose clients are all trusted; the users are the superuser
+/// `tester` and `alice` and `u`.
 fn start(tweak: impl FnOnce(&mut Config)) -> TestServer {
+    start_with(tweak, None)
+}
+
+/// With `rules`, the access rules are that text in the data directory's
+/// access.conf (re-read on change).
+fn start_with(tweak: impl FnOnce(&mut Config), rules: Option<&str>) -> TestServer {
     let wal = WalConfig {
         timeline: 1,
         segment_size: 256 * 1024,
     };
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let backend = || Arc::new(LocalDirBackend::open(dir.path()).unwrap());
-    tidemark::catalog::initdb(backend(), Arc::new(SingleModeFlush::new(FENCE)), wal).unwrap();
+    tidemark::catalog::initdb_with(
+        backend(),
+        Arc::new(SingleModeFlush::new(FENCE)),
+        wal,
+        &BootstrapUser {
+            name: "tester".into(),
+            password: None,
+        },
+    )
+    .unwrap();
     let engine = Arc::new(
         Engine::start(backend(), Arc::new(SingleModeFlush::new(FENCE)), wal, 256).unwrap(),
     );
@@ -77,13 +99,27 @@ fn start(tweak: impl FnOnce(&mut Config)) -> TestServer {
         },
     )
     .unwrap();
-    let server = Server::bind(db, cfg).unwrap();
+    let mut setup = db.session();
+    setup.set_identity("tester", "db1");
+    setup
+        .execute("CREATE USER alice; CREATE USER u; CREATE USER carol PASSWORD 'secret'; CREATE ROLE nologin PASSWORD 'pw'")
+        .unwrap();
+    drop(setup);
+    let access = match rules {
+        None => Access::fixed(Rules::parse("all all trust").unwrap()),
+        Some(text) => {
+            let path = dir.path().join(ACCESS_FILE);
+            std::fs::write(&path, text).unwrap();
+            Access::load(&path).unwrap()
+        }
+    };
+    let server = Server::bind(db, cfg, access).unwrap();
     let addr = server.local_addrs()[0];
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     let thread = std::thread::spawn(move || server.run(&s).unwrap());
     TestServer {
-        _dir: dir,
+        dir,
         addr,
         stop,
         thread: Some(thread),
@@ -560,12 +596,13 @@ fn binary_initdb_server_and_sigterm() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let data = dir.path().join("data");
     let st = Command::new(bin)
-        .args(["initdb", "-D"])
+        .args(["initdb", "-U", "tester", "-D"])
         .arg(&data)
         .output()
         .unwrap();
     assert!(st.status.success(), "{st:?}");
     assert!(data.join("tidemark.conf").exists());
+    assert!(data.join(ACCESS_FILE).exists());
     let again = Command::new(bin)
         .args(["initdb", "-D"])
         .arg(&data)
@@ -579,7 +616,7 @@ fn binary_initdb_server_and_sigterm() {
         .unwrap()
         .port();
     let run = |sql: &[&str]| -> Vec<Vec<String>> {
-        let mut child = Command::new(bin)
+        let child = Command::new(bin)
             .args(["server", "-D"])
             .arg(&data)
             .args([
@@ -591,6 +628,15 @@ fn binary_initdb_server_and_sigterm() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        // Killed if an assertion fails, so no server outlives the test.
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Reap(child);
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while TcpStream::connect(addr).is_err() {
@@ -600,7 +646,7 @@ fn binary_initdb_server_and_sigterm() {
         let mut c = Client::connect(addr);
         let out = sql.iter().map(|q| show(&c.query(q))).collect();
         let kill = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
+            .args(["-TERM", &child.0.id().to_string()])
             .status()
             .unwrap();
         assert!(kill.success());
@@ -608,7 +654,7 @@ fn binary_initdb_server_and_sigterm() {
             show(&c.until_ready()),
             ["E 57P01 terminating connection due to administrator command"]
         );
-        assert!(child.wait().unwrap().success());
+        assert!(child.0.wait().unwrap().success());
         out
     };
     let r = run(&[
@@ -618,4 +664,128 @@ fn binary_initdb_server_and_sigterm() {
     assert_eq!(r[1], ["C INSERT 0 2", "Z I"]);
     let r = run(&["SELECT * FROM t ORDER BY a"]);
     assert_eq!(r[0][1..3], ["D 1|one", "D 2|two"]);
+}
+
+/// Connects as `user` with `password` by SCRAM-SHA-256; the messages
+/// after the exchange (up to ReadyForQuery or FATAL).
+fn scram_connect(addr: SocketAddr, user: &str, password: &str) -> (Client, Vec<B>) {
+    let mut c = Client::raw(addr);
+    c.send(F::Startup(startup(
+        0,
+        BTreeMap::from([("user".into(), user.into())]),
+    )));
+    match c.recv() {
+        Some(B::Authentication(Authentication::SASL(m))) => assert_eq!(m, ["SCRAM-SHA-256"]),
+        other => return (c, other.into_iter().collect()),
+    }
+    let mut scram = ScramClient::new(password).unwrap();
+    c.send(F::PasswordMessageFamily(
+        PasswordMessageFamily::SASLInitialResponse(SASLInitialResponse::new(
+            "SCRAM-SHA-256".into(),
+            Some(Bytes::from(scram.client_first())),
+        )),
+    ));
+    let Some(B::Authentication(Authentication::SASLContinue(first))) = c.recv() else {
+        panic!("expected SASLContinue");
+    };
+    let last = scram
+        .server_first(std::str::from_utf8(&first).unwrap())
+        .unwrap();
+    c.send(F::PasswordMessageFamily(
+        PasswordMessageFamily::SASLResponse(SASLResponse::new(Bytes::from(last))),
+    ));
+    let mut m = c.until_ready();
+    if let Some(B::Authentication(Authentication::SASLFinal(v))) = m.first() {
+        scram.server_final(std::str::from_utf8(v).unwrap()).unwrap();
+        m.remove(0);
+    }
+    (c, m)
+}
+
+#[test]
+fn scram_authentication() {
+    let srv = start_with(|_| {}, Some("all loopback scram-sha-256\n"));
+    let (mut c, m) = scram_connect(srv.addr, "carol", "secret");
+    let m = show(&m);
+    assert_eq!(m[0], "Authentication(Ok)");
+    assert!(m.contains(&"S is_superuser=off".into()), "{m:?}");
+    assert!(m.contains(&"S session_authorization=carol".into()), "{m:?}");
+    assert_eq!(show(&c.query("SELECT current_user"))[1], "D carol");
+    // A wrong password, a user without one, and a user that does not
+    // exist all fail the same way.
+    for (user, pw) in [("carol", "wrong"), ("alice", "x"), ("nobody", "x")] {
+        let (_, m) = scram_connect(srv.addr, user, pw);
+        assert_eq!(
+            show(&m),
+            [format!(
+                "E 28P01 password authentication failed for user \"{user}\""
+            )],
+            "{user}"
+        );
+    }
+    // The right password of a role that cannot log in.
+    let (_, m) = scram_connect(srv.addr, "nologin", "pw");
+    assert_eq!(
+        show(&m),
+        ["E 28000 role \"nologin\" is not permitted to log in"]
+    );
+    // A client that leaves when asked for a password (psql does, to
+    // prompt) ends the attempt quietly.
+    let mut quit = Client::raw(srv.addr);
+    quit.send(F::Startup(startup(
+        0,
+        BTreeMap::from([("user".into(), "carol".into())]),
+    )));
+    assert!(matches!(
+        quit.recv(),
+        Some(B::Authentication(Authentication::SASL(_)))
+    ));
+    drop(quit);
+    let (_c2, m) = scram_connect(srv.addr, "carol", "secret");
+    assert_eq!(show(&m).last().unwrap(), "Z I");
+}
+
+#[test]
+fn access_rules() {
+    let srv = start_with(
+        |_| {},
+        Some("u  loopback  reject\nnologin all trust\nall 127.0.0.1 trust\n"),
+    );
+    let (_, m) = Client::connect_with(srv.addr, &[("user", "u"), ("database", "d")], 0);
+    assert_eq!(
+        show(&m),
+        [
+            "E 28000 access.conf rejects connection for host \"127.0.0.1\", user \"u\", database \"d\""
+        ]
+    );
+    let (_, m) = Client::connect_with(srv.addr, &[("user", "nobody")], 0);
+    assert_eq!(show(&m), ["E 28000 role \"nobody\" does not exist"]);
+    let (_, m) = Client::connect_with(srv.addr, &[("user", "nologin")], 0);
+    assert_eq!(
+        show(&m),
+        ["E 28000 role \"nologin\" is not permitted to log in"]
+    );
+    let (_, m) = Client::connect_with(srv.addr, &[("user", "tester")], 0);
+    let m = show(&m);
+    assert!(m.contains(&"S is_superuser=on".into()), "{m:?}");
+    assert_eq!(m.last().unwrap(), "Z I");
+
+    // An edit applies to the next connection.
+    let path = srv.dir.path().join(ACCESS_FILE);
+    std::fs::write(&path, "all 10.0.0.0/8 trust\n").unwrap();
+    let (_, m) = Client::connect_with(srv.addr, &[("user", "alice")], 0);
+    assert_eq!(
+        show(&m),
+        ["E 28000 no access.conf entry for host \"127.0.0.1\", user \"alice\", database \"alice\""]
+    );
+    // A broken edit keeps the previous rules.
+    std::fs::write(&path, "all loopback trust maybe\n").unwrap();
+    let (_, m) = Client::connect_with(srv.addr, &[("user", "alice")], 0);
+    assert!(
+        show(&m)[0].starts_with("E 28000 no access.conf entry"),
+        "{m:?}"
+    );
+    std::fs::write(&path, "all loopback trust\n").unwrap();
+    let (_, m) = Client::connect_with(srv.addr, &[("user", "alice")], 0);
+    assert_eq!(show(&m).last().unwrap(), "Z I");
 }
